@@ -1,0 +1,46 @@
+#!/bin/sh
+# Run a command from an analysed project without letting it touch the machine.
+#   scripts/sandboxed DIR CMD...
+# Writes only inside DIR (which also holds HOME and TMPDIR). No network except
+# loopback. No access to personal files or SSH configuration, no signals to other
+# programs, and the system's own ssh binaries cannot be run. Refuses to run
+# when no sandbox is available.
+set -eu
+[ $# -ge 2 ] || { echo "usage: scripts/sandboxed DIR CMD..." >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+dir=$(cd "$1" && pwd -P); shift
+case "$dir/" in
+  "$root"/bench/work/?*|"$root"/.fracture/?*|"$root"/build/?*) ;;
+  *) echo "sandboxed: $dir is not under bench/work, build or .fracture" >&2; exit 2 ;;
+esac
+mkdir -p "$dir/.sandbox/home" "$dir/.sandbox/tmp"
+real_home=$HOME
+export HOME="$dir/.sandbox/home" TMPDIR="$dir/.sandbox/tmp"
+unset SSH_AUTH_SOCK SSH_AGENT_PID
+cd "$dir"
+case $(uname) in
+Darwin)
+  profile="(version 1)
+(allow default)
+(deny network*)
+(allow network* (local ip \"localhost:*\"))
+(allow network-outbound (remote ip \"localhost:*\"))
+(allow network* (local unix-socket (subpath \"$dir\")))
+(allow network-outbound (remote unix-socket (subpath \"$dir\")))
+(deny file-write*)
+(allow file-write* (subpath \"$dir\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))
+(deny file-read-data (subpath \"$real_home\"))
+(allow file-read-data (subpath \"$root\"))
+(deny file-read-data (subpath \"/private/etc/ssh\"))
+(deny signal)
+(allow signal (target same-sandbox))
+(deny process-exec (literal \"/usr/sbin/sshd\") (literal \"/usr/bin/ssh\") (literal \"/usr/bin/sudo\") (literal \"/bin/launchctl\") (literal \"/usr/bin/osascript\"))"
+  exec /usr/bin/sandbox-exec -p "$profile" "$@" ;;
+Linux)
+  command -v bwrap >/dev/null || { echo "sandboxed: install bubblewrap" >&2; exit 3; }
+  # An empty tmpfs hides the home directory; only the project is bound back.
+  exec bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs "$real_home" \
+    --ro-bind "$root" "$root" --bind "$dir" "$dir" \
+    --unshare-net --unshare-pid --die-with-parent --chdir "$dir" "$@" ;;
+*) echo "sandboxed: unsupported system" >&2; exit 3 ;;
+esac

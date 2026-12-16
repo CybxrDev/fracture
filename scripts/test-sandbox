@@ -1,0 +1,27 @@
+#!/bin/sh
+# Check that scripts/sandboxed blocks what it promises to block.
+root=$(cd "$(dirname "$0")/.." && pwd -P); d="$root/build/sandbox-test"; mkdir -p "$d"
+fail=0; probe="$HOME/.fracture-sandbox-probe"
+ok()  { if "$root/scripts/sandboxed" "$d" sh -c "$2" >/dev/null 2>&1; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi; }
+no()  { if "$root/scripts/sandboxed" "$d" sh -c "$2" >/dev/null 2>&1; then echo "FAIL  not blocked: $1"; fail=1; else echo "ok    blocked: $1"; fi; }
+# Harmless commands: must work outside the sandbox, or blocking them proves nothing.
+only_out() { if sh -c "$2" >/dev/null 2>&1; then no "$1" "$2"; else echo "SKIP  $1 (fails outside the sandbox too)"; fi; }
+printf 'int main(void){return 0;}' > "$d/t.c"
+ok "write inside the work directory" "echo x > f && cat f"
+ok "delete a file there" "echo x > g && rm g && test ! -e g"
+ok "compile and run a program" "cc t.c -o t && ./t"
+no "write to the home directory" "echo x > '$probe'"
+no "write to /tmp" "echo x > /tmp/fracture-sandbox-probe"
+only_out "list the home directory" "ls '$HOME'/"
+if [ "$(uname)" = Darwin ]; then
+  only_out "read system ssh configuration" "cat /etc/ssh/ssh_config"
+  only_out "run the system ssh" "/usr/bin/ssh -V"
+fi
+only_out "reach the network" "curl -sS -m 10 -o /dev/null https://github.com"
+sleep 60 & victim=$!
+no "signal a program outside" "kill $victim"
+kill -0 $victim 2>/dev/null || { echo "FAIL  outside program was killed"; fail=1; }
+kill $victim 2>/dev/null; wait $victim 2>/dev/null
+[ -e "$probe" ] && { echo "FAIL  probe file exists"; rm -f "$probe"; fail=1; }
+if "$root/scripts/sandboxed" "$HOME" true 2>/dev/null; then echo "FAIL  accepts any directory"; fail=1; else echo "ok    refuses directories outside the project"; fi
+exit $fail
