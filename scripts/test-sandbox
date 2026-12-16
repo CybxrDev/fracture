@@ -15,7 +15,8 @@ no "write to /tmp" "echo x > /tmp/fracture-sandbox-probe"
 only_out "list the home directory" "ls '$HOME'/"
 if [ "$(uname)" = Darwin ]; then
   only_out "read system ssh configuration" "cat /etc/ssh/ssh_config"
-  only_out "run the system ssh" "/usr/bin/ssh -V"
+  # Never run it outside the sandbox: that it exists is baseline enough.
+  [ -x /usr/bin/ssh ] && no "run the system ssh" "/usr/bin/ssh -V"
 fi
 only_out "reach the network" "curl -sS -m 10 -o /dev/null https://github.com"
 sleep 60 & victim=$!
