@@ -27,3 +27,22 @@ It writes `DIR/<file name>.<hash of path and command>.fir.json` for each, prints
 10. **Locations** are expansion locations with absolute, normalised paths. `macro` is the outermost macro name.
 11. **Macros that expand to builtins** (e.g. `__builtin___memcpy_chk`) are lowered as the plain library function (`memcpy`) with the original arguments, so models match on every platform.
 12. **Output is deterministic**: same input, same bytes.
+
+## Clarifications
+
+How the Clang frontend reads the rules above where they leave room.
+
+- **Integers** are the low 64 bits as `i64`, so `SIZE_MAX` is `-1`. A plain `sizeof` stays `sizeof`; inside a larger constant expression it folds.
+- **Casts** include implicit ones that change width, signedness or kind, so `c == 'a'` for a `char` is `cast(int, c) == 97`. Conversion to `_Bool` is `e != 0` (or `!= null`). `(void *)-1` is `cast(ptr, -1)`, which is how `MAP_FAILED` and `SIG_ERR` appear.
+- **Rule 2, "directly"**: a call whose result is converted by such a cast goes to a temp first, then `dst = cast(ty, %n)`. Every non-void call has a `dst`, even when the source ignores the result.
+- **Conditions** drop wrappers that do not change truth: `__builtin_expect` (`likely`, `unlikely`), `!!` and widening casts. Branches on constants become `goto`, and blocks that become unreachable are not emitted.
+- **Merged values that are only tested** (`if (unlikely(a || b))`) are branched on directly, without a temp.
+- **Anonymous struct and union members** belong to the nearest named record: `s->x`, with `x` listed in that record's `fields`.
+- **Record names** are the tag without `struct`, else the typedef name, else `anon@file:line:col`.
+- **Bit-field** `bits` is the declared width. `_Bool` has 1 bit.
+- **Implicit zeros** of an initialiser are not emitted, and `= {0}` on a record assigns only its first field. A `const` function-scope `static` is assigned at its declaration; other static locals are not, since their initialiser does not run there.
+- **Compound literals** become a local named `compound#n`. Unnamed parameters are named `arg`.
+- **`__attribute__((cleanup(f)))`** is a call `f(&x)` at every exit of the scope, after the return value is computed.
+- **Computed `goto` and `asm goto`** are a `switch` on an `opaque` value over all possible labels. Inline assembly is an `opaque` statement plus an `opaque` assignment to each output.
+- **`va_arg`** assigns `opaque` to a temp. `__builtin_va_start` and friends are calls to `va_start`, `va_end`, `va_copy`.
+- **Deep expressions** (over 40 levels) are split through temps to stay inside JSON parsers' nesting limits.

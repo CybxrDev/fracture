@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run the frontend tests against build/frontend/fracture-clang.
+# Everything they write, temporary files included, stays under build/.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p build/tmp
+TMPDIR="$PWD/build/tmp"
+export TMPDIR
+
+# Small reader built on the engine's FIR types, for the contract test.
+if command -v cargo >/dev/null 2>&1; then
+  cargo build -q -j "${CARGO_JOBS:-3}" --locked --target-dir build/roundtrip \
+    --manifest-path tests/frontend/roundtrip/Cargo.toml
+  FIR_ROUNDTRIP="$PWD/build/roundtrip/debug/fir-roundtrip"
+  export FIR_ROUNDTRIP
+fi
+exec python3 -m unittest discover -s tests/frontend -p 'test_*.py' "$@"

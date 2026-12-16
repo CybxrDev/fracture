@@ -1,0 +1,16 @@
+# Checks that frontend output deserialises into the engine's own FIR types.
+[package]
+name = "fir-roundtrip"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "fir-roundtrip"
+path = "main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]

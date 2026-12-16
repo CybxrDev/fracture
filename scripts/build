@@ -1,0 +1,25 @@
+#!/bin/sh
+# Build the Clang frontend into build/frontend, then the Rust engine.
+# LLVM_PREFIX picks an LLVM install; JOBS caps parallel compiles.
+set -eu
+cd "$(dirname "$0")/.."
+
+if [ -z "${LLVM_PREFIX:-}" ]; then
+  if [ -d /opt/homebrew/opt/llvm ]; then
+    LLVM_PREFIX=/opt/homebrew/opt/llvm
+  elif command -v llvm-config >/dev/null 2>&1; then
+    LLVM_PREFIX=$(llvm-config --prefix)
+  else
+    # Debian and Ubuntu install versioned copies only.
+    LLVM_PREFIX=$(ls -d /usr/lib/llvm-* 2>/dev/null | sort -V | tail -1 || true)
+  fi
+fi
+
+if [ ! -f build/frontend/build.ninja ]; then
+  cmake -S frontend/clang -B build/frontend -G Ninja ${LLVM_PREFIX:+-DCMAKE_PREFIX_PATH="$LLVM_PREFIX"}
+fi
+ninja -C build/frontend -j "${JOBS:-2}"
+
+if [ -f Cargo.toml ]; then
+  cargo build -j "${CARGO_JOBS:-3}"
+fi
