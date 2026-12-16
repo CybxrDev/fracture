@@ -1,0 +1,238 @@
+# Scoring data for bench/run only. The engine must never read this file.
+#
+# expected.holder:   functions whose code relies on the rule.
+# expected.provider: functions that fail to guarantee it. For shared-state these
+#                    are the accesses that do hold the lock.
+# A rediscovery is a finding of the right family naming at least one holder and,
+# where any are listed, at least one provider. Lines are for the vulnerable release.
+# fit: "good" if the family's definition describes the flaw without stretching, else "partial".
+
+[[target]]
+id = "regresshion"
+cve = "CVE-2024-6387"
+family = "signal-context"
+fit = "good"
+
+[target.vulnerable]
+version = "9.7p1"
+url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.7p1.tar.gz"
+sha256 = "490426f766d82a2763fcacd8d83ea3d70798750c7bd2aff2e57dc5660f773ffd"
+
+[target.fixed]
+version = "9.8p1"
+url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.8p1.tar.gz"
+sha256 = "dd8bd002a379b5d499dfb050dd1fa9af8029e80461f4bb6c523c49973f5a39f3"
+
+[target.expected]
+holder = [
+  { function = "grace_alarm_handler", file = "sshd.c", line = 353 },
+]
+provider = [
+  { function = "sshsigdie", file = "log.c", line = 451 },
+  { function = "sshlogv", file = "log.c", line = 464 },
+  { function = "do_log", file = "log.c", line = 337 },
+  { function = "ssh_remote_ipaddr", file = "packet.c", line = 515 },
+  { function = "mm_log_handler", file = "monitor_wrap.c", line = 85 },
+]
+
+[[target]]
+id = "ssh-hostkey-verify"
+cve = "CVE-2025-26465"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "9.9p1"
+url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.9p1.tar.gz"
+sha256 = "b343fbcdbff87f15b1986e6e15d6d4fc9a7d36066be6b7fb507087ba8f966c02"
+
+[target.fixed]
+version = "9.9p2"
+url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.9p2.tar.gz"
+sha256 = "91aadb603e08cc285eddf965e1199d02585fa94d994d6cae5b41e1721e215673"
+
+[target.expected]
+holder = [
+  { function = "verify_host_key_callback", file = "sshconnect2.c", line = 94 },
+]
+provider = [
+  { function = "verify_host_key", file = "sshconnect.c", line = 1471 },
+  { function = "sshkey_from_private", file = "sshkey.c", line = 1613 },
+]
+
+[[target]]
+id = "ssh-kex-double-free"
+cve = "CVE-2023-25136"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "9.1p1"
+url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.1p1.tar.gz"
+sha256 = "19f85009c7e3e23787f0236fbb1578392ab4d4bf9f8ec5fe6bc1cd7e8bfdd288"
+
+[target.fixed]
+version = "9.2p1"
+url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.2p1.tar.gz"
+sha256 = "3f66dbf1655fb45f50e1c56da62ab01218c228807b21338d634ebcdf9d71cf46"
+
+[target.expected]
+holder = [
+  { function = "do_ssh2_kex", file = "sshd.c", line = 2374 },
+  { function = "assemble_algorithms", file = "servconf.c", line = 209 },
+  { function = "kex_assemble_names", file = "kex.c", line = 225 },
+]
+provider = [
+  { function = "compat_kex_proposal", file = "compat.c", line = 191 },
+]
+
+[[target]]
+id = "openssl-verifyfinal"
+cve = "CVE-2008-5077"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "0.9.8i"
+url = "https://www.openssl.org/source/old/0.9.x/openssl-0.9.8i.tar.gz"
+sha256 = "e8fc5fcfb715ffe925b2982aa9ca287832a93495d7fff03f17f6449f0732718c"
+
+[target.fixed]
+version = "0.9.8j"
+url = "https://www.openssl.org/source/old/0.9.x/openssl-0.9.8j.tar.gz"
+sha256 = "7131242042dbd631fbd83436f42aea1775e7c32f587fa4ada5a01df4c3ae8e8b"
+
+[target.expected]
+holder = [
+  { function = "ssl3_get_key_exchange", file = "ssl/s3_clnt.c", line = 1076 },
+  { function = "ssl3_get_server_certificate", file = "ssl/s3_clnt.c", line = 890 },
+]
+provider = [
+  { function = "EVP_VerifyFinal", file = "crypto/evp/p_verify.c", line = 65 },
+  { function = "ssl_verify_cert_chain", file = "ssl/ssl_cert.c", line = 488 },
+  { function = "X509_verify_cert", file = "crypto/x509/x509_vfy.c", line = 97 },
+]
+
+[[target]]
+id = "heartbleed"
+cve = "CVE-2014-0160"
+family = "trust-boundary"
+fit = "good"
+
+[target.vulnerable]
+version = "1.0.1f"
+url = "https://www.openssl.org/source/old/1.0.1/openssl-1.0.1f.tar.gz"
+sha256 = "6cc2a80b17d64de6b7bac985745fdaba971d54ffd7d38d3556f998d7c0c9cb5a"
+
+[target.fixed]
+version = "1.0.1g"
+url = "https://www.openssl.org/source/old/1.0.1/openssl-1.0.1g.tar.gz"
+sha256 = "53cb818c3b90e507a8348f4f5eaedb05d8bfe5358aabb508b7263cc670c3e028"
+
+[target.expected]
+holder = [
+  { function = "tls1_process_heartbeat", file = "ssl/t1_lib.c", line = 2554 },
+  { function = "dtls1_process_heartbeat", file = "ssl/d1_both.c", line = 1455 },
+]
+provider = [
+  { function = "ssl3_read_n", file = "ssl/s3_pkt.c", line = 124 },
+  { function = "ssl3_get_record", file = "ssl/s3_pkt.c", line = 284 },
+]
+
+[[target]]
+id = "pwnkit"
+cve = "CVE-2021-4034"
+family = "trust-boundary"
+fit = "partial"
+
+[target.vulnerable]
+version = "0.120"
+url = "https://www.freedesktop.org/software/polkit/releases/polkit-0.120.tar.gz"
+sha256 = "ee7a599a853117bf273548725719fa92fabd2f136915c7a4906cee98567aee03"
+
+[target.fixed]
+version = "121"
+url = "https://www.freedesktop.org/software/polkit/releases/polkit-121.tar.gz"
+sha256 = "9dc7ae341a797c994a5a36da21963f0c5c8e3e5a1780ccc2a5f52e7be01affaa"
+
+[target.expected]
+holder = [
+  { function = "main", file = "src/programs/pkexec.c", line = 435 },
+]
+provider = []
+
+[[target]]
+id = "bind-dispatch-race"
+cve = "CVE-2019-6471"
+family = "shared-state"
+fit = "good"
+
+[target.vulnerable]
+version = "9.11.7"
+url = "https://downloads.isc.org/isc/bind9/9.11.7/bind-9.11.7.tar.gz"
+sha256 = "5b9e86dc5711a1a7448356c02ddb23bb1dd78c9e02a69f9b2e2ce31d39f5a0fd"
+
+[target.fixed]
+version = "9.11.8"
+url = "https://downloads.isc.org/isc/bind9/9.11.8/bind-9.11.8.tar.gz"
+sha256 = "669fcc02a9a1864d93992e526d2186ec8923511c0260b2c037fec8ea45406651"
+
+[target.expected]
+holder = [
+  { function = "dns_dispatch_getnext", file = "lib/dns/dispatch.c", line = 3415 },
+]
+provider = [
+  { function = "udp_recv", file = "lib/dns/dispatch.c", line = 1038 },
+  { function = "tcp_recv", file = "lib/dns/dispatch.c", line = 1329 },
+  { function = "dns_dispatch_removeresponse", file = "lib/dns/dispatch.c", line = 3457 },
+  { function = "do_cancel", file = "lib/dns/dispatch.c", line = 3577 },
+]
+
+[[target]]
+id = "openssl-early-ccs"
+cve = "CVE-2014-0224"
+family = "object-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "1.0.1g"
+url = "https://www.openssl.org/source/old/1.0.1/openssl-1.0.1g.tar.gz"
+sha256 = "53cb818c3b90e507a8348f4f5eaedb05d8bfe5358aabb508b7263cc670c3e028"
+
+[target.fixed]
+version = "1.0.1h"
+url = "https://www.openssl.org/source/old/1.0.1/openssl-1.0.1h.tar.gz"
+sha256 = "9d1c8a9836aa63e2c6adb684186cbd4371c9e9dcc01d6e3bb447abf2d4d3d093"
+
+[target.expected]
+holder = [
+  { function = "ssl3_do_change_cipher_spec", file = "ssl/s3_pkt.c", line = 1421 },
+]
+provider = [
+  { function = "ssl3_read_bytes", file = "ssl/s3_pkt.c", line = 941 },
+]
+
+[[target]]
+id = "libssh-auth-state"
+cve = "CVE-2018-10933"
+family = "object-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "0.8.3"
+url = "https://www.libssh.org/files/0.8/libssh-0.8.3.tar.xz"
+sha256 = "302f31f606f2368cd3ce77d7a69f7464c18eae176e73e59102e0524401bd29d0"
+
+[target.fixed]
+version = "0.8.4"
+url = "https://www.libssh.org/files/0.8/libssh-0.8.4.tar.xz"
+sha256 = "6bb07713021a8586ba2120b2c36c468dc9ac8096d043f9b1726639aa4275b81b"
+
+[target.expected]
+holder = [
+  { function = "ssh_packet_channel_open", file = "src/messages.c", line = 1052 },
+]
+provider = [
+  { function = "ssh_packet_userauth_success", file = "src/auth.c", line = 277 },
+  { function = "ssh_packet_process", file = "src/packet.c", line = 439 },
+]
