@@ -3,6 +3,7 @@
 //!
 //! Adding a family: see `docs/families.md`.
 
+pub mod capture;
 pub mod cli;
 pub mod contract;
 pub mod families;

@@ -1,10 +1,12 @@
 //! The command line.
 
+use crate::capture;
 use crate::contract::{Classification, Family, Status};
 use crate::frontend::{self, Inputs};
 use crate::program::Models;
 use crate::scan::{self, ScanResult};
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,6 +23,18 @@ enum Cmd {
     /// Discover assumptions and report the ones nothing guarantees.
     #[command(alias = "analyze")]
     Scan(ScanArgs),
+    /// Run a build and record how it compiles each C file, for `scan`.
+    Capture(CaptureArgs),
+}
+
+#[derive(clap::Args)]
+struct CaptureArgs {
+    /// Where to write compile_commands.json.
+    #[arg(long, value_name = "DIR", default_value = ".fracture")]
+    out: PathBuf,
+    /// The build command, such as `make -j2`. Its exit code is passed on.
+    #[arg(last = true, required = true, value_name = "BUILD")]
+    build: Vec<OsString>,
 }
 
 #[derive(clap::Args)]
@@ -45,11 +59,15 @@ struct ScanArgs {
 /// Parses the command line and runs it. Exit code 2 means the scan itself
 /// failed; findings do not change the exit code.
 pub fn main() -> ExitCode {
+    if let Some(code) = capture::shim() {
+        return code;
+    }
     let result = match Cli::parse().command {
-        Cmd::Scan(args) => run_scan(args),
+        Cmd::Scan(args) => run_scan(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Capture(args) => capture::run(&args.out, &args.build),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("fracture: {e}");
             ExitCode::from(2)
@@ -67,6 +85,10 @@ fn run_scan(args: ScanArgs) -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     let inputs = Inputs::find(&args.paths, args.flags)?;
+    for (dir, _) in &inputs.databases {
+        let db = dir.join(capture::DATABASE);
+        eprintln!("fracture: using {}", db.display());
+    }
     let loaded = frontend::load(&inputs, Path::new(".fracture/fir"), models)?;
     let mut result = scan::analyze(&loaded.program, &args.family);
     result.failed = loaded.failed;
@@ -122,7 +144,11 @@ fn list(out: &mut impl Write, r: &ScanResult, saved: &Path) -> std::io::Result<(
     }
     let partial = r.units.iter().filter(|u| !u.diagnostics.is_empty());
     for u in partial {
-        writeln!(out, "partial: {}: {}", u.file, u.diagnostics[0])?;
+        let more = match u.diagnostics.len() {
+            1 => String::new(),
+            n => format!(" (and {} more errors)", n - 1),
+        };
+        writeln!(out, "partial: {}: {}{more}", u.file, u.diagnostics[0])?;
     }
     for f in &r.failed {
         writeln!(out, "not analysed: {}: {}", f.file, f.reason)?;

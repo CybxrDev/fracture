@@ -1,5 +1,6 @@
 //! Finding source files, running the frontend on them, and loading FIR.
 
+use crate::capture::DATABASE;
 use crate::ir::{Unit, FIR_VERSION};
 use crate::program::{Linker, Models, Program};
 use crate::scan::FailedFile;
@@ -35,8 +36,9 @@ struct DbEntry {
 
 impl Inputs {
     /// Sorts paths into FIR files, C files and projects. A directory is a
-    /// project if it or its `build` directory has a compile database;
-    /// otherwise all C (or else FIR) files under it are taken.
+    /// project if it, its `build` or its `.fracture` directory has a compile
+    /// database that names C files; the first such is used. Otherwise all C
+    /// (or else FIR) files under it are taken.
     pub fn find(paths: &[PathBuf], flags: Vec<String>) -> Result<Inputs, String> {
         let mut inputs = Inputs {
             flags,
@@ -49,12 +51,8 @@ impl Inputs {
             } else if path.is_file() {
                 inputs.sources.push(path.clone());
             } else if path.is_dir() {
-                let db = [path.clone(), path.join("build")]
-                    .into_iter()
-                    .find(|d| d.join("compile_commands.json").is_file());
-                if let Some(dir) = db {
-                    let files = database_files(&dir.join("compile_commands.json"))?;
-                    inputs.databases.push((dir, files));
+                if let Some(found) = find_database(path)? {
+                    inputs.databases.push(found);
                     continue;
                 }
                 let mut files = vec![];
@@ -100,6 +98,20 @@ fn normalize(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn find_database(project: &Path) -> Result<Option<(PathBuf, Vec<PathBuf>)>, String> {
+    for dir in ["", "build", ".fracture"] {
+        let dir = normalize(&project.join(dir));
+        let db = dir.join(DATABASE);
+        if db.is_file() {
+            let files = database_files(&db)?;
+            if !files.is_empty() {
+                return Ok(Some((dir, files)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn database_files(db: &Path) -> Result<Vec<PathBuf>, String> {
@@ -256,7 +268,7 @@ fn run_all(
     failed: &mut Vec<FailedFile>,
 ) -> Result<(), String> {
     type Done = Vec<(PathBuf, PathBuf)>;
-    // Returns (source, FIR) pairs and the first line of error output.
+    // Returns (source, FIR) pairs and why there might be fewer than asked for.
     let run = |batch: &[PathBuf]| -> Result<(Done, String), String> {
         let mut c = Command::new(frontend);
         c.arg("--out").arg(out);
@@ -273,9 +285,15 @@ fn run_all(
             .map(|(src, fir)| (normalize(Path::new(src)), PathBuf::from(fir)))
             .collect();
         let errors = String::from_utf8_lossy(&output.stderr);
-        let reason = match errors.lines().find(|l| !l.trim().is_empty()) {
-            Some(l) => l.trim().to_string(),
-            None => format!("the frontend produced nothing ({})", output.status),
+        let mut lines = errors
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.contains("ignoring flag:"));
+        // After a crash the error output is a stack trace.
+        let reason = match (output.status.code(), lines.next()) {
+            (None, _) => format!("the frontend crashed ({})", output.status),
+            (_, Some(l)) => l.to_string(),
+            (_, None) => format!("the frontend produced nothing ({})", output.status),
         };
         Ok((done, reason))
     };
