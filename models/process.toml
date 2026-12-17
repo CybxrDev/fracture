@@ -1,0 +1,98 @@
+# Processes, users, environment, time and program termination.
+
+[[fn]]
+names = ["exit", "_exit", "_Exit", "abort", "quick_exit", "pthread_exit", "longjmp", "siglongjmp", "_longjmp", "__assert_fail", "__assert_rtn", "__assert", "__assert_perror_fail", "err", "errx", "verr", "verrx", "__stack_chk_fail", "__chk_fail"]
+noreturn = true
+
+[[fn]]
+names = ["getenv", "secure_getenv"]
+returns_null = "ordinary"
+nonnull = [0]
+sources = [{ kind = "environment" }]
+
+[[fn]]
+names = ["setenv", "unsetenv"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+
+[[fn]]
+names = ["putenv"]
+nonnull = [0]
+success = [0]
+
+[[fn]]
+names = ["getopt", "getopt_long", "getopt_long_only"]
+failure = [-1, 63]
+
+[[fn]]
+names = ["system"]
+failure = [-1]
+sinks = [{ arg = 0, role = "command" }]
+
+[[fn]]
+names = ["execl", "execlp", "execle", "execv", "execvp", "execve", "execvpe"]
+nonnull = [0]
+failure = [-1]
+sinks = [{ arg = 0, role = "command" }]
+
+[[fn]]
+names = ["fexecve", "fork", "vfork", "wait", "waitpid", "wait3", "wait4", "sched_yield", "sysconf", "prctl", "ptrace"]
+failure = [-1]
+
+[[fn]]
+names = ["posix_spawn", "posix_spawnp"]
+nonnull = [1]
+success = [0]
+sinks = [{ arg = 1, role = "command" }]
+
+[[fn]]
+names = ["setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid", "setgroups", "initgroups", "setsid", "setpgid", "chroot", "daemon", "kill", "killpg", "raise", "nice", "setrlimit", "getrlimit", "getrusage", "gethostname", "sethostname", "uname", "gettimeofday", "clock_gettime", "nanosleep", "usleep", "setitimer", "getitimer", "getloadavg", "getgroups"]
+failure = [-1]
+
+[[fn]]
+names = ["getpwnam", "getpwuid", "getgrnam", "getgrgid", "getpwent", "getgrent", "getspnam", "getlogin", "getutent", "getutxent", "getutline", "getutxline"]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["getpwnam_r", "getpwuid_r", "getgrnam_r", "getgrgid_r", "getlogin_r"]
+success = [0]
+
+[[fn]]
+names = ["getpass", "crypt"]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["localtime", "gmtime", "localtime_r", "gmtime_r", "ctime", "asctime", "ctime_r", "asctime_r"]
+returns_null = "ordinary"
+nonnull = [0]
+
+[[fn]]
+names = ["strptime"]
+returns_null = "ordinary"
+nonnull = [0, 1, 2]
+
+[[fn]]
+names = ["mktime", "timegm", "time"]
+failure = [-1]
+
+[[fn]]
+names = ["strftime"]
+failure = [0]
+nonnull = [0, 2, 3]
+sinks = [{ arg = 1, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["atexit", "at_quick_exit"]
+success = [0]
+registers = [{ context = "exit", arg = 0 }]
+
+[[fn]]
+names = ["on_exit"]
+success = [0]
+registers = [{ context = "exit", arg = 0, data = 1 }]
+
+# What the `errno` macro calls, on glibc and macOS.
+[[fn]]
+names = ["__errno_location", "___errno_location", "__error"]
+returns_null = "never"

@@ -1,0 +1,18 @@
+[package]
+name = "fracture"
+version = "0.1.0"
+edition = "2021"
+description = "Finds security problems caused by mismatched implicit assumptions between parts of a C program"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+debug = 1

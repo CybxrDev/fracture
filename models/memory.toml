@@ -1,0 +1,119 @@
+# Allocation, mappings and raw memory. Schema: `FnModel` in src/program/models.rs.
+
+[[fn]]
+names = ["malloc", "valloc"]
+returns_null = "allocation"
+allocates = [{ kind = "heap" }]
+sinks = [{ arg = 0, role = "alloc_size" }]
+
+[[fn]]
+names = ["calloc", "aligned_alloc", "memalign"]
+returns_null = "allocation"
+allocates = [{ kind = "heap" }]
+sinks = [{ arg = 0, role = "alloc_size" }, { arg = 1, role = "alloc_size" }]
+
+[[fn]]
+names = ["realloc"]
+returns_null = "allocation"
+allocates = [{ kind = "heap" }]
+frees = [{ arg = 0, kind = "heap", on_success_only = true }]
+sinks = [{ arg = 1, role = "alloc_size" }]
+
+[[fn]]
+names = ["reallocarray"]
+returns_null = "allocation"
+allocates = [{ kind = "heap" }]
+frees = [{ arg = 0, kind = "heap", on_success_only = true }]
+sinks = [{ arg = 1, role = "alloc_size" }, { arg = 2, role = "alloc_size" }]
+
+[[fn]]
+names = ["posix_memalign"]
+allocates = [{ kind = "heap", out = 0 }]
+failure = [[1, 4095]]
+success = [0]
+nonnull = [0]
+sinks = [{ arg = 2, role = "alloc_size" }]
+
+[[fn]]
+names = ["free", "cfree"]
+frees = [{ arg = 0, kind = "heap" }]
+
+[[fn]]
+names = ["alloca", "__builtin_alloca"]
+returns_null = "never"
+sinks = [{ arg = 0, role = "alloc_size" }]
+
+# mmap reports failure as MAP_FAILED, which is -1 and not NULL.
+[[fn]]
+names = ["mmap", "mmap64", "mremap"]
+returns_null = "never"
+failure = [-1]
+allocates = [{ kind = "mapping" }]
+sinks = [{ arg = 1, role = "alloc_size" }]
+
+[[fn]]
+names = ["munmap"]
+frees = [{ arg = 0, kind = "mapping", on_success_only = true }]
+failure = [-1]
+success = [0]
+
+[[fn]]
+names = ["mprotect", "msync", "madvise", "mlock", "munlock"]
+failure = [-1]
+success = [0]
+
+[[fn]]
+names = ["memcpy", "memmove"]
+returns_arg = 0
+nonnull = [0, 1]
+flows = [{ from = 1, to = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["mempcpy"]
+nonnull = [0, 1]
+returns_null = "never"
+flows = [{ from = 1, to = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["memset"]
+returns_arg = 0
+nonnull = [0]
+sinks = [{ arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["bzero", "explicit_bzero"]
+nonnull = [0]
+sinks = [{ arg = 1, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["bcopy"]
+nonnull = [0, 1]
+flows = [{ from = 0, to = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1 }]
+
+[[fn]]
+names = ["memcmp", "bcmp"]
+nonnull = [0, 1]
+sinks = [{ arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["memchr", "memrchr"]
+returns_null = "ordinary"
+nonnull = [0]
+
+[[fn]]
+names = ["memmem"]
+returns_null = "ordinary"
+nonnull = [0, 2]
+
+[[fn]]
+names = ["__builtin_expect", "__builtin_expect_with_probability", "__builtin_assume_aligned", "__builtin_launder"]
+returns_arg = 0
+signal_safe = true
+
+[[fn]]
+names = ["__builtin_unreachable", "__builtin_trap"]
+noreturn = true
+signal_safe = true

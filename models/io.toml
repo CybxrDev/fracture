@@ -1,0 +1,338 @@
+# File descriptors, sockets, stdio, directories and name lookup.
+
+[[fn]]
+names = ["open", "open64", "creat"]
+nonnull = [0]
+failure = [-1]
+allocates = [{ kind = "fd" }]
+sinks = [{ arg = 0, role = "path" }]
+
+[[fn]]
+names = ["openat", "openat64"]
+nonnull = [1]
+failure = [-1]
+allocates = [{ kind = "fd" }]
+sinks = [{ arg = 1, role = "path" }]
+
+[[fn]]
+names = ["socket", "accept", "accept4", "dup", "epoll_create", "epoll_create1", "eventfd", "inotify_init", "inotify_init1", "signalfd", "timerfd_create", "memfd_create", "mkstemp", "mkostemp"]
+failure = [-1]
+allocates = [{ kind = "fd" }]
+
+[[fn]]
+names = ["close"]
+failure = [-1]
+success = [0]
+frees = [{ arg = 0, kind = "fd" }]
+
+[[fn]]
+names = ["pipe", "pipe2"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+allocates = [{ kind = "fd", out = 0 }]
+
+[[fn]]
+names = ["socketpair"]
+nonnull = [3]
+failure = [-1]
+success = [0]
+allocates = [{ kind = "fd", out = 3 }]
+
+[[fn]]
+names = ["dup2", "dup3", "fcntl", "ioctl", "lseek", "poll", "ppoll", "select", "pselect", "epoll_wait", "epoll_pwait"]
+failure = [-1]
+
+[[fn]]
+names = ["bind", "connect", "listen", "shutdown", "setsockopt", "getsockopt", "getsockname", "getpeername", "epoll_ctl", "fsync", "fdatasync", "ftruncate", "truncate", "stat", "fstat", "lstat", "fstatat", "chmod", "fchmod", "fchmodat", "chown", "fchown", "lchown", "fchownat", "access", "faccessat", "unlink", "unlinkat", "rename", "renameat", "link", "linkat", "symlink", "symlinkat", "mkdir", "mkdirat", "rmdir", "chdir", "fchdir", "mkfifo", "mknod", "utimes", "utimensat", "futimens", "tcgetattr", "tcsetattr", "flock", "remove"]
+failure = [-1]
+success = [0]
+
+[[fn]]
+names = ["stat", "lstat", "chmod", "chown", "lchown", "access", "unlink", "rmdir", "mkdir", "chdir", "truncate", "remove", "rename", "opendir", "chroot"]
+nonnull = [0]
+sinks = [{ arg = 0, role = "path" }]
+
+[[fn]]
+names = ["read"]
+failure = [-1]
+sources = [{ kind = "file", out = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1 }]
+
+[[fn]]
+names = ["pread", "pread64"]
+failure = [-1]
+sources = [{ kind = "file", out = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1 }]
+
+[[fn]]
+names = ["readv", "preadv"]
+failure = [-1]
+sources = [{ kind = "file", out = 1 }]
+
+[[fn]]
+names = ["recv", "recvfrom"]
+failure = [-1]
+sources = [{ kind = "network", out = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1 }]
+
+[[fn]]
+names = ["recvmsg", "recvmmsg"]
+failure = [-1]
+sources = [{ kind = "network", out = 1 }]
+
+[[fn]]
+names = ["write", "pwrite", "send", "sendto"]
+failure = [-1]
+sinks = [{ arg = 2, role = "size", buffer = 1 }]
+
+[[fn]]
+names = ["writev", "sendmsg", "sendfile", "splice"]
+failure = [-1]
+
+[[fn]]
+names = ["readlink"]
+nonnull = [0, 1]
+failure = [-1]
+sources = [{ kind = "file", out = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1 }]
+
+[[fn]]
+names = ["readlinkat"]
+nonnull = [1, 2]
+failure = [-1]
+sources = [{ kind = "file", out = 2 }]
+sinks = [{ arg = 3, role = "size", buffer = 2 }]
+
+[[fn]]
+names = ["fopen", "fopen64"]
+returns_null = "ordinary"
+nonnull = [0, 1]
+allocates = [{ kind = "file" }]
+sinks = [{ arg = 0, role = "path" }]
+
+[[fn]]
+names = ["fdopen", "tmpfile", "fmemopen", "open_memstream"]
+returns_null = "ordinary"
+allocates = [{ kind = "file" }]
+
+[[fn]]
+names = ["freopen"]
+returns_null = "ordinary"
+nonnull = [2]
+
+[[fn]]
+names = ["fclose"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+frees = [{ arg = 0, kind = "file" }]
+
+[[fn]]
+names = ["popen"]
+returns_null = "ordinary"
+nonnull = [0, 1]
+allocates = [{ kind = "pipe" }]
+sinks = [{ arg = 0, role = "command" }]
+
+[[fn]]
+names = ["pclose"]
+nonnull = [0]
+failure = [-1]
+frees = [{ arg = 0, kind = "pipe" }]
+
+[[fn]]
+names = ["fgets"]
+returns_null = "ordinary"
+nonnull = [0, 2]
+sources = [{ kind = "file", out = 0 }]
+sinks = [{ arg = 1, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["gets"]
+returns_null = "ordinary"
+nonnull = [0]
+sources = [{ kind = "user", out = 0 }]
+
+[[fn]]
+names = ["fread"]
+nonnull = [0, 3]
+sources = [{ kind = "file", out = 0 }]
+sinks = [{ arg = 1, role = "size", buffer = 0 }, { arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["fwrite"]
+nonnull = [0, 3]
+sinks = [{ arg = 1, role = "size", buffer = 0 }, { arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["getline"]
+nonnull = [0, 1, 2]
+failure = [-1]
+allocates = [{ kind = "heap", out = 0 }]
+sources = [{ kind = "file", out = 0 }]
+
+[[fn]]
+names = ["getdelim"]
+nonnull = [0, 1, 3]
+failure = [-1]
+allocates = [{ kind = "heap", out = 0 }]
+sources = [{ kind = "file", out = 0 }]
+
+[[fn]]
+names = ["fgetc", "getc", "_IO_getc", "getc_unlocked"]
+nonnull = [0]
+failure = [-1]
+sources = [{ kind = "file" }]
+
+[[fn]]
+names = ["getchar", "getchar_unlocked"]
+failure = [-1]
+sources = [{ kind = "user" }]
+
+[[fn]]
+names = ["scanf"]
+nonnull = [0]
+failure = [-1]
+sources = [{ kind = "user", out = 1, rest = true }]
+sinks = [{ arg = 0, role = "format" }]
+
+[[fn]]
+names = ["fscanf"]
+nonnull = [0, 1]
+failure = [-1]
+sources = [{ kind = "file", out = 2, rest = true }]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["printf", "vprintf"]
+nonnull = [0]
+failure = [[-2147483648, -1]]
+sinks = [{ arg = 0, role = "format" }]
+
+[[fn]]
+names = ["fprintf", "vfprintf", "dprintf", "vdprintf"]
+nonnull = [1]
+failure = [[-2147483648, -1]]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["syslog", "vsyslog"]
+nonnull = [1]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["fputs", "fputc", "putc", "ungetc"]
+nonnull = [1]
+failure = [-1]
+
+[[fn]]
+names = ["puts"]
+nonnull = [0]
+failure = [-1]
+
+[[fn]]
+names = ["fflush", "fseek", "fseeko", "fsetpos", "fgetpos"]
+failure = [-1]
+success = [0]
+
+[[fn]]
+names = ["fseek", "fseeko", "ftell", "ftello", "rewind", "feof", "ferror", "fileno", "clearerr"]
+nonnull = [0]
+
+[[fn]]
+names = ["ftell", "ftello", "fileno"]
+failure = [-1]
+
+[[fn]]
+names = ["opendir", "fdopendir"]
+returns_null = "ordinary"
+allocates = [{ kind = "dir" }]
+
+[[fn]]
+names = ["readdir", "readdir64"]
+returns_null = "ordinary"
+nonnull = [0]
+sources = [{ kind = "file" }]
+
+[[fn]]
+names = ["closedir"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+frees = [{ arg = 0, kind = "dir" }]
+
+[[fn]]
+names = ["scandir"]
+callbacks = [2, 3]
+failure = [-1]
+allocates = [{ kind = "heap", out = 1 }]
+
+[[fn]]
+names = ["nftw", "ftw"]
+callbacks = [1]
+failure = [-1]
+
+[[fn]]
+names = ["glob"]
+callbacks = [2]
+success = [0]
+allocates = [{ kind = "glob", out = 3 }]
+
+[[fn]]
+names = ["globfree"]
+frees = [{ arg = 0, kind = "glob" }]
+
+[[fn]]
+names = ["realpath"]
+returns_null = "ordinary"
+nonnull = [0]
+
+[[fn]]
+names = ["canonicalize_file_name", "getcwd", "get_current_dir_name", "ttyname", "ptsname"]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["dirname", "basename"]
+returns_null = "never"
+
+[[fn]]
+names = ["getaddrinfo"]
+success = [0]
+allocates = [{ kind = "addrinfo", out = 3 }]
+
+[[fn]]
+names = ["freeaddrinfo"]
+frees = [{ arg = 0, kind = "addrinfo" }]
+
+[[fn]]
+names = ["getnameinfo"]
+success = [0]
+sources = [{ kind = "network", out = 2 }]
+
+[[fn]]
+names = ["gethostbyname", "gethostbyname2", "gethostbyaddr", "getservbyname", "getservbyport", "getprotobyname", "getprotobynumber", "inet_ntop", "if_indextoname"]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["inet_pton"]
+failure = [-1, 0]
+success = [1]
+nonnull = [1, 2]
+
+[[fn]]
+names = ["inet_aton"]
+failure = [0]
+nonnull = [0, 1]
+
+[[fn]]
+names = ["inet_ntoa"]
+returns_null = "never"
+
+[[fn]]
+names = ["ntohl", "ntohs", "htonl", "htons", "bswap_16", "bswap_32", "bswap_64", "__bswap_16", "__bswap_32", "__bswap_64", "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64", "be16toh", "be32toh", "be64toh", "le16toh", "le32toh", "le64toh"]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["dlopen", "dlsym"]
+returns_null = "ordinary"

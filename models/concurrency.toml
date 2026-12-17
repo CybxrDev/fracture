@@ -1,0 +1,128 @@
+# Threads, locks and signal registration.
+
+[[fn]]
+names = ["pthread_create"]
+nonnull = [0, 2]
+success = [0]
+failure = [[1, 4095]]
+registers = [{ context = "thread", arg = 2, data = 3 }]
+
+[[fn]]
+names = ["thrd_create"]
+registers = [{ context = "thread", arg = 1, data = 2 }]
+
+[[fn]]
+names = ["pthread_atfork"]
+registers = [{ context = "exit", arg = 0 }, { context = "exit", arg = 1 }, { context = "exit", arg = 2 }]
+
+[[fn]]
+names = ["pthread_key_create"]
+registers = [{ context = "exit", arg = 1 }]
+
+[[fn]]
+names = ["pthread_once", "call_once"]
+callbacks = [1]
+
+# signal() returns SIG_ERR, which is -1, on failure.
+[[fn]]
+names = ["signal", "bsd_signal", "sysv_signal", "__sysv_signal", "ssignal"]
+failure = [-1]
+registers = [{ context = "signal", arg = 1, signal = 0 }]
+
+[[fn]]
+names = ["sigset"]
+failure = [-1]
+registers = [{ context = "signal", arg = 1, signal = 0 }]
+
+# The field spellings cover glibc, musl and macOS headers.
+[[fn]]
+names = ["sigaction"]
+failure = [-1]
+success = [0]
+registers = [{ context = "signal", arg = 1, signal = 0, fields = ["sa_handler", "sa_sigaction", "__sa_handler", "__sa_sigaction"] }]
+
+[[fn]]
+names = ["pthread_mutex_lock", "mtx_lock", "pthread_spin_lock", "pthread_rwlock_wrlock"]
+nonnull = [0]
+success = [0]
+locks = [{ arg = 0, op = "acquire" }]
+
+[[fn]]
+names = ["pthread_rwlock_rdlock"]
+nonnull = [0]
+success = [0]
+locks = [{ arg = 0, op = "acquire", shared = true }]
+
+[[fn]]
+names = ["pthread_mutex_trylock", "pthread_mutex_timedlock", "mtx_trylock", "mtx_timedlock", "pthread_spin_trylock", "pthread_rwlock_trywrlock", "pthread_rwlock_timedwrlock"]
+nonnull = [0]
+success = [0]
+locks = [{ arg = 0, op = "try_acquire" }]
+
+[[fn]]
+names = ["pthread_rwlock_tryrdlock", "pthread_rwlock_timedrdlock"]
+nonnull = [0]
+success = [0]
+locks = [{ arg = 0, op = "try_acquire", shared = true }]
+
+[[fn]]
+names = ["pthread_mutex_unlock", "mtx_unlock", "pthread_spin_unlock", "pthread_rwlock_unlock"]
+nonnull = [0]
+success = [0]
+locks = [{ arg = 0, op = "release" }]
+
+[[fn]]
+names = ["flockfile"]
+nonnull = [0]
+locks = [{ arg = 0, op = "acquire" }]
+
+[[fn]]
+names = ["ftrylockfile"]
+nonnull = [0]
+success = [0]
+locks = [{ arg = 0, op = "try_acquire" }]
+
+[[fn]]
+names = ["funlockfile"]
+nonnull = [0]
+locks = [{ arg = 0, op = "release" }]
+
+[[fn]]
+names = ["pthread_cond_wait", "pthread_cond_timedwait", "cnd_wait", "cnd_timedwait"]
+nonnull = [0, 1]
+success = [0]
+locks = [{ arg = 1, op = "wait" }]
+
+[[fn]]
+names = ["sem_wait"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+locks = [{ arg = 0, op = "acquire" }]
+
+[[fn]]
+names = ["sem_trywait", "sem_timedwait"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+locks = [{ arg = 0, op = "try_acquire" }]
+
+[[fn]]
+names = ["sem_post"]
+nonnull = [0]
+failure = [-1]
+success = [0]
+locks = [{ arg = 0, op = "release" }]
+
+[[fn]]
+names = ["pthread_mutex_init", "pthread_mutex_destroy", "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_signal", "pthread_cond_broadcast", "pthread_rwlock_init", "pthread_rwlock_destroy", "pthread_join", "pthread_detach", "pthread_cancel", "pthread_kill", "pthread_sigmask"]
+success = [0]
+
+[[fn]]
+names = ["pthread_getspecific"]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["sigprocmask", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigpending"]
+failure = [-1]
+success = [0]

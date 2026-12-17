@@ -1,0 +1,14 @@
+//! Fracture's engine: links FIR units into a program, lets each family
+//! discover assumptions and guarantees in it, and reports the mismatches.
+//!
+//! Adding a family: see `docs/families.md`.
+
+pub mod cli;
+pub mod contract;
+pub mod families;
+pub mod frontend;
+pub mod ir;
+pub mod program;
+pub mod scan;
+#[doc(hidden)]
+pub mod testkit;

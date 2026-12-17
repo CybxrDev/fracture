@@ -1,0 +1,195 @@
+# Strings, conversion, formatting into memory.
+
+[[fn]]
+names = ["strlen", "wcslen"]
+nonnull = [0]
+
+[[fn]]
+names = ["strnlen"]
+nonnull = [0]
+
+[[fn]]
+names = ["strcmp", "strncmp", "strcasecmp", "strncasecmp", "strcoll", "strspn", "strcspn"]
+nonnull = [0, 1]
+
+[[fn]]
+names = ["strcpy", "strcat"]
+returns_arg = 0
+nonnull = [0, 1]
+flows = [{ from = 1, to = 0 }]
+sinks = [{ arg = 1, role = "unbounded_copy", buffer = 0 }]
+
+[[fn]]
+names = ["stpcpy"]
+returns_null = "never"
+nonnull = [0, 1]
+flows = [{ from = 1, to = 0 }]
+sinks = [{ arg = 1, role = "unbounded_copy", buffer = 0 }]
+
+[[fn]]
+names = ["strncpy", "strncat"]
+returns_arg = 0
+nonnull = [0, 1]
+flows = [{ from = 1, to = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["stpncpy", "strlcpy", "strlcat"]
+nonnull = [0, 1]
+flows = [{ from = 1, to = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["strchr", "strrchr", "index", "rindex", "wcschr"]
+returns_null = "ordinary"
+nonnull = [0]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strchrnul"]
+returns_null = "never"
+nonnull = [0]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strstr", "strcasestr", "strpbrk"]
+returns_null = "ordinary"
+nonnull = [0, 1]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strtok"]
+returns_null = "ordinary"
+nonnull = [1]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strtok_r"]
+returns_null = "ordinary"
+nonnull = [1, 2]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strsep"]
+returns_null = "ordinary"
+nonnull = [0, 1]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strdup", "strndup", "wcsdup"]
+returns_null = "allocation"
+nonnull = [0]
+allocates = [{ kind = "heap" }]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strerror", "strsignal"]
+returns_null = "never"
+
+[[fn]]
+names = ["atoi", "atol", "atoll", "atof"]
+nonnull = [0]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["strtol", "strtoll", "strtoul", "strtoull", "strtod", "strtof", "strtold", "strtoimax", "strtoumax"]
+nonnull = [0]
+flows = [{ from = 0 }]
+
+[[fn]]
+names = ["sprintf"]
+nonnull = [0, 1]
+failure = [[-2147483648, -1]]
+flows = [{ from = 2, to = 0, rest = true }]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["vsprintf"]
+nonnull = [0, 1]
+failure = [[-2147483648, -1]]
+flows = [{ from = 2, to = 0 }]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["snprintf"]
+nonnull = [2]
+failure = [[-2147483648, -1]]
+flows = [{ from = 3, to = 0, rest = true }]
+sinks = [{ arg = 2, role = "format" }, { arg = 1, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["vsnprintf"]
+nonnull = [2]
+failure = [[-2147483648, -1]]
+flows = [{ from = 3, to = 0 }]
+sinks = [{ arg = 2, role = "format" }, { arg = 1, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["asprintf", "vasprintf"]
+nonnull = [0, 1]
+failure = [-1]
+allocates = [{ kind = "heap", out = 0 }]
+flows = [{ from = 2, to = 0, rest = true }]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["sscanf"]
+nonnull = [0, 1]
+failure = [-1]
+flows = [{ from = 0, to = 2 }]
+sinks = [{ arg = 1, role = "format" }]
+
+[[fn]]
+names = ["setlocale", "nl_langinfo"]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["iconv_open"]
+failure = [-1]
+allocates = [{ kind = "iconv" }]
+
+[[fn]]
+names = ["iconv_close"]
+frees = [{ arg = 0, kind = "iconv" }]
+
+[[fn]]
+names = ["regcomp"]
+success = [0]
+nonnull = [0, 1]
+allocates = [{ kind = "regex", out = 0 }]
+
+[[fn]]
+names = ["regfree"]
+frees = [{ arg = 0, kind = "regex" }]
+
+[[fn]]
+names = ["qsort"]
+callbacks = [3]
+
+[[fn]]
+names = ["qsort_r"]
+callbacks = [3]
+
+[[fn]]
+names = ["bsearch"]
+callbacks = [4]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["lfind"]
+callbacks = [4]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["tsearch"]
+callbacks = [2]
+returns_null = "allocation"
+
+[[fn]]
+names = ["tfind", "tdelete"]
+callbacks = [2]
+returns_null = "ordinary"
+
+[[fn]]
+names = ["twalk"]
+callbacks = [1]

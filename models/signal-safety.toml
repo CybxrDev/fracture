@@ -1,0 +1,151 @@
+# Which functions may be called from an asynchronous signal handler.
+
+# POSIX.1-2017 (with POSIX.1-2024 additions), 2.4.3 Signal Actions.
+[[fn]]
+names = [
+  "_Exit", "_exit", "abort", "accept", "access", "aio_error", "aio_return",
+  "aio_suspend", "alarm", "bind", "cfgetispeed", "cfgetospeed", "cfsetispeed",
+  "cfsetospeed", "chdir", "chmod", "chown", "clock_gettime", "close",
+  "connect", "creat", "dup", "dup2", "dup3", "execl", "execle", "execv",
+  "execve", "faccessat", "fchdir", "fchmod", "fchmodat", "fchown", "fchownat",
+  "fcntl", "fdatasync", "fexecve", "ffs", "fork", "_Fork", "fstat", "fstatat",
+  "fsync", "ftruncate", "futimens", "getegid", "geteuid", "getgid",
+  "getgroups", "getpeername", "getpgrp", "getpid", "getppid", "getsockname",
+  "getsockopt", "getuid", "htonl", "htons", "kill", "killpg", "link",
+  "linkat", "listen", "longjmp", "lseek", "lstat", "memccpy", "memchr",
+  "memcmp", "memcpy", "memmove", "memset", "mkdir", "mkdirat", "mkfifo",
+  "mkfifoat", "mknod", "mknodat", "ntohl", "ntohs", "open", "openat", "pause",
+  "pipe", "pipe2", "poll", "posix_trace_event", "pselect", "pthread_kill",
+  "pthread_self", "pthread_sigmask", "quick_exit", "raise", "read",
+  "readlink", "readlinkat", "recv", "recvfrom", "recvmsg", "rename",
+  "renameat", "rmdir", "select", "sem_post", "send", "sendmsg", "sendto",
+  "setgid", "setpgid", "setsid", "setsockopt", "setuid", "shutdown",
+  "sigaction", "sigaddset", "sigdelset", "sigemptyset", "sigfillset",
+  "sigismember", "siglongjmp", "signal", "sigpause", "sigpending",
+  "sigprocmask", "sigqueue", "sigset", "sigsuspend", "sleep", "sockatmark",
+  "socket", "socketpair", "stat", "stpcpy", "stpncpy", "strcat", "strchr",
+  "strcmp", "strcpy", "strcspn", "strlen", "strncat", "strncmp", "strncpy",
+  "strnlen", "strpbrk", "strrchr", "strspn", "strstr", "strtok_r", "symlink",
+  "symlinkat", "tcdrain", "tcflow", "tcflush", "tcgetattr", "tcgetpgrp",
+  "tcsendbreak", "tcsetattr", "tcsetpgrp", "time", "timer_getoverrun",
+  "timer_gettime", "timer_settime", "times", "umask", "uname", "unlink",
+  "unlinkat", "utime", "utimensat", "utimes", "wait", "waitpid", "wcschr",
+  "wcslen", "write",
+]
+signal_safe = true
+
+# Not on the list, but plain system calls or pure functions on Linux.
+[[fn]]
+names = [
+  "__errno_location", "___errno_location", "__error", "bzero", "bcmp", "bcopy", "explicit_bzero",
+  "strcasecmp", "strncasecmp", "strlcpy", "strlcat", "strchrnul", "index",
+  "rindex", "gettid", "wait3", "wait4", "gettimeofday", "setitimer",
+  "getitimer", "nanosleep", "usleep", "ioctl", "readv", "writev", "pread",
+  "pwrite", "accept4", "epoll_wait", "epoll_ctl", "ppoll", "isatty",
+  "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid",
+  "getresuid", "getresgid", "sched_yield", "getrlimit", "setrlimit", "tgkill",
+  "sigsetjmp", "__sigsetjmp", "_setjmp", "setjmp",
+  "isalpha", "isdigit", "isspace", "isalnum", "isprint", "isupper", "islower",
+  "ispunct", "isxdigit", "toupper", "tolower", "abs", "labs",
+]
+signal_safe = true
+
+# The heap: glibc's allocator holds a lock and is inconsistent mid-operation.
+[[fn]]
+names = ["malloc", "calloc", "realloc", "reallocarray", "free", "cfree", "valloc", "memalign", "aligned_alloc", "posix_memalign"]
+signal_safe = false
+signal_hazards = ["heap", "lock"]
+
+[[fn]]
+names = [
+  "strdup", "strndup", "wcsdup", "asprintf", "vasprintf", "getcwd",
+  "get_current_dir_name", "canonicalize_file_name", "realpath", "opendir",
+  "fdopendir", "closedir", "scandir", "glob", "globfree", "regcomp",
+  "regexec", "regfree", "getaddrinfo", "freeaddrinfo", "getnameinfo",
+  "setenv", "unsetenv", "putenv", "tsearch", "tdelete", "dlopen", "dlclose",
+  "dlsym", "dlerror", "setlocale", "iconv_open", "iconv_close", "atexit",
+  "on_exit", "pthread_create", "pthread_exit", "initgroups", "qsort", "qsort_r",
+  "backtrace_symbols",
+]
+signal_safe = false
+signal_hazards = ["heap", "lock"]
+
+# stdio: every stream has a lock and a buffer, some calls allocate.
+[[fn]]
+names = [
+  "printf", "vprintf", "fprintf", "vfprintf", "puts", "fputs", "putchar",
+  "fputc", "putc", "fwrite", "fread", "fgets", "gets", "fgetc", "getc",
+  "getchar", "ungetc", "fflush", "fseek", "fseeko", "ftell", "ftello",
+  "rewind", "scanf", "fscanf", "setvbuf", "setbuf", "setlinebuf", "perror",
+  "warn", "warnx", "vwarn", "vwarnx", "err", "errx", "verr", "verrx", "psignal",
+  "__assert_fail", "__assert_rtn",
+]
+signal_safe = false
+signal_hazards = ["stdio", "lock"]
+
+[[fn]]
+names = ["fopen", "fopen64", "fdopen", "freopen", "fclose", "popen", "pclose", "tmpfile", "getline", "getdelim", "open_memstream", "fmemopen"]
+signal_safe = false
+signal_hazards = ["stdio", "lock", "heap"]
+
+# Formatting into memory: may allocate for wide or floating point output and
+# reads the locale, but takes no stream lock.
+[[fn]]
+names = ["sprintf", "vsprintf", "snprintf", "vsnprintf", "sscanf", "vsscanf", "dprintf", "vdprintf", "strftime"]
+signal_safe = false
+signal_hazards = ["state"]
+
+# syslog takes a lock and builds its message through stdio on the heap.
+[[fn]]
+names = ["syslog", "vsyslog", "openlog", "closelog"]
+signal_safe = false
+signal_hazards = ["heap", "lock", "stdio"]
+
+# exit runs atexit handlers and flushes stdio.
+[[fn]]
+names = ["exit"]
+signal_safe = false
+signal_hazards = ["stdio", "lock", "heap", "state"]
+
+# Time zone data is loaded under a lock, on the heap, into static buffers.
+[[fn]]
+names = ["localtime", "localtime_r", "gmtime", "gmtime_r", "ctime", "ctime_r", "mktime", "timegm", "tzset"]
+signal_safe = false
+signal_hazards = ["heap", "lock", "state"]
+
+# Databases and resolvers read files or sockets into static, allocated state.
+[[fn]]
+names = [
+  "getpwnam", "getpwuid", "getpwnam_r", "getpwuid_r", "getpwent", "setpwent",
+  "endpwent", "getgrnam", "getgrgid", "getgrnam_r", "getgrgid_r", "getgrent",
+  "setgrent", "endgrent", "getspnam", "getlogin", "getlogin_r",
+  "gethostbyname", "gethostbyname2", "gethostbyaddr", "getservbyname",
+  "getservbyport", "getprotobyname", "getprotobynumber", "getutent",
+  "getutline", "pututline", "getutxent", "getutxline", "pututxline",
+]
+signal_safe = false
+signal_hazards = ["heap", "lock", "state"]
+
+[[fn]]
+names = [
+  "strtok", "strerror", "strerror_r", "strsignal", "asctime", "asctime_r", "inet_ntoa",
+  "getenv", "secure_getenv", "readdir", "readdir64", "rand", "srand",
+  "drand48", "lrand48", "crypt", "ttyname", "ptsname", "getopt",
+  "getopt_long", "nl_langinfo", "basename", "dirname",
+]
+signal_safe = false
+signal_hazards = ["state"]
+
+[[fn]]
+names = [
+  "random", "srandom", "arc4random", "arc4random_buf", "arc4random_uniform",
+  "system", "sem_wait", "sem_timedwait",
+  "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_trylock",
+  "pthread_mutex_timedlock", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
+  "pthread_rwlock_unlock", "pthread_spin_lock", "pthread_spin_unlock",
+  "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_signal",
+  "pthread_cond_broadcast", "pthread_once", "pthread_join", "mtx_lock",
+  "mtx_unlock", "flockfile", "funlockfile",
+]
+signal_safe = false
+signal_hazards = ["lock"]

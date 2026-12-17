@@ -1,0 +1,387 @@
+//! Models: what library functions do, as data (ADR 0004).
+//!
+//! The shipped files in `models/` are embedded in the binary. Each file is a
+//! list of `[[fn]]` entries; one entry can describe several functions and one
+//! function can appear in several entries, which add up. A user file given
+//! with `--model` replaces, field by field, what the shipped files say.
+
+use super::ranges::Ranges;
+use serde::{Deserialize, Deserializer};
+use std::collections::BTreeMap;
+
+const SHIPPED: &[(&str, &str)] = &[
+    ("memory.toml", include_str!("../../models/memory.toml")),
+    ("strings.toml", include_str!("../../models/strings.toml")),
+    ("io.toml", include_str!("../../models/io.toml")),
+    ("process.toml", include_str!("../../models/process.toml")),
+    (
+        "concurrency.toml",
+        include_str!("../../models/concurrency.toml"),
+    ),
+    (
+        "signal-safety.toml",
+        include_str!("../../models/signal-safety.toml"),
+    ),
+];
+
+/// Everything known about one library function. An absent field means
+/// "not described", never "does not".
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FnModel {
+    /// Whether the returned pointer can be NULL, and why.
+    pub returns_null: Option<NullKind>,
+    /// The function returns its N-th argument (from 0) when it succeeds.
+    pub returns_arg: Option<u32>,
+    /// Return values that mean failure: integers or `[lo, hi]` pairs.
+    #[serde(deserialize_with = "ranges")]
+    pub failure: Ranges,
+    /// Return values that mean success, where that is a small set.
+    #[serde(deserialize_with = "ranges")]
+    pub success: Ranges,
+    /// Pointer arguments that must not be NULL.
+    pub nonnull: Vec<u32>,
+    pub allocates: Vec<Allocates>,
+    pub frees: Vec<Frees>,
+    pub noreturn: bool,
+    /// `true`: on the POSIX async-signal-safe list. `false`: known not to be.
+    pub signal_safe: Option<bool>,
+    /// Why it is unsafe in a signal handler.
+    pub signal_hazards: Vec<Hazard>,
+    /// Where untrusted data comes out.
+    pub sources: Vec<Source>,
+    /// Arguments that are dangerous when untrusted.
+    pub sinks: Vec<Sink>,
+    /// Data copied between arguments, e.g. `memcpy` from 1 to 0.
+    pub flows: Vec<DataFlow>,
+    pub locks: Vec<LockOp>,
+    /// Functions handed over to be run later in another context.
+    pub registers: Vec<Registers>,
+    /// Function arguments called before this function returns.
+    pub callbacks: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NullKind {
+    Never,
+    /// Only when memory runs out.
+    Allocation,
+    /// On ordinary paths: not found, end of input, bad argument.
+    Ordinary,
+}
+
+/// The function gives the caller ownership of a resource.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allocates {
+    /// `heap`, `file`, `fd`, `dir`, `mapping`, ... matched against [`Frees`].
+    pub kind: String,
+    /// Stored through this pointer argument; absent means returned.
+    pub out: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frees {
+    pub arg: u32,
+    pub kind: String,
+    /// Freed only if the call succeeds, like `realloc`.
+    #[serde(default)]
+    pub on_success_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hazard {
+    /// Uses the malloc heap.
+    Heap,
+    /// Takes a lock the interrupted code may hold.
+    Lock,
+    /// Uses stdio buffers.
+    Stdio,
+    /// Uses other unprotected static state.
+    State,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// `network`, `file`, `environment` or `user`.
+    pub kind: String,
+    /// Written through this pointer argument; absent means returned.
+    pub out: Option<u32>,
+    /// `out` and every argument after it, as in `scanf`.
+    #[serde(default)]
+    pub rest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sink {
+    pub arg: u32,
+    pub role: SinkRole,
+    /// For sizes: the buffer argument that must be at least that large.
+    pub buffer: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkRole {
+    /// A number of bytes read from or written to a buffer.
+    Size,
+    /// A size to allocate.
+    AllocSize,
+    Format,
+    /// Interpreted by a shell or executed.
+    Command,
+    Path,
+    /// A string copied without any bound.
+    UnboundedCopy,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataFlow {
+    pub from: u32,
+    /// Written through this pointer argument; absent means returned.
+    pub to: Option<u32>,
+    /// `from` and every argument after it, as in `sprintf`.
+    #[serde(default)]
+    pub rest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockOp {
+    pub arg: u32,
+    pub op: LockAction,
+    /// Several holders at once are possible, as for a read lock.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockAction {
+    /// Held once the function returns.
+    Acquire,
+    /// Held only if it returns 0.
+    TryAcquire,
+    Release,
+    /// Released and taken again inside the call, like `pthread_cond_wait`.
+    Wait,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registers {
+    pub context: ContextKind,
+    /// The function, or a pointer to a structure holding it in `fields`.
+    pub arg: u32,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// The argument the function will be given.
+    pub data: Option<u32>,
+    /// For signals: the argument holding the signal number.
+    pub signal: Option<u32>,
+}
+
+/// The context a registered function later runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    Signal,
+    Thread,
+    /// At process or thread exit, or around `fork`.
+    Exit,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RangeSpec {
+    One(i64),
+    Pair(i64, i64),
+}
+
+fn ranges<'de, D: Deserializer<'de>>(d: D) -> Result<Ranges, D::Error> {
+    Ok(Ranges::new(
+        Vec::<RangeSpec>::deserialize(d)?
+            .into_iter()
+            .map(|r| match r {
+                RangeSpec::One(v) => (v, v),
+                RangeSpec::Pair(lo, hi) => (lo, hi),
+            }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    names: Vec<String>,
+    #[serde(flatten)]
+    rest: toml::Table,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default, rename = "fn")]
+    fns: Vec<Entry>,
+}
+
+/// All loaded models, by function name.
+#[derive(Debug, Clone, Default)]
+pub struct Models(BTreeMap<String, FnModel>);
+
+impl Models {
+    /// The models shipped with the engine.
+    pub fn shipped() -> Models {
+        let mut models = Models::default();
+        for (name, text) in SHIPPED {
+            for (f, m) in parse(text).unwrap_or_else(|e| panic!("models/{name}: {e}")) {
+                models.0.entry(f).or_default().add(m);
+            }
+        }
+        models
+    }
+
+    /// Applies a user model file: fields it sets replace the shipped ones.
+    pub fn overlay(&mut self, text: &str) -> Result<(), String> {
+        let mut file = Models::default();
+        for (f, m) in parse(text)? {
+            file.0.entry(f).or_default().add(m);
+        }
+        for (f, m) in file.0 {
+            self.0.entry(f).or_default().replace(m);
+        }
+        Ok(())
+    }
+
+    /// What is known about the library function `name`.
+    pub fn get(&self, name: &str) -> Option<&FnModel> {
+        self.0.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &FnModel)> {
+        self.0.iter().map(|(n, m)| (n.as_str(), m))
+    }
+}
+
+fn parse(text: &str) -> Result<Vec<(String, FnModel)>, String> {
+    let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    for e in file.fns {
+        // Parsed on its own so that unknown keys are rejected.
+        let model = FnModel::deserialize(toml::Value::Table(e.rest))
+            .map_err(|err| format!("entry for {}: {err}", e.names.join(", ")))?;
+        out.extend(e.names.into_iter().map(|n| (n, model.clone())));
+    }
+    Ok(out)
+}
+
+macro_rules! each_field {
+    ($a:ident, $b:ident, $scalar:ident, $list:ident) => {
+        $scalar!($a.returns_null, $b.returns_null);
+        $scalar!($a.returns_arg, $b.returns_arg);
+        $scalar!($a.signal_safe, $b.signal_safe);
+        $list!($a.nonnull, $b.nonnull);
+        $list!($a.allocates, $b.allocates);
+        $list!($a.frees, $b.frees);
+        $list!($a.signal_hazards, $b.signal_hazards);
+        $list!($a.sources, $b.sources);
+        $list!($a.sinks, $b.sinks);
+        $list!($a.flows, $b.flows);
+        $list!($a.locks, $b.locks);
+        $list!($a.registers, $b.registers);
+        $list!($a.callbacks, $b.callbacks);
+    };
+}
+
+macro_rules! set_if_some {
+    ($a:expr, $b:expr) => {
+        if $b.is_some() {
+            $a = $b;
+        }
+    };
+}
+
+macro_rules! extend {
+    ($a:expr, $b:expr) => {
+        $a.extend($b)
+    };
+}
+
+macro_rules! set_if_nonempty {
+    ($a:expr, $b:expr) => {
+        if !$b.is_empty() {
+            $a = $b;
+        }
+    };
+}
+
+impl FnModel {
+    fn add(&mut self, b: FnModel) {
+        self.failure = self.failure.union(&b.failure);
+        self.success = self.success.union(&b.success);
+        self.noreturn |= b.noreturn;
+        each_field!(self, b, set_if_some, extend);
+    }
+
+    fn replace(&mut self, b: FnModel) {
+        set_if_nonempty!(self.failure, b.failure);
+        set_if_nonempty!(self.success, b.success);
+        self.noreturn |= b.noreturn;
+        each_field!(self, b, set_if_some, set_if_nonempty);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_models_load_and_add_up() {
+        let m = Models::shipped();
+        let malloc = m.get("malloc").unwrap();
+        assert_eq!(malloc.returns_null, Some(NullKind::Allocation));
+        assert_eq!(malloc.signal_safe, Some(false));
+        assert!(malloc.signal_hazards.contains(&Hazard::Heap));
+        assert_eq!(malloc.allocates[0].kind, "heap");
+        assert_eq!(m.get("write").unwrap().signal_safe, Some(true));
+        assert!(m.get("open").unwrap().failure.contains(-1));
+        assert_eq!(
+            m.get("sigaction").unwrap().registers[0].context,
+            ContextKind::Signal
+        );
+    }
+
+    #[test]
+    fn no_function_is_both_safe_and_hazardous() {
+        for (name, m) in Models::shipped().iter() {
+            assert!(
+                m.signal_hazards.is_empty() || m.signal_safe == Some(false),
+                "{name} has hazards but is not marked unsafe"
+            );
+        }
+    }
+
+    #[test]
+    fn user_models_replace_fields_and_reject_typos() {
+        let mut m = Models::shipped();
+        m.overlay("[[fn]]\nnames = ['malloc', 'my_alloc']\nreturns_null = 'never'")
+            .unwrap();
+        assert_eq!(m.get("malloc").unwrap().returns_null, Some(NullKind::Never));
+        assert_eq!(m.get("malloc").unwrap().allocates.len(), 1);
+        assert_eq!(
+            m.get("my_alloc").unwrap().returns_null,
+            Some(NullKind::Never)
+        );
+        let e = m
+            .overlay("[[fn]]\nnames = ['x']\nretuns_null = 'never'")
+            .unwrap_err();
+        assert!(
+            e.contains("retuns_null") && e.contains("entry for x"),
+            "{e}"
+        );
+    }
+}
