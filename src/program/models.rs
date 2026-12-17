@@ -48,6 +48,10 @@ pub struct FnModel {
     pub signal_safe: Option<bool>,
     /// Why it is unsafe in a signal handler.
     pub signal_hazards: Vec<Hazard>,
+    /// Builds a set of signals.
+    pub signal_set: Option<SetOp>,
+    /// Changes which signals are blocked.
+    pub signal_mask: Option<MaskOp>,
     /// Where untrusted data comes out.
     pub sources: Vec<Source>,
     /// Arguments that are dangerous when untrusted.
@@ -102,6 +106,33 @@ pub enum Hazard {
     Stdio,
     /// Uses other unprotected static state.
     State,
+}
+
+/// What a function does to the signal set its first argument points to, with
+/// the signal its second argument names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetOp {
+    Empty,
+    Fill,
+    Add,
+    Remove,
+    /// Returns the set holding only the signal in the first argument, as an
+    /// integer: what `sigaddset` expands to on macOS.
+    Bit,
+}
+
+/// The arguments of a function like `sigprocmask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskOp {
+    /// Block, unblock or replace: three consecutive integers in that order,
+    /// starting at 0 or 1 depending on the platform.
+    pub how: u32,
+    /// Pointer to the set to apply. NULL changes nothing.
+    pub set: u32,
+    /// Pointer that receives the mask in force before.
+    pub old: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -284,6 +315,8 @@ macro_rules! each_field {
         $scalar!($a.returns_null, $b.returns_null);
         $scalar!($a.returns_arg, $b.returns_arg);
         $scalar!($a.signal_safe, $b.signal_safe);
+        $scalar!($a.signal_set, $b.signal_set);
+        $scalar!($a.signal_mask, $b.signal_mask);
         $list!($a.nonnull, $b.nonnull);
         $list!($a.allocates, $b.allocates);
         $list!($a.frees, $b.frees);

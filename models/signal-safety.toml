@@ -45,6 +45,8 @@ names = [
   "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid",
   "getresuid", "getresgid", "sched_yield", "getrlimit", "setrlimit", "tgkill",
   "sigsetjmp", "__sigsetjmp", "_setjmp", "setjmp",
+  "va_start", "va_end", "va_copy", "sigaltstack", "siginterrupt", "epoll_pwait",
+  "kevent", "getpgid", "getsid", "sync",
   "isalpha", "isdigit", "isspace", "isalnum", "isprint", "isupper", "islower",
   "ispunct", "isxdigit", "toupper", "tolower", "abs", "labs",
 ]
@@ -65,7 +67,8 @@ names = [
   "setenv", "unsetenv", "putenv", "tsearch", "tdelete", "dlopen", "dlclose",
   "dlsym", "dlerror", "setlocale", "iconv_open", "iconv_close", "atexit",
   "on_exit", "pthread_create", "pthread_exit", "initgroups", "qsort", "qsort_r",
-  "backtrace_symbols",
+  "backtrace_symbols", "getifaddrs", "freeifaddrs", "wordexp", "wordfree",
+  "nftw", "ftw", "newlocale", "freelocale", "posix_spawn", "posix_spawnp",
 ]
 signal_safe = false
 signal_hazards = ["heap", "lock"]
@@ -77,7 +80,9 @@ names = [
   "fputc", "putc", "fwrite", "fread", "fgets", "gets", "fgetc", "getc",
   "getchar", "ungetc", "fflush", "fseek", "fseeko", "ftell", "ftello",
   "rewind", "scanf", "fscanf", "setvbuf", "setbuf", "setlinebuf", "perror",
-  "warn", "warnx", "vwarn", "vwarnx", "err", "errx", "verr", "verrx", "psignal",
+  "warn", "warnx", "vwarn", "vwarnx", "psignal", "vscanf", "vfscanf", "wprintf",
+  "fwprintf", "vwprintf", "vfwprintf", "fputs_unlocked", "fflush_unlocked",
+  "fwrite_unlocked", "putc_unlocked", "putchar_unlocked", "herror",
   "__assert_fail", "__assert_rtn",
 ]
 signal_safe = false
@@ -101,9 +106,9 @@ names = ["syslog", "vsyslog", "openlog", "closelog"]
 signal_safe = false
 signal_hazards = ["heap", "lock", "stdio"]
 
-# exit runs atexit handlers and flushes stdio.
+# exit runs atexit handlers and flushes stdio. err and errx print, then exit.
 [[fn]]
-names = ["exit"]
+names = ["exit", "err", "errx", "verr", "verrx"]
 signal_safe = false
 signal_hazards = ["stdio", "lock", "heap", "state"]
 
@@ -139,7 +144,11 @@ signal_hazards = ["state"]
 [[fn]]
 names = [
   "random", "srandom", "arc4random", "arc4random_buf", "arc4random_uniform",
-  "system", "sem_wait", "sem_timedwait",
+  "system", "sem_wait", "sem_timedwait", "pthread_cancel",
+  "cnd_wait", "cnd_timedwait", "cnd_signal", "cnd_broadcast", "mtx_trylock",
+  "mtx_timedlock", "pthread_spin_trylock", "pthread_rwlock_tryrdlock",
+  "pthread_rwlock_trywrlock", "pthread_rwlock_timedrdlock",
+  "pthread_rwlock_timedwrlock", "ftrylockfile",
   "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_trylock",
   "pthread_mutex_timedlock", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
   "pthread_rwlock_unlock", "pthread_spin_lock", "pthread_spin_unlock",

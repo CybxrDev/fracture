@@ -2,7 +2,7 @@
 
 use super::expr::{strip_casts, walk};
 use super::models::ContextKind;
-use super::{FnIdx, Point, Program};
+use super::{FnIdx, Place, Point, Program, Root};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -452,7 +452,7 @@ pub(super) fn build(p: &Program) -> CallGraph {
                 let handlers = if r.fields.is_empty() {
                     slots.values(site.at.func, a)
                 } else {
-                    stored_in_fields(&slots, site.at.func, &r.fields)
+                    stored_in_fields(&slots, site.at.func, a, &r.fields)
                 };
                 registrations.extend(handlers.into_iter().map(|handler| Registration {
                     context: r.context,
@@ -517,23 +517,50 @@ fn note_mentions(p: &Program, at: Point, e: &Expr, out: &mut HashMap<FnRef, Vec<
     });
 }
 
-/// Functions stored in any of `fields` within `f`, else anywhere.
-fn stored_in_fields<'a>(slots: &Slots<'a>, f: FnIdx, fields: &[String]) -> BTreeSet<FnRef> {
+/// Functions stored in any of `fields` of the structure `arg` points to: by
+/// `f` or its initialiser if that is visible, else in any structure within
+/// `f`, else anywhere.
+fn stored_in_fields<'a>(
+    slots: &Slots<'a>,
+    f: FnIdx,
+    arg: &Expr,
+    fields: &[String],
+) -> BTreeSet<FnRef> {
     let is_one = |name: &str| fields.iter().any(|x| x == name);
+    let root = |e: &Expr| match strip_casts(e) {
+        Expr::Addr { e } => Place::of(e).map(|p| p.root),
+        e => Place::of(e).map(|p| p.root),
+    };
     let mut out = BTreeSet::new();
     let mut found = false;
     let p: &'a Program = slots.p;
-    for s in p.func(f).blocks.iter().flat_map(|b| &b.stmts) {
-        if let StmtKind::Assign {
-            dst: Expr::Field { name, .. },
-            src,
-        } = &s.kind
-        {
-            if is_one(name) {
-                found = true;
-                out.extend(slots.values(f, src));
+    let target = root(arg);
+    let mut own = BTreeSet::new();
+    let mut own_found = false;
+    if let Some(Root::Global(g)) = &target {
+        for i in p.global(g).iter().flat_map(|g| &g.init_funcs) {
+            if i.field.as_deref().is_some_and(is_one) {
+                own_found = true;
+                own.extend(super::resolve(&p.by_id, &p.unit_of, None, &i.func));
             }
         }
+    }
+    for s in p.func(f).blocks.iter().flat_map(|b| &b.stmts) {
+        let StmtKind::Assign { dst, src } = &s.kind else {
+            continue;
+        };
+        if matches!(dst, Expr::Field { name, .. } if is_one(name)) {
+            let values = slots.values(f, src);
+            if target.is_some() && root(dst) == target {
+                own_found = true;
+                own.extend(values.iter().cloned());
+            }
+            found = true;
+            out.extend(values);
+        }
+    }
+    if own_found {
+        return own;
     }
     if !found {
         for (slot, id) in &slots.ids {
@@ -804,6 +831,35 @@ mod tests {
         assert!(!reach.contains(&FnRef::Def(p.find("worker").unwrap())));
         let (path, _) = reach.path_to(&FnRef::Lib("sigaction".into())).unwrap();
         assert_eq!(path.len(), 2);
+    }
+
+    #[test]
+    fn a_registered_structure_brings_only_its_own_handler() {
+        let init = InitFunc {
+            record: Some("sigaction".into()),
+            field: Some("sa_handler".into()),
+            func: "prepared".into(),
+        };
+        let install = |s: Expr| call(None, "sigaction", vec![int(1), addr(s), Expr::Null]);
+        let u = unit("/p/a.c")
+            .with_global("ready", ty(TyKind::Record, "struct sigaction"), vec![init])
+            .with(leaf("prepared"))
+            .with(leaf("assigned"))
+            .with(func("main", int_ty()).body(vec![
+                set(
+                    field(local("sa"), "sigaction", "sa_handler"),
+                    fun("assigned"),
+                ),
+                install(local("sa")),
+                install(global("ready")),
+            ]));
+        let p = Program::new([u], Models::shipped());
+        let names: Vec<_> = p
+            .calls()
+            .registrations(ContextKind::Signal)
+            .map(|r| p.name(&r.handler))
+            .collect();
+        assert_eq!(names, ["assigned", "prepared"]);
     }
 
     #[test]

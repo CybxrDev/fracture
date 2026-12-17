@@ -126,3 +126,29 @@ returns_null = "ordinary"
 names = ["sigprocmask", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigpending"]
 failure = [-1]
 success = [0]
+
+# Signal sets and masks.
+[[fn]]
+names = ["sigemptyset"]
+signal_set = "empty"
+
+[[fn]]
+names = ["sigfillset"]
+signal_set = "fill"
+
+[[fn]]
+names = ["sigaddset"]
+signal_set = "add"
+
+[[fn]]
+names = ["sigdelset"]
+signal_set = "remove"
+
+[[fn]]
+names = ["__sigbits"]
+signal_set = "bit"
+signal_safe = true
+
+[[fn]]
+names = ["sigprocmask", "pthread_sigmask"]
+signal_mask = { how = 0, set = 1, old = 2 }

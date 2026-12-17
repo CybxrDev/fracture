@@ -2,6 +2,7 @@
 //! comparison. How to add one: `docs/families.md`.
 
 mod nullness;
+mod signal_context;
 
 use crate::contract::*;
 use crate::program::Program;
@@ -18,7 +19,10 @@ pub trait FamilyAnalysis {
 
 /// Every implemented family, in the order they run.
 pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
-    vec![Box::new(nullness::Nullness)]
+    vec![
+        Box::new(nullness::Nullness),
+        Box::new(signal_context::SignalContext),
+    ]
 }
 
 /// Collects what families discover, and assigns ids.
