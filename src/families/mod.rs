@@ -3,6 +3,7 @@
 
 mod nullness;
 mod signal_context;
+mod return_domain;
 
 use crate::contract::*;
 use crate::program::Program;
@@ -22,6 +23,7 @@ pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
     vec![
         Box::new(nullness::Nullness),
         Box::new(signal_context::SignalContext),
+        Box::new(return_domain::ReturnDomain),
     ]
 }
 
