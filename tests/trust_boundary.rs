@@ -1,0 +1,134 @@
+//! Checks what the fixtures' line markers cannot: how findings are ranked,
+//! which kind of mistake they name, and the path they show.
+
+use fracture::contract::*;
+use fracture::scan::ScanResult;
+use std::path::Path;
+use std::process::Command;
+
+fn scan(fixture: &str) -> ScanResult {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/trust-boundary")
+        .join(fixture);
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("trust-boundary")
+        .join(fixture);
+    std::fs::create_dir_all(&work).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_fracture"))
+        .current_dir(&work)
+        .args(["scan", "--json", "--family", "trust-boundary"])
+        .arg(case)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The only finding whose assumption is held by this function.
+fn held_by<'a>(r: &'a ScanResult, holder: &str) -> &'a Finding {
+    let found: Vec<&Finding> = r
+        .findings
+        .iter()
+        .filter(|f| {
+            let id = &r.assumption(&f.assumption).unwrap().holder;
+            id.rsplit("::").next() == Some(holder)
+        })
+        .collect();
+    match found[..] {
+        [f] => f,
+        ref all => panic!("{} findings held by {holder}", all.len()),
+    }
+}
+
+fn has_factor(f: &Finding, name: &str) -> bool {
+    f.factors.iter().any(|x| x.name == name)
+}
+
+#[test]
+fn missing_source_bound_is_an_over_read() {
+    let r = scan("decode.c");
+    let f = held_by(&r, "echo");
+    assert_eq!(f.cwe, Some(125));
+    assert!(f.why.contains("over-read, not an overflow"), "{}", f.why);
+    assert_eq!(f.classification, Classification::StrongCandidate);
+    let f = held_by(&r, "walked");
+    assert_eq!(f.cwe, Some(787));
+    assert!(f.why.contains("overflow the destination"), "{}", f.why);
+    let r = scan("structures.c");
+    assert_eq!(held_by(&r, "send_back").cwe, Some(125));
+}
+
+#[test]
+fn weak_bounds_are_told_apart() {
+    let r = scan("bounds.c");
+    let c = |h| held_by(&r, h).confidence;
+    let reason = |h, name| assert!(has_factor(held_by(&r, h), name), "{:?}", held_by(&r, h));
+    reason("unchecked", "no bound at all");
+    reason("against_something_else", "compared with something else");
+    reason("against_too_much", "the limit exceeds the buffer");
+    reason("can_wrap", "the check can wrap");
+    reason("two_lengths", "the check can wrap");
+    reason("only_the_upper_side", "only the upper side is checked");
+    reason("allocation_wraps", "the size can wrap");
+    reason("reserved", "tested in a callee");
+    assert_eq!(held_by(&r, "only_the_upper_side").cwe, Some(195));
+    assert_eq!(held_by(&r, "allocation_wraps").cwe, Some(190));
+    assert!(c("unchecked") > c("can_wrap") && c("can_wrap") >= 0.7);
+    assert!(c("against_something_else") < 0.7);
+    assert!(c("reserved") < c("against_something_else"));
+}
+
+#[test]
+fn data_is_followed_through_fields_of_a_structure() {
+    let r = scan("across_files");
+    let f = held_by(&r, "body");
+    assert_eq!(f.violator, "net.c::pull");
+    let funcs: Vec<&str> = f.path.iter().map(|e| e.func.as_str()).collect();
+    assert_eq!(funcs.first(), Some(&"net.c::pull"));
+    assert!(funcs.contains(&"fill") && funcs.contains(&"header"));
+    assert_eq!(funcs.last(), Some(&"body"));
+    // The function itself filled the structure: no detour through others.
+    let r = scan("bounds.c");
+    let f = held_by(&r, "against_too_much");
+    assert!(f.path[1..].iter().all(|e| e.func == "against_too_much"));
+}
+
+#[test]
+fn sufficient_bounds_are_recorded_as_guarantees() {
+    let r = scan("bounds.c");
+    let a = r
+        .assumptions
+        .iter()
+        .find(|a| a.holder == "against_the_destination")
+        .unwrap();
+    assert_eq!(a.status, Status::Satisfied);
+    let by: Vec<_> = a
+        .guarantees
+        .iter()
+        .map(|g| &r.guarantee(g).unwrap().predicate)
+        .collect();
+    assert!(by
+        .iter()
+        .any(|p| matches!(p, Predicate::Bounded { by: Some(b) } if b == "sizeof dst")));
+}
+
+#[test]
+fn an_empty_argument_list_is_a_case_of_its_own() {
+    let r = scan("argc_loop.c");
+    let f = held_by(&r, "main");
+    assert!(has_factor(f, "only with an empty argument list"));
+    assert_eq!(f.violator, "execve");
+    assert!(f.why.contains("empty argument list"));
+    let r = scan("argc_safe.c");
+    assert!(r.assumptions.iter().any(|a| a.status == Status::Satisfied));
+}
+
+#[test]
+fn scanning_twice_gives_the_same_result() {
+    let text = |r: ScanResult| serde_json::to_string(&r.findings).unwrap();
+    assert_eq!(text(scan("structures.c")), text(scan("structures.c")));
+}

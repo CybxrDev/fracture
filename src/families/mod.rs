@@ -4,6 +4,7 @@
 mod nullness;
 mod signal_context;
 mod return_domain;
+mod trust_boundary;
 
 use crate::contract::*;
 use crate::program::Program;
@@ -24,6 +25,7 @@ pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
         Box::new(nullness::Nullness),
         Box::new(signal_context::SignalContext),
         Box::new(return_domain::ReturnDomain),
+        Box::new(trust_boundary::TrustBoundary),
     ]
 }
 

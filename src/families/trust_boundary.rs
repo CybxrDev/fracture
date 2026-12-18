@@ -1,0 +1,946 @@
+//! Trust boundary: an untrusted value is used as a size, index, copy length
+//! or format string, and nothing sufficient bounds it.
+//!
+//! * Assumptions: the code using the value relies on it being within bounds.
+//!   `main` relies on elements of `argv` being there.
+//! * Guarantees: comparisons on the way, and what they are worth. A limit
+//!   taken from the destination or from the input that is left is sufficient.
+//!   An unrelated limit, one that a negative number passes, or one compared
+//!   after arithmetic that may wrap is recorded but does not satisfy.
+//! * Mismatch: untrusted data reaches the use without a sufficient limit.
+//!
+//! Data is untrusted if a model says so (`sources`). An integer assembled
+//! from the bytes of a buffer is weaker evidence of the same: only external
+//! formats need decoding.
+//!
+//! [`taint`] follows values inside one function and records what passes
+//! between functions, by argument, result or structure field. [`trace`] then
+//! connects sources to uses, which need not share a call path.
+
+mod argv;
+mod taint;
+mod trace;
+mod value;
+
+use super::{FamilyAnalysis, Store};
+use crate::contract::*;
+use crate::ir::*;
+use crate::program::expr::{show, stmt_exprs, strip_casts, term_expr};
+use crate::program::models::SinkRole;
+use crate::program::*;
+use argv::Reached;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use taint::{label, node, Check, Near, Node, Shared, Summary, Taint};
+use trace::{trace, Reach};
+use value::{Bounds, CheckId, Num, Src, Val};
+
+pub struct TrustBoundary;
+
+/// How an untrusted value is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A number of bytes; whether they are written, and whether exactly that
+    /// many are read.
+    Copy {
+        writes: bool,
+        reads: bool,
+    },
+    Index {
+        write: bool,
+    },
+    Alloc,
+    Format,
+    /// A string copied up to its end.
+    Unlimited,
+}
+
+struct Use {
+    at: Point,
+    kind: Kind,
+    /// Text of the value, and of the buffer it is used with.
+    what: String,
+    buffer: String,
+    val: Val,
+    /// Whether the value is stored next to the buffer.
+    beside: bool,
+    /// Bytes per element, for indexes.
+    element: Num,
+    into: Near,
+    from: Option<Near>,
+}
+
+/// Why a bound does not suffice.
+#[derive(Debug, Clone, PartialEq)]
+enum Reason {
+    Missing,
+    Negative,
+    Wraps(CheckId),
+    TooLarge(CheckId),
+    Untrusted(CheckId),
+    Unrelated(CheckId),
+    Vetted(CheckId),
+    /// The allocation size itself wraps.
+    SizeWraps,
+}
+
+impl Reason {
+    fn factor(&self) -> (&'static str, f64) {
+        match self {
+            Reason::Missing => ("no bound at all", 1.0),
+            Reason::Negative => ("only the upper side is checked", 0.85),
+            Reason::Wraps(_) => ("the check can wrap", 0.85),
+            Reason::TooLarge(_) => ("the limit exceeds the buffer", 0.95),
+            Reason::Untrusted(_) => ("the limit is untrusted as well", 0.7),
+            Reason::Unrelated(_) => ("compared with something else", 0.5),
+            Reason::Vetted(_) => ("tested in a callee", 0.4),
+            Reason::SizeWraps => ("the size can wrap", 0.85),
+        }
+    }
+
+    fn check(&self) -> Option<CheckId> {
+        match self {
+            Reason::Wraps(c)
+            | Reason::TooLarge(c)
+            | Reason::Untrusted(c)
+            | Reason::Unrelated(c)
+            | Reason::Vetted(c) => Some(*c),
+            _ => None,
+        }
+    }
+}
+
+struct Verdict {
+    source: Node,
+    reason: Reason,
+    /// The destination is large enough; the input may be shorter.
+    over_read: bool,
+    factors: Vec<(&'static str, f64)>,
+    confidence: f64,
+}
+
+impl FamilyAnalysis for TrustBoundary {
+    fn family(&self) -> Family {
+        Family::TrustBoundary
+    }
+
+    fn run(&self, program: &Program, store: &mut Store) {
+        let shared = RefCell::new(Shared::default());
+        let summaries = summarize::<Summary>(program, |f, done| {
+            Taint {
+                program,
+                summaries: done,
+                shared: &shared,
+            }
+            .summarize(f)
+        });
+        let taint = Taint {
+            program,
+            summaries: &summaries,
+            shared: &shared,
+        };
+        let mut uses = vec![];
+        for (f, _) in program.functions() {
+            let flow = Flow::run(program, f, &taint);
+            flow.replay(program, f, &taint, |at, step, st| {
+                collect(&taint, at, step, st, &mut uses)
+            });
+        }
+        let reached = trace(&shared.borrow());
+        let judge = Judge {
+            taint: &taint,
+            reached: &reached,
+        };
+        for u in &uses {
+            judge.settle(u, store);
+        }
+        for (f, func) in program.functions() {
+            if argv::is_main(func) {
+                for u in argv::check(program, f) {
+                    report_argv(program, &u, store);
+                }
+            }
+        }
+    }
+}
+
+/// Finds everything in a statement that needs a bounded value.
+fn collect(t: &Taint, at: Point, step: Step, st: &value::State, uses: &mut Vec<Use>) {
+    let f = at.func;
+    let mut note = |u: Use| {
+        if u.val.has_sources() {
+            uses.push(u);
+        }
+    };
+    let beside = |v: &Expr, near: &Near| {
+        let p = Place::of(strip_casts(v));
+        p.is_some_and(|p| near.companions(&BTreeSet::from([st.aliases.canonical(&p), p])))
+    };
+    let (exprs, written) = match step {
+        Step::Stmt(s) => {
+            let dst = match &s.kind {
+                StmtKind::Assign { dst, .. } => Some(dst),
+                StmtKind::Call { dst, .. } => dst.as_ref(),
+                _ => None,
+            };
+            (stmt_exprs(s), dst)
+        }
+        Step::Term(t) => (term_expr(t).into_iter().collect(), None),
+    };
+    for e in exprs {
+        let write = written.is_some_and(|w| std::ptr::eq(w, e));
+        accesses(e, write, &mut |base, idx, write| {
+            // Not integers: `p[q - r]` is fine, `argv` has its own rules.
+            let val = t.eval(at, idx, st).val;
+            if !val.has_sources() {
+                return;
+            }
+            let mut into = t.near(at, &[base], st);
+            let mut element = t.element(f, base).unwrap_or(0);
+            let len = t.program.type_of(f, base).and_then(|t| t.len);
+            if let (0, Some(n)) = (element, len.filter(|n| *n > 1)) {
+                element = 1;
+                into.size = Some(Val::plain(n.into(), n.into()));
+            }
+            note(Use {
+                at,
+                kind: Kind::Index { write },
+                what: label(t.program, at, idx),
+                buffer: show(base),
+                val,
+                beside: beside(idx, &into),
+                element: element.max(1),
+                into,
+                from: None,
+            });
+        });
+    }
+    let (Some(call), Some(site)) = (t.program.call(at), t.program.calls().site(at)) else {
+        return;
+    };
+    for target in site.callees() {
+        let Some(m) = t.program.model(&target.func) else {
+            continue;
+        };
+        for s in &m.sinks {
+            let Some(arg) = call.args.get(s.arg as usize) else {
+                continue;
+            };
+            let a = t.eval(at, arg, st);
+            let buffer = s.buffer.and_then(|b| call.args.get(b as usize));
+            let source = s.reads.and_then(|b| call.args.get(b as usize));
+            let near = |e: Option<&Expr>| t.near(at, &e.into_iter().collect::<Vec<_>>(), st);
+            let (kind, val, into, from) = match s.role {
+                SinkRole::Size => (
+                    Kind::Copy {
+                        writes: s.buffer != s.reads,
+                        reads: s.reads.is_some(),
+                    },
+                    a.val,
+                    near(buffer),
+                    source.map(|e| near(Some(e))),
+                ),
+                SinkRole::AllocSize => (Kind::Alloc, a.val, Near::default(), None),
+                SinkRole::Format => (Kind::Format, a.mem, Near::default(), None),
+                SinkRole::UnboundedCopy => {
+                    (Kind::Unlimited, a.mem, near(buffer), Some(near(Some(arg))))
+                }
+                _ => continue,
+            };
+            let beside = beside(arg, &into) || from.as_ref().is_some_and(|n| beside(arg, n));
+            note(Use {
+                at,
+                kind,
+                what: label(t.program, at, arg),
+                buffer: buffer.map(show).unwrap_or_default(),
+                val,
+                beside,
+                element: 1,
+                into,
+                from,
+            });
+        }
+    }
+}
+
+/// Calls `f(base, index, written)` for every element really accessed.
+fn accesses<'e>(e: &'e Expr, write: bool, f: &mut dyn FnMut(&'e Expr, &'e Expr, bool)) {
+    match e {
+        Expr::Index { base, idx } => {
+            f(base, idx, write);
+            accesses(base, false, f);
+            accesses(idx, false, f);
+        }
+        Expr::Deref { e } => {
+            if let Expr::Bin { op, l, r } = strip_casts(e) {
+                if op == "+" {
+                    f(l, r, write);
+                }
+            }
+            accesses(e, false, f);
+        }
+        Expr::Field { base, .. } => accesses(base, write, f),
+        Expr::Addr { e } => {
+            // Only what is needed to compute the address.
+            let mut inner = &**e;
+            while let Expr::Field { base, .. } = inner {
+                inner = base;
+            }
+            match inner {
+                Expr::Index { base, idx } => {
+                    accesses(base, false, f);
+                    accesses(idx, false, f);
+                }
+                Expr::Deref { e } => accesses(e, false, f),
+                _ => {}
+            }
+        }
+        Expr::Un { e, .. } | Expr::Cast { e, .. } => accesses(e, false, f),
+        Expr::Bin { l, r, .. } => {
+            accesses(l, false, f);
+            accesses(r, false, f);
+        }
+        _ => {}
+    }
+}
+
+struct Judge<'a> {
+    taint: &'a Taint<'a>,
+    reached: &'a BTreeMap<Node, Reach>,
+}
+
+impl Judge<'_> {
+    fn program(&self) -> &Program {
+        self.taint.program
+    }
+
+    fn check(&self, id: CheckId) -> Check {
+        let shared = self.taint.shared.borrow();
+        shared
+            .checks
+            .get(&(id.at, id.side))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn untrusted(&self, f: FnIdx, s: &Src) -> bool {
+        self.reached.contains_key(&node(f, s))
+    }
+
+    /// The first check that suffices for a value from `s` near a buffer.
+    fn sufficient(&self, u: &Use, s: &Src, b: &Bounds, near: &Near) -> Option<CheckId> {
+        b.checks.iter().copied().find(|id| {
+            self.taint.good_check(id, s, near)
+                && !self
+                    .check(*id)
+                    .under
+                    .iter()
+                    .any(|x| self.untrusted(u.at.func, x))
+        })
+    }
+
+    /// Why the bounds of a value from `s` are not enough.
+    fn weakness(&self, u: &Use, s: &Src, b: &Bounds, capacity: Option<Num>) -> Reason {
+        let mut out = Reason::Missing;
+        for id in &b.checks {
+            let c = self.check(*id);
+            if c.sources.contains(s) && c.constant.is_none() && !id.wraps {
+                // Says only that it is at most itself.
+                continue;
+            }
+            let wraps = id.wraps || c.under.iter().any(|x| self.untrusted(u.at.func, x));
+            let reason = if c.callee.is_some() {
+                Reason::Vetted(*id)
+            } else if wraps {
+                Reason::Wraps(*id)
+            } else if c.constant.is_some() && capacity.is_some() {
+                Reason::TooLarge(*id)
+            } else if c.sources.iter().any(|x| self.untrusted(u.at.func, x)) {
+                Reason::Untrusted(*id)
+            } else {
+                Reason::Unrelated(*id)
+            };
+            if reason.factor().1 < out.factor().1 {
+                out = reason;
+            }
+        }
+        out
+    }
+
+    /// Decides about the part of the value that comes from `s`. `Err` names
+    /// what makes it safe.
+    fn judge(&self, u: &Use, s: &Src, b: &Bounds, r: &Reach) -> Result<Verdict, Option<CheckId>> {
+        let verdict = |reason: Reason, over_read, mut factors: Vec<(&'static str, f64)>| {
+            factors.insert(0, reason.factor());
+            let confidence = r.confidence * factors.iter().map(|f| f.1).product::<f64>();
+            Ok(Verdict {
+                source: node(u.at.func, s),
+                reason,
+                over_read,
+                factors,
+                confidence,
+            })
+        };
+        let (mut lo, mut hi) = (b.lo, b.hi);
+        if b.raw {
+            (lo, hi) = (lo.max(r.lo), hi.min(r.hi));
+        }
+        let negative = (b.neg || lo < 0) && !(b.raw && r.lo >= 0);
+        let measured = b.measured || b.raw && r.measured;
+        let capacity = u.into.size.as_ref().map(|v| v.hull().0).filter(|n| *n > 0);
+        let covers = |n: &Near| n.size.as_ref().is_some_and(|z| z.0.contains_key(s));
+
+        match u.kind {
+            Kind::Format => verdict(Reason::Missing, false, vec![]),
+            Kind::Alloc => {
+                if b.wrapped {
+                    verdict(Reason::SizeWraps, false, vec![])
+                } else if b.checks.is_empty() && hi >= 1 << 31 && r.kind != "decoded" && !measured {
+                    let weak = ("only exhausts memory", 0.4);
+                    verdict(Reason::Missing, false, vec![weak])
+                } else {
+                    Err(b.checks.first().copied())
+                }
+            }
+            Kind::Unlimited => {
+                let source = u.from.as_ref().and_then(|n| n.size.as_ref());
+                let source = source.map(|v| v.hull().1);
+                let fits = capacity.is_some_and(|c| hi < c || source.is_some_and(|s| s <= c));
+                if fits || covers(&u.into) {
+                    return Err(b.checks.first().copied());
+                }
+                if let Some(c) = self.sufficient(u, s, b, &u.into) {
+                    return Err(Some(c));
+                }
+                let mut factors = vec![];
+                if capacity.is_none() {
+                    factors.push(("size of the destination unknown", 0.7));
+                }
+                verdict(self.weakness(u, s, b, capacity), false, factors)
+            }
+            Kind::Index { .. } => {
+                let good = self.sufficient(u, s, b, &u.into);
+                let fits = capacity.is_some_and(|c| hi < c / u.element);
+                let narrow = capacity.is_none() && lo >= -128 && hi <= 255;
+                if narrow || capacity.is_none() && u.beside {
+                    return Err(None);
+                }
+                if fits || good.is_some() || covers(&u.into) {
+                    if !negative || covers(&u.into) {
+                        return Err(good.or(b.checks.first().copied()));
+                    }
+                    let mut factors = vec![];
+                    if b.checks.is_empty() {
+                        factors.push(("limited by its type only", 0.6));
+                    }
+                    return verdict(Reason::Negative, false, factors);
+                }
+                let mut factors = vec![];
+                if capacity.is_none() {
+                    factors.push(("size of the array unknown", 0.6));
+                }
+                verdict(self.weakness(u, s, b, capacity), false, factors)
+            }
+            Kind::Copy { writes, reads } => {
+                let good = self
+                    .sufficient(u, s, b, &u.into)
+                    .or_else(|| self.sufficient(u, s, b, u.from.as_ref()?));
+                let fits = capacity.is_some_and(|c| hi <= c);
+                if good.is_some() || fits {
+                    if !negative {
+                        return Err(good.or(b.checks.first().copied()));
+                    }
+                    return verdict(Reason::Negative, !writes, vec![]);
+                }
+                let mut factors = vec![];
+                let room = !writes || covers(&u.into) || capacity.is_none() && u.beside;
+                if !room {
+                    if capacity.is_none() {
+                        factors.push(("size of the destination unknown", 0.8));
+                    }
+                    return verdict(self.weakness(u, s, b, capacity), false, factors);
+                }
+                // The destination was made for this length. Is the input
+                // that long?
+                let from = u.from.as_ref().filter(|_| reads);
+                let known = from.is_none_or(|n| {
+                    covers(n) || n.size.as_ref().is_some_and(|z| hi <= z.hull().0) || measured
+                });
+                if known || u.beside {
+                    return Err(b.checks.first().copied());
+                }
+                if !self.same_input(u, s, from) {
+                    factors.push(("the length may not belong to this input", 0.7));
+                }
+                verdict(self.weakness(u, s, b, None), true, factors)
+            }
+        }
+    }
+
+    /// Whether the length was read from the buffer that is now copied.
+    fn same_input(&self, u: &Use, s: &Src, from: Option<&Near>) -> bool {
+        let Some(from) = from else { return true };
+        let shared = self.taint.shared.borrow();
+        let start = node(u.at.func, s);
+        let mut seen = BTreeSet::from([start.clone()]);
+        let mut todo = vec![start];
+        while let Some(n) = todo.pop() {
+            if seen.len() > 60 {
+                break;
+            }
+            let lo = (n.clone(), (None, Src::Plain), ZERO);
+            let parents = shared.links.range(lo..).take_while(|(k, _)| k.0 == n);
+            for ((_, p, _), _) in parents {
+                if seen.insert(p.clone()) {
+                    todo.push(p.clone());
+                }
+            }
+        }
+        from.content
+            .iter()
+            .any(|c| seen.contains(&node(u.at.func, c)))
+    }
+
+    fn settle(&self, u: &Use, store: &mut Store) {
+        let f = u.at.func;
+        let mut worst: Option<Verdict> = None;
+        let mut safe: Option<(Node, Option<CheckId>)> = None;
+        for (s, b) in u.val.sources() {
+            let n = node(f, s);
+            let Some(r) = self.reached.get(&n) else {
+                continue;
+            };
+            match self.judge(u, s, b, r) {
+                Ok(v) => {
+                    if worst.as_ref().is_none_or(|w| w.confidence < v.confidence) {
+                        worst = Some(v);
+                    }
+                }
+                Err(c) => safe = Some((n, c)),
+            }
+        }
+        let Some(source) = worst
+            .as_ref()
+            .map(|w| w.source.clone())
+            .or(safe.as_ref().map(|s| s.0.clone()))
+        else {
+            return;
+        };
+        let over_read = worst.as_ref().is_some_and(|w| w.over_read);
+        let func = self.program().func(f);
+        let loc = self.program().loc(u.at);
+        let (what, buffer) = (&u.what, &u.buffer);
+        let assumed = match u.kind {
+            Kind::Copy { .. } if over_read => format!("`{what}` bytes of input are there"),
+            Kind::Copy { .. } => format!("`{what}` does not exceed the size of `{buffer}`"),
+            Kind::Index { .. } => format!("`{what}` is a valid index of `{buffer}`"),
+            Kind::Alloc => format!("`{what}` is a sensible size to allocate"),
+            Kind::Format => format!("`{what}` is a format string of its own"),
+            Kind::Unlimited => format!("the string `{what}` fits into `{buffer}`"),
+        };
+        let by = match u.kind {
+            Kind::Format => None,
+            _ => Some(buffer.clone()).filter(|b| !b.is_empty()),
+        };
+        let mut a = Assumption::new(
+            Family::TrustBoundary,
+            &func.id,
+            Subject::Object {
+                func: func.id.clone(),
+                path: what.clone(),
+            },
+            Predicate::Bounded { by },
+            format!("`{}` assumes that {assumed}", func.name),
+            loc,
+        );
+        let used = match u.kind {
+            Kind::Copy { writes: true, .. } => format!("copies `{what}` bytes into `{buffer}`"),
+            Kind::Copy { .. } => format!("reads `{what}` bytes from `{buffer}`"),
+            Kind::Index { write: true } => format!("writes `{buffer}[{what}]`"),
+            Kind::Index { .. } => format!("reads `{buffer}[{what}]`"),
+            Kind::Alloc => format!("allocates `{what}` bytes"),
+            Kind::Format => format!("uses `{what}` as a format string"),
+            Kind::Unlimited => format!("copies the string `{what}` into `{buffer}`"),
+        };
+        a.evidence.push(Evidence::new(loc, &func.id, used.clone()));
+        let assumption = store.assume(a);
+
+        let (reach, via) = self.closest(f, &source);
+        let origin = self.origin(&reach, &source, via.as_ref(), store);
+        let Some(w) = worst else {
+            let mut guarantees = vec![origin];
+            if let Some(id) = safe.and_then(|s| s.1) {
+                guarantees.push(self.bound(id, what, true, store));
+            }
+            store.settle(&assumption, &guarantees, Status::Satisfied);
+            return;
+        };
+
+        let mut guarantees = vec![origin];
+        let mut path = self.path(&source, via.as_ref());
+        if let Some(id) = w.reason.check() {
+            guarantees.push(self.bound(id, what, false, store));
+            path.push(self.check_evidence(id, what));
+        }
+        path.push(Evidence::new(loc, &func.id, used));
+        let input = match reach.kind.as_str() {
+            "decoded" => "a value decoded from a buffer".to_string(),
+            "network" => "a value from the network".to_string(),
+            "command line" => "a value from the command line".to_string(),
+            kind => format!("a value from {kind} input"),
+        };
+        let but = match &w.reason {
+            Reason::Missing if over_read => {
+                " Nothing compares it with the amount of input received.".to_string()
+            }
+            Reason::Missing => " Nothing limits it on the way.".into(),
+            Reason::Negative => {
+                " Only its upper side is limited: a negative number passes and becomes a huge \
+                 size, or an index before the start."
+                    .into()
+            }
+            Reason::SizeWraps => {
+                " The arithmetic can wrap, so that less is allocated than the code goes on to use."
+                    .into()
+            }
+            Reason::Wraps(id) => format!(
+                " The comparison with `{}` does not help, because the arithmetic in it can wrap.",
+                self.check(*id).text
+            ),
+            Reason::TooLarge(id) => format!(
+                " It is compared with `{}`, which is more than there is room for.",
+                self.check(*id).text
+            ),
+            Reason::Untrusted(id) => format!(
+                " It is only compared with `{}`, which is untrusted as well.",
+                self.check(*id).text
+            ),
+            Reason::Unrelated(id) => format!(
+                " It is compared with `{}`, which has no visible relation to the memory used.",
+                self.check(*id).text
+            ),
+            Reason::Vetted(id) => {
+                format!(" The only limit is {}.", self.check(*id).text)
+            }
+        };
+        let (title, effect, cwe) = match u.kind {
+            Kind::Copy { writes: true, .. } if !over_read => (
+                format!(
+                    "`{}` copies `{what}` bytes, {input}, into `{buffer}`",
+                    func.name
+                ),
+                "The copy can overflow the destination.",
+                787,
+            ),
+            Kind::Copy { .. } => (
+                format!(
+                    "`{}` reads `{what}` bytes of input, {input}, which may be more than there are",
+                    func.name
+                ),
+                "This is an over-read, not an overflow: the destination has room, but memory \
+                 after the input is copied and may be disclosed.",
+                125,
+            ),
+            Kind::Index { write } => (
+                format!("`{}` indexes `{buffer}` with `{what}`, {input}", func.name),
+                match write {
+                    true => "It can write outside the array.",
+                    false => "It can read outside the array.",
+                },
+                if write { 787 } else { 125 },
+            ),
+            Kind::Alloc => (
+                format!("`{}` allocates `{what}` bytes, {input}", func.name),
+                "",
+                if w.reason == Reason::SizeWraps {
+                    190
+                } else {
+                    789
+                },
+            ),
+            Kind::Format => (
+                format!("`{}` uses `{what}`, {input}, as a format string", func.name),
+                "Conversions in it read and write memory.",
+                134,
+            ),
+            Kind::Unlimited => (
+                format!(
+                    "`{}` copies the string `{what}`, {input}, into `{buffer}`",
+                    func.name
+                ),
+                "The copy can overflow the destination.",
+                120,
+            ),
+        };
+        let why = format!("`{what}` is {input}.{but} {effect}");
+        let mut finding = Finding::new(
+            Family::TrustBoundary,
+            &assumption,
+            guarantees,
+            &self.program().func(reach.origin.func).id,
+            title,
+            why.trim_end(),
+        );
+        finding.cwe = Some(if w.reason == Reason::Negative && !over_read {
+            195
+        } else {
+            cwe
+        });
+        finding.path = path;
+        finding.factor(
+            match reach.kind.as_str() {
+                "decoded" => "looks like external data, being decoded from bytes".to_string(),
+                k => format!("untrusted: {k}"),
+            },
+            reach.confidence,
+        );
+        for (name, value) in w.factors {
+            finding.factor(name, value);
+        }
+        store.report(finding);
+    }
+
+    /// How `n` got its data. A field is shared by all objects of its type; if
+    /// the function filled this one itself, that explains more than what some
+    /// other function did.
+    fn closest(&self, f: FnIdx, n: &Node) -> (Reach, Option<(Node, Point)>) {
+        let shared = self.taint.shared.borrow();
+        let best = self.reached[n].clone();
+        let lo = (n.clone(), (None, Src::Plain), ZERO);
+        let own = shared
+            .links
+            .range(lo..)
+            .take_while(|(k, _)| k.0 == *n)
+            .filter(|((_, _, at), l)| at.func == f && !l.trusted)
+            .filter_map(|((_, from, at), _)| Some((self.reached.get(from)?, from, *at)))
+            .max_by(|a, b| a.0.confidence.total_cmp(&b.0.confidence));
+        match own {
+            Some((r, from, at)) if r.confidence >= best.confidence => {
+                let confidence = best.confidence;
+                (
+                    Reach {
+                        confidence,
+                        ..r.clone()
+                    },
+                    Some((from.clone(), at)),
+                )
+            }
+            _ => (best, None),
+        }
+    }
+
+    /// Records who lets the data in.
+    fn origin(
+        &self,
+        r: &Reach,
+        n: &Node,
+        via: Option<&(Node, Point)>,
+        store: &mut Store,
+    ) -> String {
+        let program = self.program();
+        let func = program.func(r.origin.func);
+        let kind = match r.kind.as_str() {
+            "decoded" => "external data, by the way it is decoded".to_string(),
+            k => format!("{k} data"),
+        };
+        let mut g = Guarantee::new(
+            Family::TrustBoundary,
+            &func.id,
+            Subject::Object {
+                func: func.id.clone(),
+                path: r.text.clone(),
+            },
+            Predicate::Untrusted {
+                source: r.kind.clone(),
+            },
+            format!("`{}` lets in {kind} from {}", func.name, r.text),
+        );
+        g.evidence.extend(self.path(n, via).into_iter().next());
+        g.confidence = r.confidence.min(1.0);
+        store.guarantee(g)
+    }
+
+    fn bound(&self, id: CheckId, what: &str, enough: bool, store: &mut Store) -> String {
+        let func = self.program().func(id.at.func);
+        let c = self.check(id);
+        let mut g = Guarantee::new(
+            Family::TrustBoundary,
+            &func.id,
+            Subject::Object {
+                func: func.id.clone(),
+                path: what.into(),
+            },
+            Predicate::Bounded {
+                by: Some(c.text.clone()),
+            },
+            match enough {
+                true => format!("`{}` limits `{what}` by `{}`", func.name, c.text),
+                false => format!(
+                    "`{}` compares `{what}` with `{}`, which is not enough",
+                    func.name, c.text
+                ),
+            },
+        );
+        g.evidence.push(self.check_evidence(id, what));
+        store.guarantee(g)
+    }
+
+    fn check_evidence(&self, id: CheckId, what: &str) -> Evidence {
+        let program = self.program();
+        let c = self.check(id);
+        let note = match (c.callee, id.wraps) {
+            (Some(_), _) => format!("`{what}` meets {}", c.text),
+            (None, true) => format!("compares `{what}` with `{}` after arithmetic", c.text),
+            (None, false) => format!("limits `{what}` by `{}`", c.text),
+        };
+        Evidence::new(program.loc(id.at), &program.func(id.at.func).id, note)
+    }
+
+    /// The steps from the source to the function that uses the value.
+    fn path(&self, n: &Node, via: Option<&(Node, Point)>) -> Vec<Evidence> {
+        let program = self.program();
+        let mut out: Vec<Evidence> = vec![];
+        let steps = match via {
+            Some((from, at)) => {
+                let mut steps = trace::path(self.reached, from);
+                steps.push((n, *at));
+                steps
+            }
+            None => trace::path(self.reached, n),
+        };
+        for ((owner, s), at) in steps {
+            let func = program.func(at.func);
+            let param = |i: u32| {
+                let g = program.func(owner.expect("parameters have owners"));
+                let p = g.params.get(i as usize).map_or("", |p| p.name.as_str());
+                format!("passes it to `{}` as `{p}`", g.name)
+            };
+            let note = if out.is_empty() {
+                let r = &self.reached[&(*owner, s.clone())];
+                match r.kind.as_str() {
+                    "decoded" => "assembles an integer from the bytes of a buffer".into(),
+                    k => format!("gets {k} data from {}", r.text),
+                }
+            } else {
+                match s {
+                    Src::Param(i) | Src::ParamMem(i) => param(*i),
+                    Src::Field(_, n) => format!("stores it in the field `{n}`"),
+                    Src::FieldMem(_, n) => format!("stores it in the buffer `{n}`"),
+                    Src::Global(g) | Src::GlobalMem(g) => {
+                        format!("stores it in `{}`", expr::short(g))
+                    }
+                    Src::Read(_) => "reads a value from it".into(),
+                    Src::Call(..) => "gets it from a call".into(),
+                    Src::Plain | Src::Span => continue,
+                }
+            };
+            let e = Evidence::new(program.loc(at), &func.id, note);
+            if out.last() != Some(&e) {
+                out.push(e);
+            }
+        }
+        out
+    }
+}
+
+const ZERO: Point = Point {
+    func: FnIdx(0),
+    block: 0,
+    stmt: 0,
+};
+
+/// Records what `main` assumes about its arguments.
+fn report_argv(program: &Program, u: &argv::Use, store: &mut Store) {
+    let func = program.func(u.at.func);
+    let loc = program.loc(u.at);
+    let what = show(u.expr);
+    let argc = &func.params[0].name;
+    let mut a = Assumption::new(
+        Family::TrustBoundary,
+        &func.id,
+        Subject::Object {
+            func: func.id.clone(),
+            path: what.clone(),
+        },
+        Predicate::Bounded {
+            by: Some(argc.clone()),
+        },
+        format!("`main` assumes that the argument `{what}` was given"),
+        loc,
+    );
+    let read = Evidence::new(loc, &func.id, format!("reads `{what}`"));
+    a.evidence.push(read.clone());
+    let id = store.assume(a);
+    if u.reached == Reached::Always {
+        let g = Guarantee::new(
+            Family::TrustBoundary,
+            &func.id,
+            Subject::Object {
+                func: func.id.clone(),
+                path: what.clone(),
+            },
+            Predicate::Bounded {
+                by: Some(argc.clone()),
+            },
+            format!("`main` has tested `{argc}` before it reads `{what}`"),
+        );
+        let g = store.guarantee(Guarantee {
+            evidence: vec![read],
+            ..g
+        });
+        store.settle(&id, &[g], Status::Satisfied);
+        return;
+    }
+    if u.reached == Reached::Unknown {
+        return;
+    }
+    let entry = Evidence::new(
+        &func.loc,
+        &func.id,
+        format!("the caller of the program chooses `{argc}`, which can be 0"),
+    );
+    let mut g = Guarantee::new(
+        Family::TrustBoundary,
+        "execve",
+        Subject::Param {
+            func: func.id.clone(),
+            index: 0,
+            name: argc.clone(),
+        },
+        Predicate::Untrusted {
+            source: "command line".into(),
+        },
+        format!("whoever starts the program chooses `{argc}`, and may pass no arguments at all"),
+    );
+    g.evidence.push(entry.clone());
+    let g = store.guarantee(g);
+    let empty = u.reached == Reached::NotIfEmpty;
+    let why = if empty {
+        format!(
+            "If the program is started with an empty argument list, `{argc}` is 0 and `{what}` \
+             lies after the end of the array, where the environment usually starts. A loop or \
+             index that starts at 1 does not rule this out."
+        )
+    } else {
+        format!(
+            "Nothing on this path shows that `{argc}` is large enough. `{what}` can be NULL, or \
+             lie after the end of the array."
+        )
+    };
+    let mut f = Finding::new(
+        Family::TrustBoundary,
+        &id,
+        vec![g],
+        "execve",
+        format!("`main` reads `{what}` without making sure that `{argc}` covers it"),
+        why,
+    );
+    f.cwe = Some(125);
+    f.path = vec![entry, read];
+    if empty {
+        f.factor("only with an empty argument list", 0.75);
+    } else {
+        f.factor("missing arguments are not handled", 0.8);
+    }
+    store.report(f);
+}

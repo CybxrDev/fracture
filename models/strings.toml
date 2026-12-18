@@ -3,6 +3,7 @@
 [[fn]]
 names = ["strlen", "wcslen"]
 nonnull = [0]
+measures = 0
 
 [[fn]]
 names = ["strnlen"]

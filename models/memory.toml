@@ -67,14 +67,14 @@ names = ["memcpy", "memmove"]
 returns_arg = 0
 nonnull = [0, 1]
 flows = [{ from = 1, to = 0 }]
-sinks = [{ arg = 2, role = "size", buffer = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0, reads = 1 }]
 
 [[fn]]
 names = ["mempcpy"]
 nonnull = [0, 1]
 returns_null = "never"
 flows = [{ from = 1, to = 0 }]
-sinks = [{ arg = 2, role = "size", buffer = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0, reads = 1 }]
 
 [[fn]]
 names = ["memset"]
@@ -91,12 +91,12 @@ sinks = [{ arg = 1, role = "size", buffer = 0 }]
 names = ["bcopy"]
 nonnull = [0, 1]
 flows = [{ from = 0, to = 1 }]
-sinks = [{ arg = 2, role = "size", buffer = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1, reads = 0 }]
 
 [[fn]]
 names = ["memcmp", "bcmp"]
 nonnull = [0, 1]
-sinks = [{ arg = 2, role = "size", buffer = 0 }]
+sinks = [{ arg = 2, role = "size", buffer = 0, reads = 0 }, { arg = 2, role = "size", buffer = 1, reads = 1 }]
 
 [[fn]]
 names = ["memchr", "memrchr"]

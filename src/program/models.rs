@@ -58,6 +58,8 @@ pub struct FnModel {
     pub sinks: Vec<Sink>,
     /// Data copied between arguments, e.g. `memcpy` from 1 to 0.
     pub flows: Vec<DataFlow>,
+    /// Returns the length of the string in this argument.
+    pub measures: Option<u32>,
     pub locks: Vec<LockOp>,
     /// Functions handed over to be run later in another context.
     pub registers: Vec<Registers>,
@@ -154,6 +156,9 @@ pub struct Sink {
     pub role: SinkRole,
     /// For sizes: the buffer argument that must be at least that large.
     pub buffer: Option<u32>,
+    /// For sizes: the argument from which exactly this many bytes are read.
+    /// Equal to `buffer` if that is only read, as in `write`.
+    pub reads: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -314,6 +319,7 @@ macro_rules! each_field {
     ($a:ident, $b:ident, $scalar:ident, $list:ident) => {
         $scalar!($a.returns_null, $b.returns_null);
         $scalar!($a.returns_arg, $b.returns_arg);
+        $scalar!($a.measures, $b.measures);
         $scalar!($a.signal_safe, $b.signal_safe);
         $scalar!($a.signal_set, $b.signal_set);
         $scalar!($a.signal_mask, $b.signal_mask);

@@ -84,7 +84,7 @@ sources = [{ kind = "network", out = 1 }]
 [[fn]]
 names = ["write", "pwrite", "send", "sendto"]
 failure = [-1]
-sinks = [{ arg = 2, role = "size", buffer = 1 }]
+sinks = [{ arg = 2, role = "size", buffer = 1, reads = 1 }]
 
 [[fn]]
 names = ["writev", "sendmsg", "sendfile", "splice"]
@@ -163,7 +163,7 @@ sinks = [{ arg = 1, role = "size", buffer = 0 }, { arg = 2, role = "size", buffe
 [[fn]]
 names = ["fwrite"]
 nonnull = [0, 3]
-sinks = [{ arg = 1, role = "size", buffer = 0 }, { arg = 2, role = "size", buffer = 0 }]
+sinks = [{ arg = 1, role = "size", buffer = 0, reads = 0 }, { arg = 2, role = "size", buffer = 0, reads = 0 }]
 
 [[fn]]
 names = ["getline"]
@@ -330,7 +330,7 @@ names = ["inet_ntoa"]
 returns_null = "never"
 
 [[fn]]
-names = ["ntohl", "ntohs", "htonl", "htons", "bswap_16", "bswap_32", "bswap_64", "__bswap_16", "__bswap_32", "__bswap_64", "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64", "be16toh", "be32toh", "be64toh", "le16toh", "le32toh", "le64toh"]
+names = ["ntohl", "ntohs", "htonl", "htons", "bswap_16", "bswap_32", "bswap_64", "__bswap_16", "__bswap_32", "__bswap_64", "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64", "be16toh", "be32toh", "be64toh", "le16toh", "le32toh", "le64toh", "_OSSwapInt16", "_OSSwapInt32", "_OSSwapInt64"]
 flows = [{ from = 0 }]
 
 [[fn]]

@@ -1,0 +1,1617 @@
+//! Follows values through one function: sources, intervals, comparisons.
+//! What leaves a function (arguments, fields, results) is recorded as a
+//! [`Link`], so that [`super::trace`] can connect functions afterwards.
+
+use super::value::*;
+use crate::ir::*;
+use crate::program::expr::{const_int, short, show, strip_casts, walk};
+use crate::program::flow::EdgeKind;
+use crate::program::models::SinkRole;
+use crate::program::*;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+/// A source, together with the function it belongs to if it is a parameter.
+pub type Node = (Option<FnIdx>, Src);
+
+pub fn node(f: FnIdx, s: &Src) -> Node {
+    let own = matches!(s, Src::Param(_) | Src::ParamMem(_));
+    (own.then_some(f), s.clone())
+}
+
+/// Data moving from one source name to another.
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub bounds: Bounds,
+    /// It passed a comparison that is good enough for what goes with it.
+    pub trusted: bool,
+    pub confidence: f64,
+}
+
+/// What a value was compared with.
+#[derive(Debug, Clone, Default)]
+pub struct Check {
+    pub text: String,
+    pub constant: Option<Num>,
+    pub places: BTreeSet<Place>,
+    pub sources: BTreeSet<Src>,
+    /// The space left between two pointers, a modulo, or a mask.
+    pub natural: bool,
+    pub sizeof: bool,
+    /// Subtracted, unchecked, from the limit: that may wrap.
+    pub under: BTreeSet<Src>,
+    /// The comparison happens in this callee.
+    pub callee: Option<FnIdx>,
+}
+
+/// Where untrusted data enters.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    pub kind: String,
+    pub text: String,
+}
+
+/// Program-wide results that grow while functions are analysed.
+#[derive(Default)]
+pub struct Shared {
+    pub links: BTreeMap<(Node, Node, Point), Link>,
+    pub checks: BTreeMap<(Point, u32), Check>,
+    pub origins: BTreeMap<Src, Origin>,
+    /// Statements that put an integer together from bytes.
+    pub decoded: BTreeSet<Point>,
+    /// Untrusted content a function writes through its parameters.
+    outs: BTreeMap<(FnIdx, u32), Val>,
+    /// Parameters a function writes through at all.
+    writes: HashSet<(FnIdx, u32)>,
+    /// Parameters a function compares with an upper limit or makes room for.
+    vets: HashSet<(FnIdx, u32)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Summary {
+    ret: Option<Abs>,
+    outs: Vec<Val>,
+    writes: Vec<bool>,
+    vets: Vec<bool>,
+}
+
+pub struct Taint<'a> {
+    pub program: &'a Program,
+    pub summaries: &'a Summaries<Summary>,
+    pub shared: &'a RefCell<Shared>,
+}
+
+fn strip_offset(e: &Expr) -> &Expr {
+    let mut e = strip_casts(e);
+    while let Expr::Bin { op, l, .. } = e {
+        if op != "+" && op != "-" {
+            break;
+        }
+        e = strip_casts(l);
+    }
+    e
+}
+
+/// `size` bytes minus a constant offset.
+fn shrink(size: Option<Val>, by: Option<Num>) -> Option<Val> {
+    let by = by.unwrap_or(0);
+    Some(size?.each(|b| (b.lo, b.hi) = (b.lo - by, b.hi - by)))
+}
+
+impl<'a> Taint<'a> {
+    pub fn is_pointer(&self, f: FnIdx, e: &Expr) -> bool {
+        self.program
+            .type_of(f, e)
+            .is_some_and(|t| matches!(t.kind, TyKind::Ptr | TyKind::Array))
+    }
+
+    fn int_ty(&self, f: FnIdx, e: &Expr) -> Option<IntTy> {
+        match e {
+            Expr::Int { .. } => Some((32, true)),
+            Expr::Sizeof { .. } => Some((64, false)),
+            Expr::Un { op, e } if op != "!" => self.int_ty(f, e),
+            Expr::Bin { op, .. } if Rel::parse(op).is_some() => Some((32, true)),
+            Expr::Bin { l, r, .. } => match **l {
+                Expr::Int { .. } => self.int_ty(f, r),
+                _ => self.int_ty(f, l),
+            },
+            _ => int_type(self.program.type_of(f, e)?),
+        }
+    }
+
+    /// Size in bytes of one element behind a pointer or in an array.
+    pub fn element(&self, f: FnIdx, base: &Expr) -> Option<Num> {
+        let e = self.program.type_of(f, base)?.elem.as_deref()?;
+        match e.kind {
+            TyKind::Int | TyKind::Float => Some(Num::from(e.bits?.div_ceil(8))),
+            TyKind::Ptr => Some(8),
+            TyKind::Void => Some(1),
+            _ => None,
+        }
+    }
+
+    fn holds_bytes(&self, f: FnIdx, ptr: &Expr) -> bool {
+        let elem = self.program.type_of(f, ptr).and_then(|t| t.elem.as_deref());
+        elem.is_some_and(|t| t.kind == TyKind::Void || t.kind == TyKind::Int && t.bits == Some(8))
+    }
+
+    /// Size in bytes of a variable, where its type tells.
+    fn size_of(&self, f: FnIdx, e: &Expr) -> Option<Num> {
+        let t = self.program.type_of(f, e)?;
+        match t.kind {
+            TyKind::Int => Some(Num::from(t.bits?.div_ceil(8))),
+            // `x[1]` at the end of a structure is usually longer.
+            TyKind::Array if t.len? > 1 => Some(Num::from(t.len?) * self.element(f, e)?),
+            _ => None,
+        }
+    }
+
+    fn link(&self, to: Node, from: Node, at: Point, link: Link) {
+        if to == from {
+            return;
+        }
+        let links = &mut self.shared.borrow_mut().links;
+        match links.get_mut(&(to.clone(), from.clone(), at)) {
+            Some(old) => {
+                old.bounds.join(&link.bounds);
+                old.trusted &= link.trusted;
+                old.confidence = old.confidence.max(link.confidence);
+            }
+            None => {
+                links.insert((to, from, at), link);
+            }
+        }
+    }
+
+    /// Links a name to everything in `v`.
+    fn link_all(&self, at: Point, to: Node, v: &Val, near: &Near, confidence: f64) {
+        let room = near.size.as_ref().map(|z| z.hull().0);
+        for (s, b) in v.sources() {
+            let fits = b.lo >= 0 && !b.neg && room.is_some_and(|r| b.hi <= r);
+            let link = Link {
+                bounds: b.clone(),
+                trusted: fits || b.checks.iter().any(|c| self.good_check(c, s, near)),
+                confidence,
+            };
+            self.link(to.clone(), node(at.func, s), at, link);
+        }
+    }
+
+    /// Whether a comparison relates a value from `s` to the buffers near it:
+    /// the actual destination, or the input that is left.
+    pub fn good_check(&self, id: &CheckId, s: &Src, near: &Near) -> bool {
+        let shared = self.shared.borrow();
+        let Some(c) = shared.checks.get(&(id.at, id.side)) else {
+            return false;
+        };
+        if id.wraps || c.callee.is_some() {
+            return false;
+        }
+        let known = near.size.as_ref();
+        let numeric = known.map(|v| v.hull().0).filter(|n| *n > 0);
+        if c.natural || c.sources.contains(&Src::Span) {
+            return true;
+        }
+        if c.sizeof && numeric.is_none() {
+            return true;
+        }
+        if near.companions(&c.places) {
+            return true;
+        }
+        // What the comparison says about a value taken from `s` itself is
+        // nothing new.
+        if c.sources.contains(s) {
+            return false;
+        }
+        let in_size =
+            |x: &Src| *x != Src::Plain && known.is_some_and(|k| k.sources().any(|(y, _)| y == x));
+        let received = |x: &Src| matches!(x, Src::Call(at, 0) if self.is_source(*at));
+        let sibling = |x: &Src| matches!(x, Src::Param(_)) && near.from_param;
+        // A getter for a field next to the buffer.
+        let beside = |x: &Src| match x {
+            Src::Field(r, _) if c.places.iter().all(|p| p.field().is_none()) => {
+                let mut fields = near.places.iter().filter_map(Place::field);
+                fields.any(|f| *f.0 == **r)
+            }
+            _ => false,
+        };
+        c.sources
+            .iter()
+            .any(|x| in_size(x) || received(x) || sibling(x) || beside(x))
+    }
+
+    /// True for calls whose result says how much input arrived.
+    fn is_source(&self, at: Point) -> bool {
+        self.program.calls().site(at).is_some_and(|s| {
+            s.callees().any(|t| match &t.func {
+                FnRef::Lib(_) => self
+                    .program
+                    .model(&t.func)
+                    .is_some_and(|m| m.sources.iter().any(|s| s.out.is_some())),
+                FnRef::Def(g) => self.summaries.get(*g).outs.iter().any(|v| v.has_sources()),
+            })
+        })
+    }
+
+    /// A value read from memory that has no name of its own.
+    fn read(&self, at: Point, content: &Val) -> Val {
+        if !content.has_sources() {
+            return Val::plain(-INF, INF);
+        }
+        self.link_all(
+            at,
+            node(at.func, &Src::Read(at)),
+            content,
+            &Near::default(),
+            1.0,
+        );
+        Val::of(Src::Read(at), Bounds::unknown())
+    }
+
+    fn load(&self, at: Point, e: &Expr, p: &Place, st: &State) -> Abs {
+        let l = st.load(p);
+        let mut a = l.abs;
+        if let (Some(s), true) = (st.shared(p), l.outer.has_sources()) {
+            for to in [Some(s), st.owner(p)].into_iter().flatten() {
+                self.link_all(at, node(at.func, &to), &l.outer, &Near::default(), 1.0);
+            }
+        } else if a.val.0.is_empty() {
+            a.val = self.read(at, &l.outer);
+            if self.is_pointer(at.func, e) {
+                a.mem.join(&l.outer);
+            }
+        }
+        if self.is_pointer(at.func, e) && a.origin.is_none() {
+            a.origin = Some(st.aliases.canonical(p));
+        }
+        a
+    }
+
+    pub fn eval(&self, at: Point, e: &Expr, st: &State) -> Abs {
+        let f = at.func;
+        match e {
+            Expr::Int { v } => Abs::int(Val::plain((*v).into(), (*v).into())),
+            Expr::Sizeof { v, .. } => Abs::int(Val::plain((*v).into(), (*v).into())),
+            Expr::Null => Abs::int(Val::plain(0, 0)),
+            Expr::Str { v } => Abs {
+                size: Some(Val::plain(v.len() as Num + 1, v.len() as Num + 1)),
+                ..Abs::unknown()
+            },
+            Expr::Var { .. } | Expr::Deref { .. } | Expr::Field { .. } | Expr::Index { .. } => {
+                let buffer = match e {
+                    Expr::Deref { e } => Some(&**e),
+                    Expr::Index { base, .. } => Some(&**base),
+                    _ => None,
+                };
+                let mut a = match Place::of(e) {
+                    Some(p) => self.load(at, e, &p, st),
+                    None => match buffer {
+                        Some(b) => Abs::int(self.read(at, &self.eval(at, b, st).mem)),
+                        None => Abs::unknown(),
+                    },
+                };
+                if let Some(size) = self.size_of(f, e) {
+                    if self.is_pointer(f, e) {
+                        a.size = Some(Val::plain(size, size));
+                    }
+                }
+                let ty = self.program.type_of(f, e).and_then(int_type);
+                if let Some(ty) = ty {
+                    let (lo, hi) = range_of(ty);
+                    a.val = a.val.each(|b| {
+                        let neg = b.neg;
+                        b.meet(lo, hi);
+                        b.neg = neg;
+                    });
+                }
+                if let (Some(b), Some((8, _)), None) = (buffer, ty, &a.part) {
+                    a.part = self.eval(at, b, st).origin.map(|buffer| Part {
+                        buffer,
+                        shifts: BTreeSet::from([0]),
+                    });
+                }
+                a
+            }
+            Expr::Addr { e: x } => {
+                if let Expr::Index { base, idx } = &**x {
+                    let mut a = self.eval(at, base, st);
+                    let offset = const_int(idx).map(Num::from);
+                    let size = self.element(f, base).unwrap_or(1);
+                    a.size = shrink(a.size, offset.map(|o| o * size));
+                    return a;
+                }
+                let Some(p) = Place::of(x) else {
+                    return Abs::unknown();
+                };
+                let mut a = self.load(at, x, &p, st);
+                a.mem.join(&Val(a
+                    .val
+                    .sources()
+                    .map(|(s, b)| (s.clone(), b.clone()))
+                    .collect()));
+                Abs {
+                    val: Val::plain(1, INF),
+                    mem: a.mem,
+                    size: self.size_of(f, x).map(|n| Val::plain(n, n)),
+                    origin: Some(p),
+                    part: None,
+                }
+            }
+            Expr::Cast { ty, e } => {
+                let mut a = self.eval(at, e, st);
+                if let Some(ty) = int_type(ty) {
+                    a.val = a.val.each(|b| convert(b, ty));
+                }
+                a
+            }
+            Expr::Un { op, e: x } if op == "-" => {
+                let mut a = self.eval(at, x, st);
+                a.val = a.val.each(|b| {
+                    (b.lo, b.hi) = (-b.hi, -b.lo);
+                    b.raw = false;
+                });
+                Abs::int(a.val)
+            }
+            Expr::Un { op, .. } if op == "!" => Abs::int(Val::plain(0, 1)),
+            Expr::Un { e: x, .. } => {
+                let (lo, hi) = self.int_ty(f, x).map_or((-INF, INF), range_of);
+                let v = self.eval(at, x, st).val;
+                Abs::int(v.each(|b| {
+                    b.raw = false;
+                    (b.lo, b.hi) = (lo, hi);
+                }))
+            }
+            Expr::Bin { op, l, r } => self.binary(at, op, l, r, st),
+            _ => Abs::unknown(),
+        }
+    }
+
+    fn binary(&self, at: Point, op: &str, l: &Expr, r: &Expr, st: &State) -> Abs {
+        let f = at.func;
+        if Rel::parse(op).is_some() {
+            return Abs::int(Val::plain(0, 1));
+        }
+        if op == "+" && self.is_pointer(f, r) && !self.is_pointer(f, l) {
+            return self.binary(at, op, r, l, st);
+        }
+        if self.is_pointer(f, l) {
+            if self.is_pointer(f, r) {
+                return Abs::int(Val::of(Src::Span, Bounds::new(-INF, INF)));
+            }
+            let mut a = self.eval(at, l, st);
+            let by = const_int(r).map(Num::from);
+            let by = by.map(|n| if op == "-" { -n } else { n } * self.element(f, l).unwrap_or(1));
+            a.size = shrink(a.size, by);
+            a.val = Val::plain(1, INF);
+            return a;
+        }
+        let (a, b) = (self.eval(at, l, st), self.eval(at, r, st));
+        let ty = self.int_ty(
+            f,
+            &Expr::Bin {
+                op: op.into(),
+                l: l.clone().into(),
+                r: r.clone().into(),
+            },
+        );
+        let part = decode_step(op, &a, &b);
+        let mut val = arithmetic(op, &a.val, &b.val, ty);
+        if op == "%" || op == "&" {
+            // What it is reduced by limits the result.
+            let id = CheckId {
+                at,
+                side: 1,
+                wraps: false,
+            };
+            if val.has_sources() {
+                let mut c = self.describe(at, r, st);
+                c.natural = true;
+                self.shared.borrow_mut().checks.insert((at, 1), c);
+                val = val.each(|b| {
+                    b.checks.insert(id);
+                });
+            }
+        }
+        let bytes = |p: &Option<Part>| p.as_ref().map_or(0, |p| p.shifts.len());
+        if bytes(&part) > bytes(&a.part).max(bytes(&b.part)).max(1) {
+            let read = Src::Read(at);
+            let fresh = !val.sources().any(|(s, _)| *s == read) || val.sources().count() > 1;
+            if fresh {
+                self.link_all(at, node(f, &read), &val, &Near::default(), 1.0);
+            }
+            let (lo, hi) = val.hull();
+            self.shared.borrow_mut().decoded.insert(at);
+            val = Val::of(read, Bounds::new(lo, hi));
+        }
+        Abs {
+            val,
+            part,
+            ..Abs::default()
+        }
+    }
+
+    /// Describes the limit `e` of a comparison.
+    fn describe(&self, at: Point, e: &Expr, st: &State) -> Check {
+        let mut c = Check {
+            text: label(self.program, at, e),
+            constant: const_int(e).map(Num::from),
+            ..Check::default()
+        };
+        walk(e, &mut |x| match x {
+            Expr::Sizeof { .. } => c.sizeof = true,
+            Expr::Var { .. } | Expr::Field { .. } => {
+                if let Some(p) = Place::of(x) {
+                    c.places.insert(st.aliases.canonical(&p));
+                    c.places.insert(p);
+                }
+            }
+            _ => {}
+        });
+        c.sources = self.eval(at, e, st).val.0.into_keys().collect();
+        c.sources.remove(&Src::Plain);
+        c.natural = self.is_pointer(at.func, e);
+        c
+    }
+
+    /// Whether `l op r` may wrap because of an unchecked operand.
+    fn may_wrap(&self, at: Point, e: &Expr, st: &State) -> bool {
+        self.eval(at, e, st).val.sources().any(|(_, b)| b.wrapped)
+    }
+
+    /// Learns that the value of `e` lies in `[lo, hi]`, through `check` if
+    /// that limits it from above.
+    fn learn(
+        &self,
+        at: Point,
+        e: &Expr,
+        (lo, hi): (Num, Num),
+        check: Option<CheckId>,
+        st: &mut State,
+        depth: u32,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let f = at.func;
+        let again = |e: &Expr, r: (Num, Num), check, st: &mut State| {
+            self.learn(at, e, r, check, st, depth + 1)
+        };
+        let wrapped = |c: Option<CheckId>| c.map(|c| CheckId { wraps: true, ..c });
+        match e {
+            Expr::Cast { ty, e: x } => {
+                let (Some(to), Some(from)) = (int_type(ty), self.int_ty(f, x)) else {
+                    return;
+                };
+                let (min, max) = range_of(from);
+                let (tmin, tmax) = range_of(to);
+                if min >= tmin && max <= tmax {
+                    again(x, (lo, hi), check, st);
+                } else if to.0 >= from.0 {
+                    // The sign changes: negative values became huge ones, or
+                    // huge values negative.
+                    if (from.1 || lo >= 0) && hi <= max {
+                        again(x, (lo.max(0), hi), check, st);
+                    } else {
+                        again(x, (-INF, INF), wrapped(check), st);
+                    }
+                } else {
+                    again(x, (-INF, INF), wrapped(check), st);
+                }
+            }
+            Expr::Bin { op, l, r } => {
+                let k = const_int(r).map(Num::from);
+                let wraps = matches!(op.as_str(), "+" | "*" | "<<") && self.may_wrap(at, e, st);
+                let check = if wraps { wrapped(check) } else { check };
+                match (op.as_str(), k) {
+                    ("+", _) if self.is_pointer(f, l) => {
+                        let far = self.eval(at, r, st).val.hull().1 > 1 << 47;
+                        let check = if far { wrapped(check) } else { check };
+                        again(r, (-INF, INF), check, st);
+                    }
+                    ("+", _) if wraps => {
+                        again(l, (-INF, INF), check, st);
+                        again(r, (-INF, INF), check, st);
+                    }
+                    ("+", Some(k)) => again(l, (lo - k, hi - k), check, st),
+                    ("-", Some(k)) => again(l, (lo + k, hi + k), check, st),
+                    ("+", None) if check.is_some() => {
+                        again(l, (-INF, hi), check, st);
+                        again(r, (-INF, hi), check, st);
+                    }
+                    ("-", None) if check.is_some() && !self.is_pointer(f, l) => {
+                        again(l, (-INF, INF), check, st)
+                    }
+                    ("*", _) if wraps => again(l, (-INF, INF), check, st),
+                    ("*", Some(k)) if k > 0 && check.is_some() => {
+                        again(l, (-INF, hi / k), check, st)
+                    }
+                    ("*", None) if check.is_some() => {
+                        again(l, (-INF, INF), check, st);
+                        again(r, (-INF, INF), check, st);
+                    }
+                    ("/", Some(k)) if k > 0 && check.is_some() && hi < INF => {
+                        again(l, (-INF, hi * k + k - 1), check, st)
+                    }
+                    (">>", Some(k)) if (0..64).contains(&k) && check.is_some() && hi < INF => {
+                        again(l, (-INF, ((hi + 1) << k) - 1), check, st)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                let Some(p) = Place::of(e).filter(Place::is_precise) else {
+                    return;
+                };
+                if self.is_pointer(f, e) {
+                    return;
+                }
+                let mut a = self.eval(at, e, st);
+                for (s, b) in a.val.0.iter_mut() {
+                    b.meet(lo, hi);
+                    if check.is_some() {
+                        b.checks.extend(check);
+                        if let Src::Param(i) = s {
+                            self.shared.borrow_mut().vets.insert((f, *i));
+                        }
+                    }
+                }
+                for n in st.aliases.names(&p) {
+                    if n.is_precise() {
+                        st.set(n, a.clone());
+                    }
+                }
+                if let Some(def) = st.defs.get(&p).cloned() {
+                    again(&def, (lo, hi), check, st);
+                }
+                if let Some(s) = st.measures.get(&p).cloned() {
+                    let mut l = st.load(&s).abs;
+                    l.mem = l.mem.each(|b| {
+                        b.meet(0, hi);
+                        b.checks.extend(check);
+                    });
+                    st.set(s, l);
+                }
+            }
+        }
+    }
+
+    /// `small <= large` (or `<`) holds.
+    fn ordered(
+        &self,
+        at: Point,
+        small: &Expr,
+        large: &Expr,
+        strict: bool,
+        side: u32,
+        st: &mut State,
+    ) {
+        let f = at.func;
+        let limit = self.eval(at, large, st);
+        let less = Num::from(strict);
+        let mut info = self.describe(at, large, st);
+        if let Expr::Bin { op, l, r } = strip_casts(large) {
+            if op == "-" && !self.is_pointer(f, l) {
+                let sub = self.eval(at, r, st).val;
+                let unsigned = self.int_ty(f, l).is_some_and(|t| !t.1);
+                if unsigned {
+                    let loose = sub.sources().filter(|(_, b)| b.checks.is_empty());
+                    info.under = loose.map(|(s, _)| s.clone()).collect();
+                }
+            }
+            // `p <= end - n` limits `n`, and so does `x <= total - n`.
+            if op == "-" && self.is_pointer(f, l) {
+                let rest = CheckId {
+                    at,
+                    side: side + 4,
+                    wraps: self.eval(at, r, st).val.hull().1 > 1 << 47,
+                };
+                let c = self.describe(at, l, st);
+                self.shared.borrow_mut().checks.insert((at, side + 4), c);
+                self.learn(at, r, (-INF, INF), Some(rest), st, 0);
+            }
+        }
+        let id = CheckId {
+            at,
+            side,
+            wraps: false,
+        };
+        self.note_check(at, side, info);
+        let hi = limit.val.hull().1;
+        // A counter limited by an untrusted value is as large as that value.
+        let place = Place::of(strip_casts(small)).filter(|p| p.is_precise());
+        if let (Some(p), true) = (place, limit.val.has_sources()) {
+            let old = self.eval(at, small, st).val;
+            let counter = const_int(small).is_none()
+                && !self.is_pointer(f, small)
+                && !old.0.contains_key(&Src::Span)
+                && old.sources().all(|(s, _)| limit.val.0.contains_key(s));
+            if counter {
+                let (olo, ohi) = old.hull();
+                let mut new = Val::default();
+                for (s, b) in limit.val.sources() {
+                    let mut b = Bounds {
+                        checks: b.checks.clone(),
+                        limit: b.hi - less,
+                        ..Bounds::new(olo.max(0), (b.hi - less).min(ohi).max(0))
+                    };
+                    b.checks.insert(id);
+                    if let Some(own) = old.0.get(s).or(old.0.get(&Src::Plain)) {
+                        b.checks.extend(&own.checks);
+                    }
+                    new.add(s.clone(), &b);
+                }
+                for n in st.aliases.names(&p) {
+                    if n.is_precise() {
+                        st.set(n, Abs::int(new.clone()));
+                    }
+                }
+                return;
+            }
+        }
+        self.learn(at, small, (-INF, (hi - less).min(INF)), Some(id), st, 0);
+    }
+
+    fn note_check(&self, at: Point, side: u32, c: Check) {
+        let checks = &mut self.shared.borrow_mut().checks;
+        match checks.get_mut(&(at, side)) {
+            Some(old) => {
+                old.places.extend(c.places);
+                old.sources.extend(c.sources);
+                old.under.extend(c.under);
+            }
+            None => {
+                checks.insert((at, side), c);
+            }
+        }
+    }
+
+    /// Names of buffers a value may be used with.
+    pub fn near(&self, at: Point, buffers: &[&Expr], st: &State) -> Near {
+        let mut out = Near::default();
+        for b in buffers {
+            let a = self.eval(at, b, st);
+            if let Some(p) = Place::of(strip_offset(b)) {
+                out.places.insert(st.aliases.canonical(&p));
+                out.places.insert(p);
+            }
+            if let Expr::Addr { e } = strip_casts(b) {
+                out.places.extend(Place::of(e));
+            }
+            let from_param = |p: &Place| matches!(p.root, Root::Param(_)) && p.path.is_empty();
+            out.from_param |= a.origin.as_ref().is_some_and(from_param)
+                || a.mem.sources().any(|(s, _)| matches!(s, Src::ParamMem(_)))
+                    && a.origin.as_ref().is_none_or(|p| p.path.is_empty());
+            out.places.extend(a.origin);
+            out.content.extend(a.mem.0.into_keys());
+            if out.size.is_none() {
+                out.size = a.size;
+            }
+        }
+        out
+    }
+
+    /// Untrusted data `v` is written through the pointer `to`.
+    fn store_through(&self, at: Point, to: &Expr, v: &Val, st: &mut State) {
+        if !v.has_sources() {
+            return;
+        }
+        let v = &Val(v.sources().map(|(s, b)| (s.clone(), b.clone())).collect());
+        let to = strip_offset(to);
+        let (target, direct) = match to {
+            Expr::Addr { e } => match &**e {
+                Expr::Index { base, .. } => (&**base, false),
+                e => (e, true),
+            },
+            e => (e, false),
+        };
+        let Some(p) = Place::of(target) else {
+            return;
+        };
+        if direct
+            && !matches!(self.program.type_of(at.func, target), Some(t) if matches!(t.kind, TyKind::Record | TyKind::Array | TyKind::Ptr))
+        {
+            let (lo, hi) = self.int_ty(at.func, target).map_or((-INF, INF), range_of);
+            let v = v.clone().each(|b| b.meet(lo, hi));
+            self.store(at, &p, Abs::int(v), st);
+            return;
+        }
+        let mut a = self.eval(at, target, st);
+        for (s, _) in a.mem.sources() {
+            self.taint_content(at, s, v);
+        }
+        if let Some(s) = st.owner(&p) {
+            self.taint_content(at, &s, v);
+        }
+        a.mem.join(v);
+        for n in st.aliases.names(&p) {
+            if n.is_precise() {
+                st.set(n, a.clone());
+            }
+        }
+    }
+
+    /// Other functions may see `v` under the name `s`.
+    fn taint_content(&self, at: Point, s: &Src, v: &Val) {
+        match s {
+            Src::ParamMem(i) => {
+                let mut v = v.clone();
+                v.0.remove(s);
+                let shared = &mut self.shared.borrow_mut();
+                shared.outs.entry((at.func, *i)).or_default().join(&v);
+            }
+            Src::FieldMem(..) | Src::GlobalMem(_) => {
+                self.link_all(at, node(at.func, s), v, &Near::default(), 1.0)
+            }
+            _ => {}
+        }
+    }
+
+    /// `p = a`, for a variable, field or element.
+    fn store(&self, at: Point, p: &Place, a: Abs, st: &mut State) {
+        if p.is_indirect() || p.path.iter().any(|x| matches!(x, Proj::Index(_))) {
+            if let Root::Param(n) = &p.root {
+                if let Some(i) = st.params.iter().position(|x| x == n) {
+                    let shared = &mut self.shared.borrow_mut();
+                    shared.writes.insert((at.func, i as u32));
+                }
+            }
+        }
+        // Fields next to this one: `b->data` for `b->len`.
+        let mut near = Near::default();
+        if p.field().is_some() {
+            near.places.insert(p.clone());
+            near.places.insert(st.aliases.canonical(p));
+        }
+        if let Some(s) = st.shared(p) {
+            self.link_all(at, node(at.func, &s), &a.val, &near, 1.0);
+            if let (Some(s), false) = (st.owner(p), a.mem.0.is_empty()) {
+                self.link_all(at, node(at.func, &s), &a.mem, &near, 1.0);
+            }
+            if let Some(size) = &a.size {
+                let shared = &mut self.shared.borrow_mut();
+                for (s, _) in size.sources() {
+                    if let Src::Param(i) = s {
+                        shared.vets.insert((at.func, *i));
+                    }
+                }
+            }
+        } else if !p.path.is_empty() && a.val.has_sources() {
+            // One element or pointee of something shared.
+            if let Some(s) = st.owner(p) {
+                self.taint_content(at, &s, &a.val);
+            }
+            let container = Place {
+                root: p.root.clone(),
+                path: p.path[..p.path.len() - 1].to_vec(),
+            };
+            let mut c = st.load(&container).abs;
+            for (s, _) in c.mem.sources() {
+                self.taint_content(at, s, &a.val);
+            }
+            c.mem.join(&Val(a
+                .val
+                .sources()
+                .map(|(s, b)| {
+                    (
+                        s.clone(),
+                        Bounds {
+                            checks: BTreeSet::new(),
+                            ..b.clone()
+                        },
+                    )
+                })
+                .collect()));
+            st.set(container, c);
+        }
+        let locations = st.aliases.locations(p);
+        st.kill(p);
+        for l in locations {
+            if l.is_precise() {
+                st.set(l, a.clone());
+            }
+        }
+    }
+
+    /// Value of `src` as stored into, or passed as, a `ty`. The frontend drops
+    /// casts between pointers, so a byte that becomes a wider integer without
+    /// a conversion was really read as that integer: `*(uint32_t *)p`.
+    fn eval_as(&self, at: Point, src: &Expr, ty: Option<&Ty>, st: &State) -> Abs {
+        let mut a = self.eval(at, src, st);
+        let Some(ty) = ty.and_then(int_type) else {
+            return a;
+        };
+        let buffer = match src {
+            Expr::Deref { e } => Some(&**e),
+            Expr::Index { base, .. } => Some(&**base),
+            _ => None,
+        };
+        let from = self.program.type_of(at.func, src).and_then(int_type);
+        if let (Some(b), Some((8, _)), true) = (buffer, from, ty.0 > 8) {
+            let mem = self.eval(at, b, st).mem;
+            return Abs::int(self.decoded(at, &mem, ty));
+        }
+        a.val = a.val.each(|b| convert(b, ty));
+        a
+    }
+
+    /// An integer taken whole out of a byte buffer.
+    fn decoded(&self, at: Point, mem: &Val, ty: IntTy) -> Val {
+        self.read(at, mem);
+        self.shared.borrow_mut().decoded.insert(at);
+        let (lo, hi) = range_of(ty);
+        Val::of(Src::Read(at), Bounds::new(lo, hi))
+    }
+
+    fn call(&self, at: Point, stmt: &Stmt, st: &mut State) {
+        let StmtKind::Call { dst, args, .. } = &stmt.kind else {
+            return;
+        };
+        let program = self.program;
+        let f = at.func;
+        let targets: Vec<&Target> = match program.calls().site(at) {
+            Some(s) => s.callees().take(8).collect(),
+            None => vec![],
+        };
+        let abs: Vec<Abs> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let ty = targets.first().and_then(|t| match &t.func {
+                    FnRef::Def(g) => program.func(*g).params.get(i).map(|p| &p.ty),
+                    FnRef::Lib(n) => program.decl(n).and_then(|d| d.params.get(i)),
+                });
+                self.eval_as(at, a, ty, st)
+            })
+            .collect();
+
+        // Hand the arguments to project functions.
+        for t in &targets {
+            let FnRef::Def(g) = t.func else { continue };
+            for (i, a) in abs.iter().enumerate().take(program.func(g).params.len()) {
+                let i = i as u32;
+                if a.val.has_sources() {
+                    let others: Vec<&Expr> =
+                        args.iter().filter(|x| self.is_pointer(f, x)).collect();
+                    let near = self.near(at, &others, st);
+                    let pair = Place::of(strip_casts(&args[i as usize]))
+                        .is_some_and(|p| near.companions(&BTreeSet::from([p])));
+                    if !pair {
+                        let to = (Some(g), Src::Param(i));
+                        self.link_all(at, to, &a.val, &near, t.confidence);
+                    }
+                }
+                let to = (Some(g), Src::ParamMem(i));
+                self.link_all(at, to, &a.mem, &Near::default(), t.confidence);
+            }
+        }
+
+        // What the call may overwrite.
+        let written = |i: u32| {
+            targets.is_empty()
+                || targets.iter().any(|t| match &t.func {
+                    FnRef::Def(g) => {
+                        let w = &self.summaries.get(*g).writes;
+                        w.get(i as usize).copied().unwrap_or(true)
+                    }
+                    lib => program.model(lib).is_none_or(|m| {
+                        m.flows.iter().any(|x| x.to == Some(i))
+                            || m.sources
+                                .iter()
+                                .any(|x| x.out.is_some_and(|o| o == i || x.rest && i > o))
+                            || m.allocates.iter().any(|x| x.out == Some(i))
+                    }),
+                })
+        };
+        let project = targets.is_empty() || targets.iter().any(|t| t.func.def().is_some());
+        for (a, i) in args.iter().zip(0..) {
+            if !written(i) {
+                continue;
+            }
+            match strip_casts(a) {
+                Expr::Addr { e } => {
+                    if let Some(p) = Place::of(e) {
+                        st.kill(&p);
+                        st.aliases.kill(&p);
+                    }
+                }
+                e => {
+                    if let Some(p) = Place::of(e) {
+                        if let Root::Param(n) = &p.root {
+                            if let Some(i) = st.params.iter().position(|x| x == n) {
+                                self.shared.borrow_mut().writes.insert((f, i as u32));
+                            }
+                        }
+                        if project {
+                            st.kill(&p.then(Proj::Deref));
+                        }
+                    }
+                }
+            }
+        }
+        if project {
+            st.vals.retain(|p, _| !p.is_global());
+            st.defs.retain(|p, _| !p.is_global());
+        }
+        st.aliases.call(stmt, project);
+
+        let mut result: Option<Abs> = None;
+        let mut give = |a: Abs| match &mut result {
+            Some(r) => {
+                r.join(&a);
+            }
+            None => result = Some(a),
+        };
+        let mut measured = None;
+        for t in &targets {
+            match &t.func {
+                FnRef::Lib(name) => {
+                    let returns = program.return_type(&t.func);
+                    let pointer = returns.is_some_and(|t| t.kind == TyKind::Ptr);
+                    let Some(m) = program.model(&t.func) else {
+                        let own = Bounds::unknown();
+                        give(Abs::int(Val::of(Src::Call(at, 0), own)));
+                        continue;
+                    };
+                    let mut ret = Abs::int(Val::of(Src::Call(at, 0), Bounds::unknown()));
+                    for s in &m.sources {
+                        let leaf = |slot| {
+                            let origin = Origin {
+                                kind: s.kind.clone(),
+                                text: format!("`{name}`"),
+                            };
+                            let src = Src::Call(at, slot);
+                            self.shared.borrow_mut().origins.insert(src.clone(), origin);
+                            Val::of(src, Bounds::unknown())
+                        };
+                        match s.out {
+                            None if pointer => ret.mem = leaf(1 << 16),
+                            None => ret.val = leaf(1 << 16),
+                            Some(o) => {
+                                let last = if s.rest { args.len() as u32 } else { o + 1 };
+                                for i in o..last {
+                                    if let Some(a) = args.get(i as usize) {
+                                        self.store_through(at, a, &leaf(i + 1), st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for x in &m.flows {
+                        let last = if x.rest {
+                            args.len() as u32
+                        } else {
+                            x.from + 1
+                        };
+                        for i in x.from..last {
+                            let (Some(e), Some(a)) = (args.get(i as usize), abs.get(i as usize))
+                            else {
+                                continue;
+                            };
+                            let from_memory = self.is_pointer(f, e) || !a.mem.0.is_empty();
+                            match x.to {
+                                Some(o) => {
+                                    let Some(to) = args.get(o as usize) else {
+                                        continue;
+                                    };
+                                    if let Some((p, ty)) = self.integer_target(f, to) {
+                                        if ty.0 > 8 && self.holds_bytes(f, strip_casts(e)) {
+                                            let v = self.decoded(at, &a.mem, ty);
+                                            self.store(at, &p, Abs::int(v), st);
+                                            continue;
+                                        }
+                                    }
+                                    let v = if from_memory { &a.mem } else { &a.val };
+                                    self.store_through(at, to, v, st);
+                                }
+                                None if pointer => {
+                                    ret.mem = a.mem.clone().each(|b| b.checks.clear());
+                                    ret.origin = a.origin.clone();
+                                }
+                                None if from_memory => {
+                                    if a.mem.has_sources() {
+                                        let to = node(f, &Src::Call(at, 0));
+                                        self.link_all(at, to, &a.mem, &Near::default(), 1.0);
+                                    }
+                                }
+                                None => {
+                                    ret.val = a.val.clone().each(|b| {
+                                        let limited = b.checks.clone();
+                                        *b = Bounds::new(-INF, INF);
+                                        b.checks = limited;
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    if let Some(a) = m.returns_arg.and_then(|i| abs.get(i as usize)) {
+                        ret = a.clone();
+                    }
+                    if let Some(i) = m.measures {
+                        if let Some(a) = abs.get(i as usize) {
+                            ret = Abs::int(a.mem.clone().each(|b| {
+                                (b.lo, b.hi) = (0, b.hi.min(1 << 40));
+                                b.raw = false;
+                                b.measured = true;
+                            }));
+                            measured = args.get(i as usize).and_then(Place::of);
+                        }
+                        if ret.val.0.is_empty() {
+                            ret.val = Val::plain(0, 1 << 40);
+                        }
+                    }
+                    if m.allocates.iter().any(|a| a.out.is_none()) {
+                        let sizes = m.sinks.iter().filter(|s| s.role == SinkRole::AllocSize);
+                        let size = sizes
+                            .filter_map(|s| abs.get(s.arg as usize))
+                            .map(|a| a.val.clone())
+                            .reduce(|a, b| arithmetic("*", &a, &b, Some((64, false))));
+                        if size.is_some() {
+                            ret = Abs {
+                                size,
+                                ..Abs::unknown()
+                            };
+                        }
+                    }
+                    give(ret);
+                }
+                FnRef::Def(g) => {
+                    let s = self.summaries.get(*g);
+                    if let Some(r) = &s.ret {
+                        give(self.instantiate(at, r, &abs, t.confidence));
+                    } else {
+                        give(Abs::int(Val::of(Src::Call(at, 0), Bounds::unknown())));
+                    }
+                    for (v, i) in s.outs.iter().zip(0u32..) {
+                        let Some(a) = args.get(i as usize) else { break };
+                        if v.has_sources() {
+                            let v = self.name_result(at, i + 1, v, &abs, t.confidence);
+                            self.store_through(at, a, &v, st);
+                        }
+                    }
+                    for (a, i) in args.iter().zip(0u32..) {
+                        let vetted = s.vets.get(i as usize) == Some(&true);
+                        let sized = s.ret.as_ref().and_then(|r| r.size.as_ref());
+                        if !vetted || sized.is_some_and(|z| z.0.contains_key(&Src::Param(i))) {
+                            continue;
+                        }
+                        let side = 16 + i;
+                        let c = Check {
+                            text: format!("a test inside `{}`", program.func(*g).name),
+                            callee: Some(*g),
+                            ..Check::default()
+                        };
+                        self.note_check(at, side, c);
+                        let id = CheckId {
+                            at,
+                            side,
+                            wraps: false,
+                        };
+                        self.learn(at, a, (-INF, INF), Some(id), st, 0);
+                    }
+                }
+            }
+        }
+        let Some(dst) = dst else { return };
+        let mut a = result.unwrap_or_else(Abs::unknown);
+        if let Some(ty) = self.program.type_of(f, dst).and_then(int_type) {
+            a.val = a.val.each(|b| {
+                if b.lo <= -INF || b.hi >= INF {
+                    let (lo, hi) = range_of(ty);
+                    b.meet(lo, hi);
+                } else {
+                    convert(b, ty);
+                }
+            });
+        }
+        if let Some(p) = Place::of(dst) {
+            self.store(at, &p, a, st);
+            st.aliases.kill(&p);
+            if let Some(s) = measured {
+                st.measures.set(p, s);
+            }
+        }
+    }
+
+    /// The integer variable `&x` points to.
+    fn integer_target(&self, f: FnIdx, e: &Expr) -> Option<(Place, IntTy)> {
+        let Expr::Addr { e } = strip_casts(e) else {
+            return None;
+        };
+        Some((Place::of(e)?, int_type(self.program.type_of(f, e)?)?))
+    }
+
+    /// Gives data produced inside a callee the name of this call, and keeps
+    /// what it got from the arguments.
+    fn name_result(&self, at: Point, slot: u32, v: &Val, args: &[Abs], confidence: f64) -> Val {
+        let mut out = Val::default();
+        let mut inner = Val::default();
+        for (s, b) in &v.0 {
+            let arg = |i: &u32| args.get(*i as usize);
+            let passed = match s {
+                Src::Param(i) => arg(i).map(|a| &a.val),
+                Src::ParamMem(i) => arg(i).map(|a| &a.mem),
+                Src::Plain => {
+                    out.add(Src::Plain, b);
+                    continue;
+                }
+                // What a getter returns keeps its name.
+                Src::Field(..) | Src::Global(_) | Src::Span if slot == 0 => {
+                    out.add(s.clone(), b);
+                    continue;
+                }
+                _ => {
+                    inner.add(s.clone(), b);
+                    continue;
+                }
+            };
+            for (s, own) in passed.iter().flat_map(|v| &v.0) {
+                let mut new = own.clone();
+                if b.raw {
+                    new.meet(b.lo, b.hi);
+                } else {
+                    (new.lo, new.hi) = (b.lo, b.hi);
+                    (new.raw, new.measured) = (false, false);
+                    new.neg |= b.neg;
+                }
+                new.checks.extend(&b.checks);
+                out.add(s.clone(), &new);
+            }
+        }
+        if !inner.0.is_empty() {
+            let name = Src::Call(at, slot);
+            self.link_all(
+                at,
+                node(at.func, &name),
+                &inner,
+                &Near::default(),
+                confidence,
+            );
+            let mut b = inner.0.values().next().expect("not empty").clone();
+            inner.0.values().for_each(|x| {
+                b.join(x);
+            });
+            // Its raw interval is the inner source's, which the link knows.
+            out.add(name, &b);
+        }
+        out
+    }
+
+    fn instantiate(&self, at: Point, r: &Abs, args: &[Abs], confidence: f64) -> Abs {
+        let content = |v: &Val| {
+            let mut out = Val::default();
+            for (s, b) in &v.0 {
+                match s {
+                    Src::ParamMem(i) => {
+                        if let Some(a) = args.get(*i as usize) {
+                            out.join(&a.mem);
+                        }
+                    }
+                    Src::Param(i) => {
+                        if let Some(a) = args.get(*i as usize) {
+                            out.join(&a.val);
+                        }
+                    }
+                    _ => {
+                        out.add(s.clone(), b);
+                    }
+                }
+            }
+            out
+        };
+        let val = if r.val.0.iter().all(|(s, b)| *s == Src::Plain && b.hi >= INF) {
+            Val::of(Src::Call(at, 0), Bounds::unknown())
+        } else {
+            self.name_result(at, 0, &r.val, args, confidence)
+        };
+        let origin = r.mem.0.keys().find_map(|s| match s {
+            Src::ParamMem(i) => args.get(*i as usize)?.origin.clone(),
+            _ => None,
+        });
+        Abs {
+            val,
+            mem: content(&r.mem),
+            size: r
+                .size
+                .as_ref()
+                .map(|z| self.name_result(at, 0, z, args, confidence)),
+            origin,
+            part: None,
+        }
+    }
+
+    /// Analyses a function for its callers.
+    pub fn summarize(&self, f: FnIdx) -> Summary {
+        let func = self.program.func(f);
+        let flow = Flow::run(self.program, f, self);
+        let mut ret: Option<Abs> = None;
+        flow.replay(self.program, f, self, |at, step, st| {
+            let Step::Term(Term {
+                kind: TermKind::Return { value: Some(e) },
+                ..
+            }) = step
+            else {
+                return;
+            };
+            let mut a = self.eval_as(at, e, Some(&func.ret), st);
+            a.origin = None;
+            a.part = None;
+            // A returned NULL says nothing about the buffer.
+            if func.ret.kind == TyKind::Ptr && const_int(e) == Some(0) {
+                return;
+            }
+            match &mut ret {
+                Some(r) => {
+                    r.join(&a);
+                }
+                None => ret = Some(a),
+            }
+        });
+        let shared = self.shared.borrow();
+        let params = 0..func.params.len() as u32;
+        Summary {
+            ret,
+            outs: params
+                .clone()
+                .map(|i| shared.outs.get(&(f, i)).cloned().unwrap_or_default())
+                .collect(),
+            writes: params
+                .clone()
+                .map(|i| shared.writes.contains(&(f, i)) || shared.outs.contains_key(&(f, i)))
+                .collect(),
+            vets: params.map(|i| shared.vets.contains(&(f, i))).collect(),
+        }
+    }
+}
+
+/// C-like text of an expression, with what a temporary stands for.
+pub fn label(program: &Program, at: Point, e: &Expr) -> String {
+    let e = strip_casts(e);
+    if let Expr::Var {
+        scope: Scope::Temp, ..
+    } = e
+    {
+        for s in program.block(at).stmts[..at.stmt as usize].iter().rev() {
+            match &s.kind {
+                StmtKind::Assign { dst, src } if dst == e => return show(strip_casts(src)),
+                StmtKind::Call {
+                    dst: Some(dst),
+                    callee,
+                    ..
+                } if dst == e => {
+                    return match callee {
+                        Callee::Direct { func } => format!("{}(...)", short(func)),
+                        Callee::Indirect { expr } => format!("{}(...)", show(expr)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        return "a value computed here".into();
+    }
+    show(e)
+}
+
+/// Buffers that a size or index goes with.
+#[derive(Debug, Clone, Default)]
+pub struct Near {
+    pub places: BTreeSet<Place>,
+    pub size: Option<Val>,
+    /// One of them is a parameter, whose size another parameter may give.
+    pub from_param: bool,
+    /// Where their content comes from.
+    pub content: BTreeSet<Src>,
+}
+
+impl Near {
+    /// True if a place lies in the same structure as one of the buffers.
+    pub fn companions(&self, others: &BTreeSet<Place>) -> bool {
+        others.iter().any(|a| {
+            self.places.iter().any(|b| {
+                a != b
+                    && a.root == b.root
+                    && !a.path.is_empty()
+                    && !b.path.is_empty()
+                    && a.field().is_some()
+                    && b.field().is_some()
+            })
+        })
+    }
+}
+
+/// `n << 8`, `a | b`, `a + b` on bytes of one buffer.
+fn decode_step(op: &str, a: &Abs, b: &Abs) -> Option<Part> {
+    match op {
+        "<<" => {
+            let p = a.part.clone()?;
+            let (lo, hi) = b.val.hull();
+            let by = u32::try_from(lo)
+                .ok()
+                .filter(|by| lo == hi && by % 8 == 0)?;
+            let shifts = p.shifts.iter().map(|s| s + by).filter(|s| *s < 64);
+            Some(Part {
+                shifts: shifts.collect(),
+                buffer: p.buffer,
+            })
+        }
+        "|" | "+" | "^" => match (&a.part, &b.part) {
+            (Some(x), Some(y)) if x.buffer == y.buffer && x.shifts.is_disjoint(&y.shifts) => {
+                Some(Part {
+                    buffer: x.buffer.clone(),
+                    shifts: x.shifts.union(&y.shifts).copied().collect(),
+                })
+            }
+            // An accumulator that is still empty.
+            (Some(x), None) if !b.val.has_sources() => Some(x.clone()),
+            (None, Some(y)) if !a.val.has_sources() => Some(y.clone()),
+            _ => None,
+        },
+        "&" => a.part.clone().or(b.part.clone()),
+        _ => None,
+    }
+}
+
+/// Integer arithmetic in type `ty`.
+pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
+    let (min, max) = ty.map_or((-INF, INF), range_of);
+    // The other operand counts as moderate unless it is known: only what an
+    // untrusted value does on its own is held against it.
+    let moderate = |v: &Val| {
+        let (lo, hi) = v.hull();
+        if lo == hi {
+            return (lo, hi);
+        }
+        let some = match op {
+            "*" => 1 << 10,
+            _ => (max / 4).max(1),
+        };
+        (lo.max(0).min(some), hi.min(some).max(0))
+    };
+    let mut out = Val::default();
+    let mut each = |v: &Val, other: &Val, left: bool| {
+        let o = moderate(other);
+        let fixed = o.0 == o.1;
+        for (s, x) in v.sources() {
+            let mut n = Bounds {
+                raw: false,
+                ..x.clone()
+            };
+            let own = (x.lo, x.hi);
+            n.limit = match op {
+                "+" if x.limit < INF => x.limit + o.1,
+                _ => INF,
+            };
+            (n.lo, n.hi) = if left {
+                compute(op, own, o)
+            } else {
+                compute(op, o, own)
+            };
+            if op == "-" {
+                if !fixed && x.lo >= 0 {
+                    // Usually a relation this analysis cannot see holds.
+                    n.lo = if left || !x.checks.is_empty() {
+                        0
+                    } else {
+                        n.lo.min(0)
+                    };
+                }
+                if left && !fixed {
+                    n.hi = x.hi;
+                }
+            }
+            let over = n.hi > max || n.lo < min && op != "-";
+            n.wrapped |= over && matches!(op, "+" | "*") && x.checks.is_empty() && !x.measured;
+            if n.lo < 0 && min == 0 {
+                n.neg = true;
+            }
+            if n.lo < min || n.hi > max {
+                let keep_sign = n.lo >= 0 && !(own.1 > max / 2 && own.0 < 0);
+                (n.lo, n.hi) = (
+                    if keep_sign && !n.wrapped {
+                        0.max(min)
+                    } else {
+                        min
+                    },
+                    max,
+                );
+            }
+            out.add(s.clone(), &n);
+        }
+    };
+    if !matches!(op, "<<" | ">>" | "/" | "%") || a.has_sources() {
+        each(a, b, true);
+    }
+    if matches!(op, "+" | "-" | "*" | "|" | "^" | "&") {
+        each(b, a, false);
+    }
+    for v in [a, b] {
+        if let Some(x) = v.0.get(&Src::Span) {
+            out.add(Src::Span, x);
+        }
+    }
+    if out.0.is_empty() {
+        let mut n = compute(op, a.hull(), b.hull());
+        if n.0 < min || n.1 > max {
+            n = (min, max);
+        }
+        out = Val::plain(n.0, n.1);
+    }
+    out
+}
+
+impl Analysis for Taint<'_> {
+    type State = State;
+
+    fn entry(&self, f: FnIdx) -> State {
+        let func = self.program.func(f);
+        let start = Point {
+            func: f,
+            block: func.entry,
+            stmt: 0,
+        };
+        let params: Vec<Arc<str>> = func.params.iter().map(|p| p.name.as_str().into()).collect();
+        let argv = super::argv::is_main(func).then(|| (params[1].clone(), start));
+        if argv.is_some() {
+            let origin = Origin {
+                kind: "command line".into(),
+                text: "the command line".into(),
+            };
+            let shared = &mut self.shared.borrow_mut();
+            shared.origins.insert(Src::Call(start, ARGV), origin);
+        }
+        State {
+            vals: PlaceMap::default(),
+            aliases: Aliases::default(),
+            defs: PlaceMap::default(),
+            measures: PlaceMap::default(),
+            params: params.into(),
+            argv,
+        }
+    }
+
+    fn stmt(&self, at: Point, stmt: &Stmt, st: &mut State) {
+        match &stmt.kind {
+            StmtKind::Assign { dst, src } => {
+                let ty = self.program.type_of(at.func, dst);
+                let a = self.eval_as(at, src, ty, st);
+                let Some(p) = Place::of(dst) else {
+                    if let Expr::Deref { e } | Expr::Index { base: e, .. } = dst {
+                        self.store_through(at, e, &a.val, st);
+                    }
+                    return;
+                };
+                let kept = st.shared(&p).and(st.owner(&p));
+                let buffer = self.is_pointer(at.func, src) && self.holds_bytes(at.func, src);
+                self.store(at, &p, a, st);
+                st.aliases.assign(&p, src);
+                if matches!(src, Expr::Cast { ty, .. } if ty.kind == TyKind::Int) {
+                    // Not the same number: `defs` relates the two.
+                    st.aliases.kill(&p);
+                }
+                // Two names for one buffer: later writes through either count.
+                if let (Some(owner), Some(q), true) = (kept, Place::of(src), buffer) {
+                    let mut a = self.eval(at, src, st);
+                    let v = Val::of(owner, Bounds::unknown());
+                    for (s, _) in a.mem.sources() {
+                        self.taint_content(at, s, &v);
+                    }
+                    a.mem.join(&v);
+                    if q.is_precise() {
+                        st.set(q, a);
+                    }
+                }
+                let arithmetic = matches!(src, Expr::Bin { op, .. } if Rel::parse(op).is_none())
+                    || matches!(src, Expr::Cast { .. });
+                let mut own = false;
+                walk(src, &mut |x| own |= x == dst);
+                let private = matches!(p.root, Root::Local(_) | Root::Temp(_)) && p.path.is_empty();
+                if arithmetic && private && !own {
+                    st.defs.set(p, Arc::new(src.clone()));
+                }
+            }
+            StmtKind::Call { .. } => self.call(at, stmt, st),
+            StmtKind::Uninit { var } => {
+                let p = Place::var(Root::Local(var.as_str().into()));
+                st.kill(&p);
+            }
+            StmtKind::Opaque { .. } => {}
+        }
+    }
+
+    fn edge(&self, edge: &Edge, st: &mut State) -> bool {
+        let at = edge.from;
+        let f = at.func;
+        match &edge.kind {
+            EdgeKind::Always => {}
+            EdgeKind::Case { value, values } => {
+                let (Some(lo), Some(hi)) = (values.as_slice().first(), values.as_slice().last())
+                else {
+                    return true;
+                };
+                if lo.0 > i64::MIN && hi.1 < i64::MAX {
+                    self.note_check(
+                        at,
+                        0,
+                        Check {
+                            text: "the cases of a switch".into(),
+                            natural: true,
+                            ..Check::default()
+                        },
+                    );
+                    let id = CheckId {
+                        at,
+                        side: 0,
+                        wraps: false,
+                    };
+                    self.learn(at, value, (lo.0.into(), hi.1.into()), Some(id), st, 0);
+                }
+            }
+            EdgeKind::Cond(t) => {
+                let constant = |e: &Expr| {
+                    let k = const_int(e)?;
+                    Some(match t.unsigned {
+                        true => Num::from(k as u64),
+                        false => Num::from(k),
+                    })
+                };
+                let (l, r) = (t.lhs, t.rhs);
+                let (l, rel, r) = match (constant(l), constant(r)) {
+                    (Some(_), None) => (r, t.rel.flip(), l),
+                    _ => (l, t.rel, r),
+                };
+                if let Some(k) = constant(r) {
+                    if self.is_pointer(f, l) {
+                        return true;
+                    }
+                    let floor = if t.unsigned { 0 } else { -INF };
+                    let (range, upper) = match rel {
+                        Rel::Lt => ((floor, k - 1), true),
+                        Rel::Le => ((floor, k), true),
+                        Rel::Gt => ((k + 1, INF), false),
+                        Rel::Ge => ((k, INF), false),
+                        Rel::Eq => ((k, k), true),
+                        Rel::Ne => {
+                            if k == 0 && self.eval(at, l, st).val.hull().0 == 0 {
+                                ((1, INF), false)
+                            } else {
+                                return true;
+                            }
+                        }
+                    };
+                    let mut check = None;
+                    if upper {
+                        let mut c = self.describe(at, r, st);
+                        c.constant = Some(range.1);
+                        self.note_check(at, 0, c);
+                        check = Some(CheckId {
+                            at,
+                            side: 0,
+                            wraps: false,
+                        });
+                    }
+                    self.learn(at, l, range, check, st, 0);
+                    return true;
+                }
+                match rel {
+                    Rel::Lt | Rel::Le => self.ordered(at, l, r, rel == Rel::Lt, 0, st),
+                    Rel::Gt | Rel::Ge => self.ordered(at, r, l, rel == Rel::Gt, 1, st),
+                    Rel::Eq => {
+                        for (small, large, side) in [(l, r, 0), (r, l, 1)] {
+                            let (lo, hi) = self.eval(at, large, st).val.hull();
+                            let c = self.describe(at, large, st);
+                            self.note_check(at, side, c);
+                            let id = CheckId {
+                                at,
+                                side,
+                                wraps: false,
+                            };
+                            self.learn(at, small, (lo, hi), Some(id), st, 0);
+                        }
+                    }
+                    Rel::Ne => {}
+                }
+            }
+        }
+        true
+    }
+}
