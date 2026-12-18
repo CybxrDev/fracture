@@ -45,7 +45,35 @@ def openssl(tree):
     (tree / "compile_commands.json").write_text(json.dumps(database))
 
 
-RECIPES = {"openssh": openssh, "openssl": openssl}
+def libssh(tree):
+    """CMake writes both the generated headers and the database: nothing is compiled."""
+    build = tree / "build"
+    build.mkdir(exist_ok=True)
+    configure = ("cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "
+                 "-DWITH_GSSAPI=OFF -DWITH_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=$PWD/.sandbox/prefix "
+                 "-DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3")
+    return "cmake failed" if sandboxed(tree, "sh", "-c", configure) else None
+
+
+def bind(tree):
+    """Only the two libraries of interest, whose build generates headers they need."""
+    configure = './configure --without-openssl --without-python --disable-symtable --prefix="$PWD/.sandbox/prefix"'
+    if sandboxed(tree, "sh", "-c", configure):
+        return "configure failed"
+    sandboxed(tree, FRACTURE, "capture", "--", "sh", "-c", "make -k -j2 -C lib/isc; make -k -j2 -C lib/dns")
+    return None if (tree / ".fracture/compile_commands.json").exists() else "nothing captured"
+
+
+def polkit(tree):
+    """Linux-only, and GLib is not installed: parse the one program against stand-in headers."""
+    names = ["PACKAGE_BIN_DIR", "GETTEXT_PACKAGE", "PACKAGE_VERSION", "PACKAGE_LOCALE_DIR", "PACKAGE_BUGREPORT", "PACKAGE_NAME", "PACKAGE_URL"]
+    flags = [f"-I{ROOT}/bench/shims", "-DPOLKIT_AUTHFW_NONE", *(f'-D{n}="x"' for n in names)]
+    file = "src/programs/pkexec.c"
+    (tree / "compile_commands.json").write_text(json.dumps(
+        [{"directory": str(tree), "file": file, "arguments": ["cc", *flags, "-c", file]}]))
+
+
+RECIPES = {"openssh": openssh, "openssl": openssl, "libssh": libssh, "bind": bind, "polkit": polkit}
 
 
 def releases(target):
