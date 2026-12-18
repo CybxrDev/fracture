@@ -44,6 +44,9 @@ pub struct FnModel {
     pub allocates: Vec<Allocates>,
     pub frees: Vec<Frees>,
     pub noreturn: bool,
+    /// Atomically subtracts from the number this argument points to, and
+    /// returns it.
+    pub decrements: Option<u32>,
     /// `true`: on the POSIX async-signal-safe list. `false`: known not to be.
     pub signal_safe: Option<bool>,
     /// Why it is unsafe in a signal handler.
@@ -95,6 +98,9 @@ pub struct Frees {
     /// Freed only if the call succeeds, like `realloc`.
     #[serde(default)]
     pub on_success_only: bool,
+    /// Frees what the object holds, not the object itself, like `regfree`.
+    #[serde(default)]
+    pub contents: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -319,6 +325,7 @@ macro_rules! each_field {
     ($a:ident, $b:ident, $scalar:ident, $list:ident) => {
         $scalar!($a.returns_null, $b.returns_null);
         $scalar!($a.returns_arg, $b.returns_arg);
+        $scalar!($a.decrements, $b.decrements);
         $scalar!($a.measures, $b.measures);
         $scalar!($a.signal_safe, $b.signal_safe);
         $scalar!($a.signal_set, $b.signal_set);

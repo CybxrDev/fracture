@@ -161,7 +161,7 @@ allocates = [{ kind = "regex", out = 0 }]
 
 [[fn]]
 names = ["regfree"]
-frees = [{ arg = 0, kind = "regex" }]
+frees = [{ arg = 0, kind = "regex", contents = true }]
 
 [[fn]]
 names = ["qsort"]

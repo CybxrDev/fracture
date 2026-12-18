@@ -281,7 +281,7 @@ allocates = [{ kind = "glob", out = 3 }]
 
 [[fn]]
 names = ["globfree"]
-frees = [{ arg = 0, kind = "glob" }]
+frees = [{ arg = 0, kind = "glob", contents = true }]
 
 [[fn]]
 names = ["realpath"]

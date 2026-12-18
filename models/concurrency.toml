@@ -152,3 +152,12 @@ signal_safe = true
 [[fn]]
 names = ["sigprocmask", "pthread_sigmask"]
 signal_mask = { how = 0, set = 1, old = 2 }
+
+# Atomic subtraction, used by reference counts.
+[[fn]]
+names = [
+  "__c11_atomic_fetch_sub", "__atomic_fetch_sub", "__atomic_sub_fetch",
+  "__sync_fetch_and_sub", "__sync_sub_and_fetch",
+  "atomic_fetch_sub", "atomic_fetch_sub_explicit",
+]
+decrements = 0

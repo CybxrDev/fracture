@@ -1,6 +1,7 @@
 //! Contract families: discovery of assumptions and guarantees, and their
 //! comparison. How to add one: `docs/families.md`.
 
+mod lifetime;
 mod nullness;
 mod signal_context;
 mod return_domain;
@@ -24,6 +25,7 @@ pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
     vec![
         Box::new(nullness::Nullness),
         Box::new(signal_context::SignalContext),
+        Box::new(lifetime::Lifetime),
         Box::new(return_domain::ReturnDomain),
         Box::new(trust_boundary::TrustBoundary),
     ]
