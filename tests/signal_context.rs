@@ -5,14 +5,17 @@ use fracture::contract::*;
 use fracture::scan::ScanResult;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 fn scan(fixture: &str) -> ScanResult {
     let case = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/signal-context")
         .join(fixture);
+    // Tests run in parallel and some share a fixture: each scan gets its own directory.
+    static SCANS: AtomicU32 = AtomicU32::new(0);
     let work = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("signal-context")
-        .join(fixture);
+        .join(SCANS.fetch_add(1, Ordering::Relaxed).to_string());
     std::fs::create_dir_all(&work).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_fracture"))
         .current_dir(&work)
