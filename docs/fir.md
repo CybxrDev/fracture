@@ -42,6 +42,7 @@ How the Clang frontend reads the rules above where they leave room.
 - **Bit-field** `bits` is the declared width. `_Bool` has 1 bit.
 - **Implicit zeros** of an initialiser are not emitted, and `= {0}` on a record assigns only its first field. A `const` function-scope `static` is assigned at its declaration; other static locals are not, since their initialiser does not run there.
 - **Compound literals** become a local named `compound#n`. Unnamed parameters are named `arg`.
+- **Globals** are listed if the unit defines them, or refers to them in a function or in the initialiser of another global. Those it only declares have `"extern": true`.
 - **`__attribute__((cleanup(f)))`** is a call `f(&x)` at every exit of the scope, after the return value is computed.
 - **Computed `goto` and `asm goto`** are a `switch` on an `opaque` value over all possible labels. Inline assembly is an `opaque` statement plus an `opaque` assignment to each output.
 - **`va_arg`** assigns `opaque` to a temp. `__builtin_va_start` and friends are calls to `va_start`, `va_end`, `va_copy`.

@@ -387,9 +387,13 @@ impl Aliases {
             self.kill(&p);
         }
         if through_pointers {
-            self.0
-                .retain(|key, r| !key.is_global() && !r.place().is_global());
+            self.forget_all(Place::is_global);
         }
+    }
+
+    /// Forgets every fact that involves such a place.
+    pub fn forget_all(&mut self, such: impl Fn(&Place) -> bool) {
+        self.0.retain(|key, r| !such(key) && !such(r.place()));
     }
 
     fn kill_one(&mut self, dst: &Place) {

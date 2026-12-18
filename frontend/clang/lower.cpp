@@ -909,6 +909,8 @@ static void collect(UnitContext &unit, const Expr *e, fir::InitFunc holder,
     if (const auto *f = dyn_cast<FunctionDecl>(r->getDecl())) {
       holder.func = unit.functionId(f);
       out.push_back(holder);
+    } else if (const auto *v = dyn_cast<VarDecl>(r->getDecl()); v && v->hasGlobalStorage() && !v->isLocalVarDecl()) {
+      unit.globalId(v);
     }
     return;
   }

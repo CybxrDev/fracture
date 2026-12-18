@@ -9,6 +9,7 @@ pub mod contract;
 pub mod families;
 pub mod frontend;
 pub mod ir;
+pub mod link;
 pub mod program;
 pub mod scan;
 #[doc(hidden)]

@@ -519,3 +519,71 @@ fn where_a_database_is_found() {
     write(".", "x.cpp");
     assert_eq!(units(&scan_json(&dir, None)), ["build.c"]);
 }
+
+/// Two programs around one library. `check` and `report` exist once per
+/// program, and `use.c` calls them from code both share.
+const TWO_PROGRAMS: &[(&str, &str)] = &[
+    (
+        "Makefile",
+        "all: one two
+libu.a: use.o spare.o
+\tar rcs $@ use.o spare.o
+one: one.o a.o libu.a
+\t$(CC) -o $@ one.o a.o -L. -lu
+two: two.o b.o libu.a
+\t$(CC) -o $@ two.o b.o ./libu.a
+",
+    ),
+    ("one.c", "void use(int);\nint main(int c, char **v) { (void)v; use(c); return 0; }\n"),
+    ("two.c", "void use(int);\nint main(int c, char **v) { (void)v; use(c + 1); return 0; }\n"),
+    ("a.c", "int *find(int k) { static int v; return k > 9 ? 0 : &v; }\nvoid put(int *p) { if (p) *p = 1; }\n"),
+    ("b.c", "int *find(int k) { static int v; v = k; return &v; }\nvoid put(int *p) { *p = 1; }\n"),
+    ("use.c", "int *find(int);\nvoid put(int *);\nvoid use(int k) { put(find(k)); }\n"),
+    ("spare.c", "int spare;\n"),
+];
+
+#[test]
+fn programs_come_from_link_commands() {
+    let dir = project("programs", TWO_PROGRAMS);
+    capture(&dir, &["make"]);
+    let text = std::fs::read(dir.join(".fracture/link_commands.json")).unwrap();
+    let links: Vec<Value> = serde_json::from_slice(&text).unwrap();
+    let brief = |l: &Value| format!("{} {} {}", l["kind"], l["output"], l["inputs"]);
+    assert_eq!(
+        links.iter().map(brief).collect::<Vec<_>>(),
+        [
+            r#""archive" "libu.a" ["use.o","spare.o"]"#,
+            r#""program" "one" ["one.o","a.o","-lu"]"#,
+            r#""program" "two" ["two.o","b.o","./libu.a"]"#,
+        ]
+    );
+    // One program's `find` returns NULL, the other's `put` needs a pointer.
+    let r = scan_json(&dir, None);
+    assert!(r.findings.is_empty(), "{:#?}", r.findings);
+
+    // The same functions in one program are a mismatch, however they are
+    // linked.
+    std::fs::write(
+        dir.join("a.c"),
+        "int *find(int k) { static int v; return k > 9 ? 0 : &v; }\nvoid put(int *p) { *p = 1; }\n",
+    )
+    .unwrap();
+    let r = scan_json(&dir, None);
+    assert_eq!(r.findings.len(), 1, "{:#?}", r.findings);
+    let f = &r.findings[0];
+    assert!(
+        f.path.iter().all(|e| !e.loc.file.ends_with("b.c")),
+        "{f:#?}"
+    );
+    assert!(!f.factors.iter().any(|x| x.name.contains("call targets")));
+
+    // Without the record the programs are inferred. Nothing then says which
+    // `find` belongs to which `main`, so findings are less certain.
+    std::fs::remove_file(dir.join(".fracture/link_commands.json")).unwrap();
+    let inferred = scan_json(&dir, None);
+    assert!(!inferred.findings.is_empty());
+    assert!(inferred
+        .findings
+        .iter()
+        .all(|i| i.confidence < f.confidence));
+}

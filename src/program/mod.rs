@@ -2,19 +2,24 @@
 //!
 //! * [`Program`]: all functions, globals and types of every unit, with calls
 //!   resolved. Built by a [`Linker`].
+//! * [`programs`]: which units form which program.
 //! * [`callgraph`]: call sites, indirect call targets, registrations
 //!   (signal handlers, threads), bottom-up order, reachability.
 //! * [`place`]: access paths, facts keyed by them, must-aliases.
 //! * [`flow`]: forward dataflow with facts on branch edges.
+//! * [`consts`]: integers known on a path.
 //! * [`summary`]: bottom-up per-function summaries.
 //! * [`models`]: library knowledge.
 //! * [`expr`], [`ranges`]: small helpers.
 
 pub mod callgraph;
+pub mod consts;
 pub mod expr;
+mod fatal;
 pub mod flow;
 pub mod models;
 pub mod place;
+pub mod programs;
 pub mod ranges;
 pub mod summary;
 
@@ -22,6 +27,7 @@ pub use callgraph::{CallGraph, CallSite, FnRef, Reach, Registration, Target, Via
 pub use flow::{Analysis, Domain, Edge, Flow, Rel, Step, Test};
 pub use models::Models;
 pub use place::{Aliases, Place, PlaceMap, Proj, Root};
+pub use programs::{ProgramSet, Recipe};
 pub use ranges::Ranges;
 pub use summary::{summarize, Summaries};
 
@@ -63,14 +69,17 @@ pub struct UnitInfo {
 /// [`root`](Self::root), so they do not depend on where the project lives.
 /// When two source files define the same external function (several programs
 /// in one project), each gets the id `file::name`, and calls resolve to the
-/// one in the same unit or else to all of them.
+/// one in the same unit, or else to those in programs the caller is part of.
 pub struct Program {
     /// Common directory of all source files, with a trailing slash.
     pub root: String,
     pub units: Vec<UnitInfo>,
     pub models: Models,
     functions: Vec<Function>,
-    unit_of: Vec<u32>,
+    /// Per function: the units that contain it; several if it is in a header.
+    units_of: Vec<Vec<u32>>,
+    /// Per function: the programs that contain it.
+    programs: Vec<ProgramSet>,
     by_id: HashMap<String, Vec<FnIdx>>,
     decls: BTreeMap<String, FnDecl>,
     globals: BTreeMap<String, Global>,
@@ -78,6 +87,10 @@ pub struct Program {
     /// Per function: where each temporary is first assigned.
     temps: Vec<HashMap<Box<str>, (u32, u32)>>,
     returns: Vec<bool>,
+    /// Per function: everything it can return, if that is a few constants.
+    results: Vec<Option<consts::Values>>,
+    /// Calls that end the process by raising a signal.
+    fatal: HashSet<Point>,
     calls: CallGraph,
 }
 
@@ -124,12 +137,52 @@ impl Program {
     /// definition, several if programs in the project define it differently,
     /// or a library function.
     pub fn resolve(&self, from: FnIdx, id: &str) -> Vec<FnRef> {
-        resolve(
-            &self.by_id,
-            &self.unit_of,
-            Some(self.unit_of[from.0 as usize]),
-            id,
-        )
+        let Some(defs) = self.by_id.get(id) else {
+            return vec![FnRef::Lib(id.into())];
+        };
+        let as_refs = |defs: &[FnIdx]| defs.iter().map(|f| FnRef::Def(*f)).collect();
+        if defs.len() == 1 {
+            return as_refs(defs);
+        }
+        if let [unit] = self.units_of[from.0 as usize][..] {
+            let own = defs
+                .iter()
+                .find(|d| self.units_of[d.0 as usize].contains(&unit));
+            if let Some(f) = own {
+                return vec![FnRef::Def(*f)];
+            }
+        }
+        let programs = self.programs(from);
+        let mut near: Vec<FnIdx> = defs.clone();
+        near.retain(|d| self.programs(*d).meets(programs));
+        // Definitions in no known program only matter if there are no others.
+        let known = |d: &FnIdx| self.programs(*d).is_known();
+        if programs.is_known() && near.iter().any(known) {
+            near.retain(known);
+        }
+        as_refs(if near.is_empty() { defs } else { &near })
+    }
+
+    /// What a function id outside any function refers to.
+    fn resolve_anywhere(&self, id: &str) -> Vec<FnRef> {
+        match self.by_id.get(id) {
+            None => vec![FnRef::Lib(id.into())],
+            Some(defs) => defs.iter().map(|f| FnRef::Def(*f)).collect(),
+        }
+    }
+
+    /// The programs a function is part of.
+    pub fn programs(&self, f: FnIdx) -> &ProgramSet {
+        &self.programs[f.0 as usize]
+    }
+
+    /// The programs in which `from` can reach `to`. Library functions are in
+    /// all of them.
+    pub fn shared_programs(&self, from: FnIdx, to: &FnRef) -> ProgramSet {
+        match to {
+            FnRef::Def(g) => self.programs(from).intersect(self.programs(*g)),
+            FnRef::Lib(_) => self.programs(from).clone(),
+        }
     }
 
     /// Id of a defined function, or the name of a library function.
@@ -151,6 +204,16 @@ impl Program {
 
     pub fn globals(&self) -> impl Iterator<Item = &Global> {
         self.globals.values()
+    }
+
+    /// Whether a call can write this global directly: project code
+    /// (`project`) any, library code those that the library defines, such as
+    /// `optind`.
+    pub fn may_write(&self, project: bool, place: &Place) -> bool {
+        match &place.root {
+            Root::Global(g) => project || self.globals.get(&**g).is_some_and(|g| g.is_extern),
+            _ => false,
+        }
     }
 
     pub fn record(&self, name: &str) -> Option<&Record> {
@@ -185,9 +248,20 @@ impl Program {
     /// known and none returns.
     pub fn call_returns(&self, at: Point) -> bool {
         match self.calls.site(at) {
-            Some(s) => s.may_return(|f| self.may_return(f)),
+            Some(s) => !self.fatal.contains(&at) && s.may_return(|f| self.may_return(f)),
             None => true,
         }
+    }
+
+    /// Everything a call can return, if that is a few constants.
+    pub fn call_results(&self, at: Point) -> Option<consts::Values> {
+        let mut out: consts::Values = vec![];
+        for t in self.calls.site(at)?.callees() {
+            out.extend(self.results[t.func.def()?.0 as usize].as_ref()?);
+        }
+        out.sort_unstable();
+        out.dedup();
+        (!out.is_empty()).then_some(out)
     }
 
     pub fn block(&self, at: Point) -> &Block {
@@ -318,26 +392,6 @@ fn is_noreturn(attrs: &[String]) -> bool {
     })
 }
 
-fn resolve(
-    by_id: &HashMap<String, Vec<FnIdx>>,
-    unit_of: &[u32],
-    unit: Option<u32>,
-    id: &str,
-) -> Vec<FnRef> {
-    match by_id.get(id) {
-        None => vec![FnRef::Lib(id.into())],
-        Some(defs) => {
-            let own = defs
-                .iter()
-                .find(|d| defs.len() > 1 && Some(unit_of[d.0 as usize]) == unit);
-            match own {
-                Some(f) => vec![FnRef::Def(*f)],
-                None => defs.iter().map(|f| FnRef::Def(*f)).collect(),
-            }
-        }
-    }
-}
-
 fn temp_origins(f: &Function) -> HashMap<Box<str>, (u32, u32)> {
     let mut out = HashMap::new();
     for b in &f.blocks {
@@ -371,27 +425,40 @@ fn mentions_temp(e: &Expr, name: &str) -> bool {
 pub struct Linker {
     units: Vec<UnitInfo>,
     functions: Vec<Function>,
-    unit_of: Vec<u32>,
-    /// (id, defining file) of functions already present.
-    seen: HashSet<(String, String)>,
+    symbols: Vec<programs::Symbols>,
+    recipes: Vec<Recipe>,
+    units_of: Vec<Vec<u32>>,
+    /// Functions already present, by id and defining file.
+    seen: HashMap<(String, String), usize>,
     decls: BTreeMap<String, FnDecl>,
     globals: BTreeMap<String, Global>,
     records: HashMap<String, Record>,
 }
 
 impl Linker {
+    /// Says how programs are linked. Without this it is inferred.
+    pub fn link(&mut self, recipes: Vec<Recipe>) {
+        self.recipes.extend(recipes);
+    }
+
     /// Adds one unit, dropping what earlier units already defined (functions
     /// in headers, records, repeated declarations).
     pub fn add(&mut self, unit: Unit) {
         let idx = self.units.len() as u32;
+        self.symbols.push(programs::Symbols::of(&unit));
         self.units.push(UnitInfo {
             file: unit.file,
             diagnostics: unit.diagnostics,
         });
         for f in unit.functions {
-            if self.seen.insert((f.id.clone(), f.loc.file.clone())) {
-                self.functions.push(f);
-                self.unit_of.push(idx);
+            let key = (f.id.clone(), f.loc.file.clone());
+            match self.seen.get(&key) {
+                Some(i) => self.units_of[*i].push(idx),
+                None => {
+                    self.seen.insert(key, self.functions.len());
+                    self.functions.push(f);
+                    self.units_of.push(vec![idx]);
+                }
             }
         }
         for d in unit.decls {
@@ -402,7 +469,8 @@ impl Linker {
                 // An `extern` declaration may come first; the definition is
                 // the one with an initialiser, and arrays may gain a length.
                 Some(old) => {
-                    if old.init_funcs.is_empty() && !g.init_funcs.is_empty()
+                    if old.is_extern && !g.is_extern
+                        || old.init_funcs.is_empty() && !g.init_funcs.is_empty()
                         || old.ty.len.is_none() && g.ty.len.is_some()
                     {
                         *old = g;
@@ -451,13 +519,22 @@ impl Linker {
             by_id.entry(id).or_insert_with(|| vec![d]);
         }
 
+        let of_unit = programs::assign(&self.symbols, &self.recipes);
+        let of_function = |units: &Vec<u32>| {
+            let mut sets = units.iter().map(|u| &of_unit[*u as usize]);
+            let first = sets.next().expect("functions come from units").clone();
+            sets.fold(first, |all, s| all.union(s))
+        };
         let mut program = Program {
             root,
             units: self.units,
             models,
             returns: vec![true; self.functions.len()],
+            results: vec![],
+            fatal: HashSet::new(),
             functions: self.functions,
-            unit_of: self.unit_of,
+            programs: self.units_of.iter().map(of_function).collect(),
+            units_of: self.units_of,
             by_id,
             decls: self.decls,
             globals: self.globals,
@@ -467,7 +544,9 @@ impl Linker {
         };
         program.temps = program.functions.iter().map(temp_origins).collect();
         program.calls = callgraph::build(&program);
+        program.fatal = fatal::find(&program);
         program.returns = find_returning(&program);
+        program.results = find_results(&program);
         program
     }
 
@@ -564,10 +643,11 @@ fn find_returning(p: &Program) -> Vec<bool> {
             .sites_in(f)
             .iter()
             .filter(|s| {
-                !s.may_return(|t| match t {
-                    FnRef::Def(g) => returns[g.0 as usize],
-                    lib => p.may_return(lib),
-                })
+                p.fatal.contains(&s.at)
+                    || !s.may_return(|t| match t {
+                        FnRef::Def(g) => returns[g.0 as usize],
+                        lib => p.may_return(lib),
+                    })
             })
             .map(|s| s.at.block)
             .collect();
@@ -604,6 +684,38 @@ fn find_returning(p: &Program) -> Vec<bool> {
         }
     }
     returns
+}
+
+/// What functions return, for those that only return a few constants.
+fn find_results(p: &Program) -> Vec<Option<consts::Values>> {
+    let of = |f: FnIdx| {
+        let func = p.func(f);
+        if func.ret.kind != TyKind::Int || func.blocks.is_empty() {
+            return None;
+        }
+        let mut out: consts::Values = vec![];
+        let mut seen = HashSet::from([func.entry]);
+        let mut todo = vec![func.entry];
+        while let Some(b) = todo.pop() {
+            let mut calls = p.calls.sites_in(f).iter().filter(|s| s.at.block == b);
+            if calls.any(|s| !p.call_returns(s.at)) {
+                continue;
+            }
+            let term = &func.blocks[b as usize].term.kind;
+            if let TermKind::Return { value } = term {
+                match value {
+                    Some(Expr::Int { v }) => out.push(*v),
+                    _ => return None,
+                }
+            }
+            let next = flow::successors(term).into_iter();
+            todo.extend(next.filter(|s| seen.insert(*s)));
+        }
+        out.sort_unstable();
+        out.dedup();
+        (out.len() <= consts::MAX_VALUES).then_some(out)
+    };
+    p.functions().map(|(f, _)| of(f)).collect()
 }
 
 #[cfg(test)]

@@ -44,6 +44,8 @@ pub struct FnModel {
     pub allocates: Vec<Allocates>,
     pub frees: Vec<Frees>,
     pub noreturn: bool,
+    /// Sends the signal in this argument to the caller itself.
+    pub raises: Option<u32>,
     /// Atomically subtracts from the number this argument points to, and
     /// returns it.
     pub decrements: Option<u32>,
@@ -76,6 +78,8 @@ pub enum NullKind {
     Never,
     /// Only when memory runs out.
     Allocation,
+    /// Only for extreme input, such as a time billions of years away.
+    Extreme,
     /// On ordinary paths: not found, end of input, bad argument.
     Ordinary,
 }
@@ -327,6 +331,7 @@ macro_rules! each_field {
         $scalar!($a.returns_arg, $b.returns_arg);
         $scalar!($a.decrements, $b.decrements);
         $scalar!($a.measures, $b.measures);
+        $scalar!($a.raises, $b.raises);
         $scalar!($a.signal_safe, $b.signal_safe);
         $scalar!($a.signal_set, $b.signal_set);
         $scalar!($a.signal_mask, $b.signal_mask);

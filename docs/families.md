@@ -23,11 +23,14 @@ A family is one file in `src/families/`, plus its `mod` line and one line in `al
 | What does this branch prove? | `edge.values()` gives an expression and its possible values, for `if` and `switch`; `Edge::kind` has the full `Test` |
 | Which pointers does this really dereference? | `expr::dereferenced` |
 | What type is it? | `program.type_of(f, expr)` |
-| Can control come back or skip this block? | `program.may_return`, `program.avoidable` |
+| Can control come back or skip this block? | `program.call_returns(at)` for one call (it also knows fatal signals), `program.may_return`, `program.avoidable` |
+| Which programs is this function part of? | `program.programs(f)`; `Target::programs` for a call |
+| Which integers can this expression be? | `consts::eval` and `consts::edge`; `program.call_results(at)` for a call |
 
 ## Things to know
 
 - Multiply `Target::confidence` into findings that depend on an indirect call. `Via::Signature` is a guess.
+- One scan can cover several programs. Along a chain of calls, intersect `Target::programs`: if nothing is left, no program contains the whole chain.
 - `Test` removes casts that keep the value. A remaining cast can change it (`(size_t)n` with a signed `n`), so the test then speaks about the cast, while `Place::of` ignores casts. Check for `Expr::Cast` where the sign matters.
 - An ignored result still has a `dst`: a temporary nobody reads.
 - After a call, decide what it may have overwritten: `place::clobber` and `Aliases::call`.

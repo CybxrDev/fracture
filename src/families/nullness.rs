@@ -9,7 +9,8 @@
 //!   or through calls that pass it on.
 //!
 //! NULLs that only appear when memory runs out are kept apart from ordinary
-//! ones ("not found"), because they matter much less.
+//! ones ("not found"), because they matter much less. So are those for extreme
+//! input.
 
 use super::{FamilyAnalysis, Store};
 use crate::contract::*;
@@ -18,8 +19,9 @@ use crate::program::expr::{dereferenced, short, show, stmt_exprs, strip_casts, t
 use crate::program::models::NullKind;
 use crate::program::place::clobber;
 use crate::program::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 pub struct Nullness;
 
@@ -63,6 +65,8 @@ struct State {
     aliases: Aliases,
     /// Absent means nothing is known.
     vals: PlaceMap<Vec<Src>>,
+    /// Integers that decide which branches can be taken.
+    ints: consts::Ints,
     cause: Option<Cause>,
 }
 
@@ -80,6 +84,7 @@ impl Domain for State {
                 .any(|s| !matches!(s, Src::NonNull | Src::Unknown));
             (telling || !all.contains(&Src::Unknown)).then_some(all)
         });
+        changed |= consts::join(&mut self.ints, &other.ints);
         if self.cause.is_some() && self.cause != other.cause {
             self.cause = None;
             changed = true;
@@ -89,6 +94,7 @@ impl Domain for State {
 
     fn forget(&mut self, var: &Place) {
         self.vals.kill(var);
+        self.ints.kill(var);
         self.aliases.kill(var);
     }
 }
@@ -96,30 +102,134 @@ impl Domain for State {
 /// What callers need to know about a function.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Summary {
-    /// The most ordinary way it returns NULL.
-    null: Option<Why>,
+    /// The ways it returns NULL that matter: none is worse in every respect
+    /// than another.
+    null: Vec<Rc<Why>>,
     /// Some returned value could not be judged.
     unsure: bool,
-    /// By parameter index: an unchecked dereference of that parameter.
-    needs: Vec<Option<Need>>,
+    /// By parameter index: unchecked dereferences of that parameter, chosen
+    /// like `null`.
+    needs: Vec<Vec<Rc<Need>>>,
 }
 
+/// How many ways are kept. More only helps projects with many programs.
+const MAX_WAYS: usize = 4;
+/// Longer chains of calls are not followed.
+const MAX_STEPS: u32 = 32;
+/// Each step beyond the first few makes a finding less certain.
+const STEP: f64 = 0.95;
+
+impl Summary {
+    /// Ways to return NULL in one of these programs, best first.
+    fn null_in<'s>(&'s self, programs: &'s ProgramSet) -> impl Iterator<Item = &'s Rc<Why>> {
+        self.null.iter().filter(|w| w.programs.meets(programs))
+    }
+
+    /// Dereferences of parameter `i` in one of these programs, best first.
+    fn needs_in<'s>(
+        &'s self,
+        i: u32,
+        programs: &'s ProgramSet,
+    ) -> impl Iterator<Item = &'s Rc<Need>> {
+        let needs = self.needs.get(i as usize).into_iter().flatten();
+        needs.filter(|n| n.programs.meets(programs))
+    }
+}
+
+/// A way for the function containing `at` to return NULL.
 #[derive(Debug, Clone, PartialEq)]
 struct Why {
     kind: NullKind,
     at: Point,
     /// The callee whose result is returned, if NULL comes from there.
     via: Option<FnRef>,
+    /// How that callee does it, if it is part of the project.
+    next: Option<Rc<Why>>,
+    /// Of the whole chain, as are the next two.
     confidence: f64,
+    steps: u32,
+    programs: ProgramSet,
 }
 
+/// An unchecked dereference of parameter `param` of the function containing
+/// `at`.
 #[derive(Debug, Clone, PartialEq)]
 struct Need {
+    param: u32,
     at: Point,
-    /// Passed on to this parameter of a callee, which dereferences it.
-    via: Option<(FnIdx, u32)>,
+    /// It is passed on to a callee, which dereferences it.
+    next: Option<Rc<Need>>,
     conditional: bool,
     confidence: f64,
+    steps: u32,
+    programs: ProgramSet,
+}
+
+impl Need {
+    /// Where the dereference really happens.
+    fn origin(&self) -> &Need {
+        self.next.as_ref().map_or(self, |n| n.origin())
+    }
+}
+
+/// Something of which only the best examples are kept.
+trait Way {
+    fn score(&self) -> f64;
+    fn programs(&self) -> &ProgramSet;
+    /// Not to be given up for a better score.
+    fn rank(&self) -> NullKind;
+}
+
+impl Way for Why {
+    fn score(&self) -> f64 {
+        kind_factor(self.kind) * self.confidence * STEP.powi(self.steps as i32)
+    }
+    fn programs(&self) -> &ProgramSet {
+        &self.programs
+    }
+    fn rank(&self) -> NullKind {
+        self.kind
+    }
+}
+
+impl Way for Need {
+    fn score(&self) -> f64 {
+        let certain = if self.conditional { CONDITIONAL } else { 1.0 };
+        certain * self.confidence * STEP.powi(self.steps as i32)
+    }
+    fn programs(&self) -> &ProgramSet {
+        &self.programs
+    }
+    fn rank(&self) -> NullKind {
+        NullKind::Never
+    }
+}
+
+/// Adds a way unless a better one exists for all its programs. The first of
+/// equals stays, so that results do not change by chance.
+fn keep<W: Way>(ways: &mut Vec<Rc<W>>, new: W) {
+    let beats = |a: &W, b: &W| {
+        a.score() >= b.score() && a.rank() >= b.rank() && b.programs().is_subset(a.programs())
+    };
+    if new.programs().is_empty() || ways.iter().any(|w| beats(w, &new)) {
+        return;
+    }
+    ways.retain(|w| !beats(&new, w));
+    let at = ways.partition_point(|w| w.score() >= new.score());
+    ways.insert(at, Rc::new(new));
+    ways.truncate(MAX_WAYS);
+}
+
+/// Factor for a dereference that some runs of the function avoid.
+const CONDITIONAL: f64 = 0.75;
+
+fn kind_factor(kind: NullKind) -> f64 {
+    match kind {
+        NullKind::Never => 0.0,
+        NullKind::Allocation => 0.45,
+        NullKind::Extreme => 0.6,
+        NullKind::Ordinary => 0.9,
+    }
 }
 
 /// A place in the code that requires a pointer to be non-null.
@@ -139,30 +249,146 @@ impl<'a> Use<'a> {
     }
 }
 
+/// What a call passes: for each parameter the few integers it can be.
+type Args = Vec<Option<consts::Values>>;
+
+/// A function and what it is called with.
+type Context = (FnIdx, Args);
+
+/// Summaries for calls with known integer arguments. A flag often decides
+/// whether a function can return NULL, or a length whether it uses a pointer.
+struct Contexts {
+    /// Component of the call graph each function is in.
+    component: Vec<usize>,
+    /// The function being summarised at the top. Summaries of its component
+    /// are not final yet.
+    current: Cell<Option<FnIdx>>,
+    depth: Cell<u32>,
+    /// `None` while one is being made.
+    made: RefCell<HashMap<Context, Option<Rc<Summary>>>>,
+    count: RefCell<HashMap<FnIdx, u32>>,
+}
+
+/// Contexts per function, and of contexts within contexts.
+const MAX_CONTEXTS: u32 = 32;
+const MAX_DEPTH: u32 = 5;
+
+impl Contexts {
+    fn new(program: &Program) -> Contexts {
+        let mut component = vec![0; program.len()];
+        for (i, scc) in program.calls().bottom_up().iter().enumerate() {
+            scc.iter().for_each(|f| component[f.0 as usize] = i);
+        }
+        Contexts {
+            component,
+            current: Cell::new(None),
+            depth: Cell::new(0),
+            made: RefCell::default(),
+            count: RefCell::default(),
+        }
+    }
+
+    fn is_final(&self, f: FnIdx) -> bool {
+        let component = |f: FnIdx| self.component[f.0 as usize];
+        self.current
+            .get()
+            .is_none_or(|c| component(c) != component(f))
+    }
+}
+
 struct Nulls<'a> {
     program: &'a Program,
-    summaries: &'a Summaries<Summary>,
+    summaries: &'a Summaries<Rc<Summary>>,
+    contexts: &'a Contexts,
+    /// What the function being analysed is called with.
+    given: Args,
+    /// What the calls seen so far pass.
+    passed: RefCell<HashMap<Point, Args>>,
     /// Calls whose result is compared with NULL.
     tested: RefCell<BTreeSet<Point>>,
 }
 
 impl<'a> Nulls<'a> {
-    fn new(program: &'a Program, summaries: &'a Summaries<Summary>) -> Self {
+    fn new(
+        program: &'a Program,
+        summaries: &'a Summaries<Rc<Summary>>,
+        contexts: &'a Contexts,
+    ) -> Self {
         Nulls {
             program,
             summaries,
+            contexts,
+            given: vec![],
+            passed: RefCell::default(),
             tested: RefCell::default(),
         }
     }
 
-    /// Whether a function can return NULL; `None` if nothing is known.
-    fn nullable(&self, f: &FnRef) -> Option<NullKind> {
-        match f {
+    /// The summary of `g` for the call at `at`.
+    fn summary(&self, at: Point, g: FnIdx) -> Rc<Summary> {
+        let passed = self.passed.borrow().get(&at).cloned();
+        self.summary_for(g, passed.unwrap_or_default())
+    }
+
+    fn summary_for(&self, g: FnIdx, mut args: Args) -> Rc<Summary> {
+        let general = self.summaries.get(g);
+        args.truncate(self.program.func(g).params.len());
+        while args.last().is_some_and(Option::is_none) {
+            args.pop();
+        }
+        let harmless = general.null.is_empty() && general.needs.iter().all(Vec::is_empty);
+        let c = self.contexts;
+        if args.is_empty() || harmless || !c.is_final(g) {
+            return general.clone();
+        }
+        let key = (g, args);
+        if let Some(made) = c.made.borrow().get(&key) {
+            return made.as_ref().unwrap_or(general).clone();
+        }
+        if c.depth.get() >= MAX_DEPTH {
+            return general.clone();
+        }
+        {
+            let mut count = c.count.borrow_mut();
+            let count = count.entry(g).or_default();
+            if *count >= MAX_CONTEXTS {
+                return general.clone();
+            }
+            *count += 1;
+        }
+        c.made.borrow_mut().insert(key.clone(), None);
+        c.depth.set(c.depth.get() + 1);
+        let inner = Nulls {
+            given: key.1.clone(),
+            ..Nulls::new(self.program, self.summaries, c)
+        };
+        let made = Rc::new(inner.summarize(g));
+        c.depth.set(c.depth.get() - 1);
+        c.made.borrow_mut().insert(key, Some(made.clone()));
+        made
+    }
+
+    /// Notes which integers a call passes, for [`summary`](Self::summary).
+    fn note_args(&self, at: Point, args: &[Expr], st: &State) {
+        let known = |a| consts::eval(self.program, at.func, a, &st.ints, &st.aliases);
+        let known: Args = args.iter().map(known).collect();
+        let mut passed = self.passed.borrow_mut();
+        match known.iter().any(Option::is_some) {
+            true => passed.insert(at, known),
+            false => passed.remove(&at),
+        };
+    }
+
+    /// Whether the call at `at` can return NULL when it goes to `t`; `None`
+    /// if nothing is known.
+    fn nullable(&self, at: Point, t: &Target) -> Option<NullKind> {
+        match &t.func {
             FnRef::Def(g) => {
-                let s = self.summaries.get(*g);
-                match &s.null {
-                    Some(why) => Some(why.kind),
+                let s = self.summary(at, *g);
+                let kinds = s.null_in(&t.programs).map(|w| w.kind);
+                match kinds.max() {
                     None => (!s.unsure).then_some(NullKind::Never),
+                    some => some,
                 }
             }
             FnRef::Lib(n) => {
@@ -176,10 +402,16 @@ impl<'a> Nulls<'a> {
         }
     }
 
+    /// The ways a project function returns NULL to the call at `at`.
+    fn ways(&self, at: Point, t: &Target) -> Vec<Rc<Why>> {
+        let summary = t.func.def().map(|g| self.summary(at, g));
+        summary.map_or(vec![], |s| s.null_in(&t.programs).cloned().collect())
+    }
+
     /// The most ordinary kind of NULL any target of a call may return.
     fn nullable_call(&self, at: Point) -> Option<NullKind> {
         let site = self.program.calls().site(at)?;
-        site.callees().filter_map(|t| self.nullable(&t.func)).max()
+        site.callees().filter_map(|t| self.nullable(at, t)).max()
     }
 
     fn eval(&self, f: FnIdx, e: &Expr, st: &State) -> Vec<Src> {
@@ -249,8 +481,9 @@ impl<'a> Nulls<'a> {
                         .model(&t.func)
                         .map_or(vec![], |m| m.nonnull.clone()),
                     FnRef::Def(g) => {
-                        let needs = self.summaries.get(*g).needs.iter().zip(0..);
-                        needs.filter(|(n, _)| n.is_some()).map(|(_, i)| i).collect()
+                        let s = self.summary(at, *g);
+                        let needed = |i: &u32| s.needs_in(*i, &t.programs).next().is_some();
+                        (0..s.needs.len() as u32).filter(needed).collect()
                     }
                 };
                 for i in params {
@@ -278,7 +511,7 @@ impl<'a> Nulls<'a> {
     fn summarize(&self, f: FnIdx) -> Summary {
         let func = self.program.func(f);
         let mut out = Summary {
-            needs: vec![None; func.params.len()],
+            needs: vec![vec![]; func.params.len()],
             ..Summary::default()
         };
         let flow = Flow::run(self.program, f, self);
@@ -291,25 +524,32 @@ impl<'a> Nulls<'a> {
                     let skippable = *avoidable
                         .entry(at.block)
                         .or_insert_with(|| self.program.avoidable(f, at.block));
-                    let mut need = Need {
+                    let direct = Need {
+                        param: i,
                         at,
-                        via: None,
+                        next: None,
                         conditional: srcs.len() > 1 || skippable,
                         confidence: 1.0,
+                        steps: 0,
+                        programs: self.program.programs(f).clone(),
                     };
-                    if let Some((t, g, j)) = u.to_param() {
-                        let inner = self.summaries.get(g).needs[j as usize].as_ref();
-                        let inner = inner.expect("listed by uses");
-                        need.via = Some((g, j));
-                        need.conditional |= inner.conditional;
-                        need.confidence = t.confidence * inner.confidence;
-                    }
                     let slot = &mut out.needs[i as usize];
-                    if slot
-                        .as_ref()
-                        .is_none_or(|old| old.conditional && !need.conditional)
-                    {
-                        *slot = Some(need);
+                    let Some((t, g, j)) = u.to_param() else {
+                        keep(slot, direct);
+                        continue;
+                    };
+                    for inner in self.summary(at, g).needs_in(j, &t.programs) {
+                        if inner.steps < MAX_STEPS {
+                            let need = Need {
+                                next: Some(inner.clone()),
+                                conditional: direct.conditional || inner.conditional,
+                                confidence: t.confidence * inner.confidence,
+                                steps: inner.steps + 1,
+                                programs: t.programs.intersect(&inner.programs),
+                                ..direct.clone()
+                            };
+                            keep(slot, need);
+                        }
                     }
                 }
             }
@@ -330,14 +570,16 @@ impl<'a> Nulls<'a> {
 
     fn note_return(&self, at: Point, s: Src, st: &State, out: &mut Summary) {
         let null = |out: &mut Summary, kind, via, confidence| {
-            if out.null.as_ref().is_none_or(|w| w.kind < kind) {
-                out.null = Some(Why {
-                    kind,
-                    at,
-                    via,
-                    confidence,
-                });
-            }
+            let why = Why {
+                kind,
+                at,
+                via,
+                next: None,
+                confidence,
+                steps: 0,
+                programs: self.program.programs(at.func).clone(),
+            };
+            keep(&mut out.null, why);
         };
         match s {
             Src::NonNull => {}
@@ -350,19 +592,35 @@ impl<'a> Nulls<'a> {
             | Src::NullParam(_)
             | Src::Null(Some(Cause::NullParam(_))) => out.unsure = true,
             Src::Call(block, stmt) | Src::NullCall(block, stmt) => {
-                let site = self.program.calls().site(Point {
+                let call = Point {
                     func: at.func,
                     block,
                     stmt,
-                });
+                };
+                let site = self.program.calls().site(call);
                 let targets: Vec<&Target> = site.map_or(vec![], |s| s.callees().collect());
                 let mut known = false;
                 for t in &targets {
-                    if let Some(kind) = self.nullable(&t.func) {
-                        known = true;
-                        if kind != NullKind::Never {
-                            null(out, kind, Some(t.func.clone()), t.confidence);
+                    let Some(kind) = self.nullable(call, t) else {
+                        continue;
+                    };
+                    known = true;
+                    for inner in self.ways(call, t) {
+                        if inner.steps < MAX_STEPS {
+                            let why = Why {
+                                kind: inner.kind,
+                                at,
+                                via: Some(t.func.clone()),
+                                next: Some(inner.clone()),
+                                confidence: t.confidence * inner.confidence,
+                                steps: inner.steps + 1,
+                                programs: t.programs.intersect(&inner.programs),
+                            };
+                            keep(&mut out.null, why);
                         }
+                    }
+                    if t.func.def().is_none() && kind != NullKind::Never {
+                        null(out, kind, Some(t.func.clone()), t.confidence);
                     }
                 }
                 if !known {
@@ -384,6 +642,13 @@ impl Analysis for Nulls<'_> {
 
     fn entry(&self, f: FnIdx) -> State {
         let mut vals = PlaceMap::default();
+        let mut ints = consts::Ints::default();
+        for (p, given) in self.program.func(f).params.iter().zip(&self.given) {
+            if let (TyKind::Int, Some(given)) = (p.ty.kind, given) {
+                let place = Place::var(Root::Param(p.name.as_str().into()));
+                ints.set(place, given.clone());
+            }
+        }
         for (p, i) in self.program.func(f).params.iter().zip(0..) {
             if p.ty.kind == TyKind::Ptr {
                 let place = Place::var(Root::Param(p.name.as_str().into()));
@@ -393,11 +658,15 @@ impl Analysis for Nulls<'_> {
         State {
             aliases: Aliases::default(),
             vals,
+            ints,
             cause: None,
         }
     }
 
     fn stmt(&self, at: Point, stmt: &Stmt, st: &mut State) {
+        if let StmtKind::Call { args, .. } = &stmt.kind {
+            self.note_args(at, args, st);
+        }
         // Execution only continues if these were not NULL.
         for u in self.uses(at, Step::Stmt(stmt)) {
             if let Some(p) = Place::of(u.ptr).filter(Place::is_precise) {
@@ -407,8 +676,11 @@ impl Analysis for Nulls<'_> {
                 }
             }
         }
-        let (dst, value) = match &stmt.kind {
-            StmtKind::Assign { dst, src } => (dst, self.eval(at.func, src, st)),
+        let (dst, value, ints) = match &stmt.kind {
+            StmtKind::Assign { dst, src } => {
+                let ints = consts::eval(self.program, at.func, src, &st.ints, &st.aliases);
+                (dst, self.eval(at.func, src, st), ints)
+            }
             StmtKind::Call { dst, args, .. } => {
                 let targets = self
                     .program
@@ -419,12 +691,14 @@ impl Analysis for Nulls<'_> {
                 for p in clobber(stmt, project) {
                     for l in st.aliases.locations(&p) {
                         st.vals.kill(&l);
+                        st.ints.kill(&l);
                     }
                 }
-                if project {
-                    st.vals.retain(|p, _| !p.is_global());
-                }
                 st.aliases.call(stmt, project);
+                let written = |p: &Place| self.program.may_write(project, p);
+                st.vals.retain(|p, _| !written(p));
+                st.ints.retain(|p, _| !written(p));
+                st.aliases.forget_all(written);
                 let Some(dst) = dst else { return };
                 let same_as = match targets {
                     [t] => self.program.model(&t.func).and_then(|m| m.returns_arg),
@@ -439,7 +713,7 @@ impl Analysis for Nulls<'_> {
                     None if is_pointer => vec![Src::Call(at.block, at.stmt)],
                     None => vec![Src::Unknown],
                 };
-                (dst, value)
+                (dst, value, self.program.call_results(at))
             }
             _ => return,
         };
@@ -447,10 +721,16 @@ impl Analysis for Nulls<'_> {
         let locations = st.aliases.locations(&place);
         for l in &locations {
             st.vals.kill(l);
+            st.ints.kill(l);
         }
         match &stmt.kind {
             StmtKind::Assign { src, .. } => st.aliases.assign(&place, src),
             _ => st.aliases.kill(&place),
+        }
+        if let Some(ints) = ints {
+            for l in locations.iter().filter(|l| l.is_precise()) {
+                st.ints.set(l.clone(), ints.clone());
+            }
         }
         if value != [Src::Unknown] {
             for l in locations.into_iter().filter(Place::is_precise) {
@@ -460,6 +740,9 @@ impl Analysis for Nulls<'_> {
     }
 
     fn edge(&self, edge: &Edge, st: &mut State) -> bool {
+        if !consts::edge(self.program, edge, &mut st.ints, &st.aliases) {
+            return false;
+        }
         let Some((e, allowed)) = edge.values() else {
             return true;
         };
@@ -536,8 +819,13 @@ impl FamilyAnalysis for Nullness {
     }
 
     fn run(&self, program: &Program, store: &mut Store) {
-        let summaries = summarize(program, |f, done| Nulls::new(program, done).summarize(f));
-        let nulls = Nulls::new(program, &summaries);
+        let contexts = Contexts::new(program);
+        let summaries = summarize(program, |f, done| {
+            contexts.current.set(Some(f));
+            Rc::new(Nulls::new(program, done, &contexts).summarize(f))
+        });
+        contexts.current.set(None);
+        let nulls = Nulls::new(program, &summaries, &contexts);
         let mut m = Matcher {
             nulls: &nulls,
             store,
@@ -600,33 +888,39 @@ impl<'a> Matcher<'a, '_> {
     /// Records what every function assumes about its own parameters.
     fn assume_params(&mut self) {
         let nulls = self.nulls;
-        for (f, func) in nulls.program.functions() {
-            for (need, i) in nulls.summaries.get(f).needs.iter().zip(0..) {
-                let Some(Need {
-                    via: None,
-                    at,
-                    conditional,
-                    ..
-                }) = need
-                else {
-                    continue;
-                };
-                let loc = nulls.program.loc(*at);
-                let name = &func.params[i as usize].name;
-                let mut a = Assumption::new(
-                    Family::Nullness,
-                    &func.id,
-                    self.param_subject(f, i),
-                    Predicate::NonNull,
-                    format!("`{}` assumes its parameter `{name}` is not NULL", func.name),
-                    loc,
-                );
-                let note = format!("needs `{name}` to be valid and does not check it");
-                a.evidence.push(Evidence::new(loc, &func.id, note));
-                a.confidence = if *conditional { 0.8 } else { 0.95 };
-                self.params.insert((f, i), self.store.assume(a));
+        for (f, _) in nulls.program.functions() {
+            for needs in &nulls.summaries.get(f).needs {
+                if let Some(need) = needs.iter().find(|n| n.next.is_none()) {
+                    self.param_assumption(need);
+                }
             }
         }
+    }
+
+    /// The assumption behind a dereference of a parameter.
+    fn param_assumption(&mut self, need: &Need) -> String {
+        let (f, i) = (need.at.func, need.param);
+        if let Some(id) = self.params.get(&(f, i)) {
+            return id.clone();
+        }
+        let program = self.program();
+        let func = program.func(f);
+        let loc = program.loc(need.at);
+        let name = &func.params[i as usize].name;
+        let mut a = Assumption::new(
+            Family::Nullness,
+            &func.id,
+            self.param_subject(f, i),
+            Predicate::NonNull,
+            format!("`{}` assumes its parameter `{name}` is not NULL", func.name),
+            loc,
+        );
+        let note = format!("needs `{name}` to be valid and does not check it");
+        a.evidence.push(Evidence::new(loc, &func.id, note));
+        a.confidence = if need.conditional { 0.8 } else { 0.95 };
+        let id = self.store.assume(a);
+        self.params.insert((f, i), id.clone());
+        id
     }
 
     fn visit(&mut self, at: Point, step: Step, st: &State) {
@@ -670,26 +964,62 @@ impl<'a> Matcher<'a, '_> {
             return;
         };
         for t in site.callees() {
-            let kind = nulls.nullable(&t.func);
+            let kind = nulls.nullable(call, t);
+            // How the callee returns NULL, and how the receiver uses it.
+            // Both must be possible in one program.
+            let ways: Vec<Option<Rc<Why>>> = match t.func.def() {
+                Some(_) => nulls.ways(call, t).into_iter().map(Some).collect(),
+                None => vec![None],
+            };
+            let receiver = to_param.map(|(_, g, _)| nulls.summary(at, g));
+            let chain = match to_param {
+                None => Some((ways.first().and_then(Option::as_ref), None)),
+                Some((to, _, i)) => ways
+                    .iter()
+                    .flat_map(|w| {
+                        let mut programs = t.programs.intersect(&to.programs);
+                        if let Some(w) = w {
+                            programs = programs.intersect(&w.programs);
+                        }
+                        let receiver = receiver.iter();
+                        receiver
+                            .flat_map(move |s| s.needs_in(i, &to.programs))
+                            .filter(move |n| n.programs.meets(&programs))
+                            .map(move |n| (w.as_ref(), Some(n)))
+                    })
+                    .max_by(|a, b| {
+                        let score = |(w, n): &(Option<&Rc<Why>>, Option<&Rc<Need>>)| {
+                            w.map_or(1.0, |w| w.score()) * n.map_or(1.0, |n| n.score())
+                        };
+                        // `max_by` returns the last of equals.
+                        score(a)
+                            .total_cmp(&score(b))
+                            .then(std::cmp::Ordering::Greater)
+                    }),
+            };
+            let Some((way, need)) = chain else {
+                continue;
+            };
+            let kind = way.map_or(kind, |w| Some(w.kind));
             let key = (call, t.func.clone(), to_param.map(|(_, g, i)| (g, i)));
             if !self.seen.insert(key) {
                 continue;
             }
             let provider = program.name(&t.func);
             let (holder_name, provider_name) = (short(holder), short(provider));
-            let mut path = self.null_chain(&t.func);
+            let mut path = way.map_or(vec![], |w| self.null_chain(w));
             path.push(Evidence::new(
                 program.loc(call),
                 holder,
                 format!("`{holder_name}` gets the result of `{provider_name}`"),
             ));
 
-            let assumption = if let Some((_, g, i)) = to_param {
+            let assumption = if let Some(need) = need {
                 if matches!(kind, None | Some(NullKind::Never)) {
                     continue;
                 }
-                path.extend(self.need_chain(at, g, i));
-                self.params[&self.origin_of_need(g, i)].clone()
+                path.extend(self.need_chain(at, need));
+                self.param_assumption(need.origin())
             } else {
                 let loc = program.loc(at);
                 let mut a = Assumption::new(
@@ -716,7 +1046,7 @@ impl<'a> Matcher<'a, '_> {
                 self.store.assume(a)
             };
             let Some(kind) = kind else { continue };
-            let guarantee = self.return_guarantee(&t.func, kind);
+            let guarantee = self.return_guarantee(&t.func, kind, way);
             if kind == NullKind::Never {
                 self.store
                     .settle(&assumption, &[guarantee], Status::Satisfied);
@@ -725,6 +1055,7 @@ impl<'a> Matcher<'a, '_> {
 
             let when = match kind {
                 NullKind::Allocation => " when memory runs out",
+                NullKind::Extreme => " for extreme input",
                 _ => "",
             };
             let (title, why) = match to_param {
@@ -763,12 +1094,15 @@ impl<'a> Matcher<'a, '_> {
             );
             finding.cwe = Some(690);
             finding.path = path;
-            match kind {
-                NullKind::Allocation => finding.factor("NULL only when memory runs out", 0.45),
-                _ => finding.factor("NULL on ordinary paths", 0.9),
-            }
-            let certainty = t.confidence * self.chain_certainty(&t.func);
-            self.common_factors(&mut finding, certainty, to_param, mixed, hops);
+            let name = match kind {
+                NullKind::Allocation => "NULL only when memory runs out",
+                NullKind::Extreme => "NULL only for extreme input",
+                _ => "NULL on ordinary paths",
+            };
+            finding.factor(name, kind_factor(kind));
+            let certainty = t.confidence * way.map_or(1.0, |w| w.confidence);
+            let need = need.zip(to_param).map(|(n, (t, ..))| (&**n, t));
+            self.common_factors(&mut finding, certainty, need, mixed, hops);
             self.found.push(Candidate {
                 finding,
                 provider: Some((call, t.func.clone())),
@@ -779,18 +1113,23 @@ impl<'a> Matcher<'a, '_> {
     /// `at` passes a NULL constant to parameter `i` of `g`.
     fn null_passed(&mut self, at: Point, to: (&Target, FnIdx, u32), mixed: bool) {
         let (t, g, i) = to;
+        let nulls = self.nulls;
+        let receiver = nulls.summary(at, g);
+        let Some(need) = receiver.needs_in(i, &t.programs).next() else {
+            return;
+        };
         if !self.seen.insert((at, t.func.clone(), Some((g, i)))) {
             return;
         }
         let holder = self.id(at.func);
         let (holder_name, callee) = (short(holder), short(self.id(g)));
-        let path = self.need_chain(at, g, i);
-        let origin = self.origin_of_need(g, i);
-        let assumption = self.params[&origin].clone();
+        let path = self.need_chain(at, need);
+        let origin = need.origin();
+        let assumption = self.param_assumption(origin);
         let mut guarantee = Guarantee::new(
             Family::Nullness,
             holder,
-            self.param_subject(origin.0, origin.1),
+            self.param_subject(origin.at.func, origin.param),
             Predicate::MayBeNull,
             format!("`{holder_name}` may pass NULL to `{callee}`"),
         );
@@ -809,29 +1148,49 @@ impl<'a> Matcher<'a, '_> {
         );
         finding.cwe = Some(476);
         finding.factor("NULL constant", 0.9);
+        if self.needs_a_length(at, (g, i), &t.programs) {
+            finding.factor("harmless if a length passed with it is 0", 0.6);
+        }
         let hops = path.len() + 1;
         finding.path = path;
-        self.common_factors(&mut finding, 1.0, Some(to), mixed, hops);
+        self.common_factors(&mut finding, 1.0, Some((need, t)), mixed, hops);
         self.found.push(Candidate {
             finding,
             provider: None,
         });
     }
 
+    /// Whether `g` leaves parameter `i` alone when some other argument, which
+    /// this call does not show to be anything else, is 0.
+    fn needs_a_length(&self, at: Point, (g, i): Param, programs: &ProgramSet) -> bool {
+        let passed = self.nulls.passed.borrow().get(&at).cloned();
+        let params = &self.program().func(g).params;
+        let mut args = passed.unwrap_or_default();
+        args.resize(params.len(), None);
+        (0..params.len()).any(|j| {
+            if params[j].ty.kind != TyKind::Int || args[j].is_some() {
+                return false;
+            }
+            let mut empty = args.clone();
+            empty[j] = Some(vec![0]);
+            let s = self.nulls.summary_for(g, empty);
+            let needed = s.needs_in(i, programs).next().is_some();
+            !needed
+        })
+    }
+
     fn common_factors(
         &self,
         finding: &mut Finding,
         mut certainty: f64,
-        to_param: Option<(&Target, FnIdx, u32)>,
+        need: Option<(&Need, &Target)>,
         mixed: bool,
         hops: usize,
     ) {
-        if let Some((t, g, i)) = to_param {
-            let need = self.nulls.summaries.get(g).needs[i as usize].as_ref();
-            let need = need.expect("only needed parameters are reported");
+        if let Some((need, t)) = need {
             certainty *= t.confidence * need.confidence;
             if need.conditional {
-                finding.factor("needed only on some paths", 0.75);
+                finding.factor("needed only on some paths", CONDITIONAL);
             }
         }
         if certainty < 1.0 {
@@ -841,15 +1200,16 @@ impl<'a> Matcher<'a, '_> {
             finding.factor("the pointer has other possible sources", 0.7);
         }
         if hops > 3 {
-            finding.factor("length of the path", 0.95f64.powi(hops as i32 - 3));
+            finding.factor("length of the path", STEP.powi(hops as i32 - 3));
         }
     }
 
-    fn return_guarantee(&mut self, f: &FnRef, kind: NullKind) -> String {
+    fn return_guarantee(&mut self, f: &FnRef, kind: NullKind, why: Option<&Rc<Why>>) -> String {
         let name = self.program().name(f).to_string();
         let (predicate, what) = match kind {
             NullKind::Never => (Predicate::NonNull, "never returns NULL"),
             NullKind::Allocation => (Predicate::MayBeNull, "returns NULL when memory runs out"),
+            NullKind::Extreme => (Predicate::MayBeNull, "returns NULL for extreme input"),
             NullKind::Ordinary => (Predicate::MayBeNull, "may return NULL"),
         };
         let statement = format!("`{}` {what}", short(&name));
@@ -861,102 +1221,53 @@ impl<'a> Matcher<'a, '_> {
                     let note = "every returned value is non-null";
                     vec![Evidence::new(&self.program().func(*d).loc, &name, note)]
                 }
-                _ => self.null_chain(f),
+                _ => why.map_or(vec![], |w| self.null_chain(w)),
             };
-            g.confidence = 0.95 * self.chain_certainty(f);
+            g.confidence = 0.95 * why.map_or(1.0, |w| w.confidence);
         }
         self.store.guarantee(g)
     }
 
-    /// The returns that hand NULL up to `f`'s caller, origin first.
-    fn null_chain(&self, f: &FnRef) -> Vec<Evidence> {
+    /// The returns that hand NULL up to the caller, origin first.
+    fn null_chain(&self, why: &Rc<Why>) -> Vec<Evidence> {
         let mut out = vec![];
-        for (g, why) in self.null_steps(f) {
-            let note = match &why.via {
+        for w in std::iter::successors(Some(why), |w| w.next.as_ref()) {
+            let note = match &w.via {
                 Some(v) => format!(
                     "returns the result of `{}`, which may be NULL",
                     short(self.program().name(v))
                 ),
                 None => "returns NULL".to_string(),
             };
-            out.push(Evidence::new(self.program().loc(why.at), self.id(g), note));
+            let func = self.id(w.at.func);
+            out.push(Evidence::new(self.program().loc(w.at), func, note));
         }
         out.reverse();
         out
     }
 
-    fn chain_certainty(&self, f: &FnRef) -> f64 {
-        self.null_steps(f)
-            .iter()
-            .map(|(_, w)| w.confidence)
-            .product()
-    }
-
-    fn null_steps(&self, f: &FnRef) -> Vec<(FnIdx, &'a Why)> {
-        let mut out: Vec<(FnIdx, &Why)> = vec![];
-        let mut cur = f.def();
-        while let Some(g) = cur {
-            if out.iter().any(|(seen, _)| *seen == g) {
-                break;
-            }
-            let Some(why) = &self.nulls.summaries.get(g).null else {
-                break;
-            };
-            out.push((g, why));
-            cur = why.via.as_ref().and_then(FnRef::def);
-        }
-        out
-    }
-
-    /// Follows a parameter through the calls that pass it on.
-    fn need_steps(&self, g: FnIdx, i: u32) -> Vec<(FnIdx, u32)> {
-        let mut out = vec![];
-        let mut cur = Some((g, i));
-        while let Some(step) = cur {
-            if out.contains(&step) {
-                break;
-            }
-            out.push(step);
-            let need = &self.nulls.summaries.get(step.0).needs[step.1 as usize];
-            cur = need.as_ref().and_then(|n| n.via);
-        }
-        out
-    }
-
-    /// The function and parameter where the dereference really happens.
-    fn origin_of_need(&self, g: FnIdx, i: u32) -> (FnIdx, u32) {
-        let steps = self.need_steps(g, i);
-        let direct = steps.iter().rev().find(|s| self.params.contains_key(s));
-        *direct.expect("a chain of needs ends in a dereference")
-    }
-
     /// From the call at `at` down to the dereference.
-    fn need_chain(&self, at: Point, g: FnIdx, i: u32) -> Vec<Evidence> {
+    fn need_chain(&self, at: Point, need: &Rc<Need>) -> Vec<Evidence> {
         let program = self.program();
-        let passes = |to: (FnIdx, u32)| {
-            let f = program.func(to.0);
-            format!(
-                "passes it to `{}` as `{}`",
-                f.name, f.params[to.1 as usize].name
-            )
+        let passes = |to: &Need| {
+            let f = program.func(to.at.func);
+            let param = &f.params[to.param as usize].name;
+            format!("passes it to `{}` as `{param}`", f.name)
         };
         let mut out = vec![Evidence::new(
             program.loc(at),
             self.id(at.func),
-            passes((g, i)),
+            passes(need),
         )];
-        for (f, j) in self.need_steps(g, i) {
-            let Some(need) = &self.nulls.summaries.get(f).needs[j as usize] else {
-                break;
-            };
-            let note = match need.via {
+        for n in std::iter::successors(Some(need), |n| n.next.as_ref()) {
+            let note = match &n.next {
                 Some(to) => passes(to),
                 None => {
-                    let name = &program.func(f).params[j as usize].name;
+                    let name = &program.func(n.at.func).params[n.param as usize].name;
                     format!("needs `{name}` to be valid and does not check it")
                 }
             };
-            out.push(Evidence::new(program.loc(need.at), self.id(f), note));
+            out.push(Evidence::new(program.loc(n.at), self.id(n.at.func), note));
         }
         out
     }
@@ -1199,6 +1510,33 @@ mod tests {
         let a = got.assumptions.iter().find(|a| a.holder == "leaf").unwrap();
         // `mid` forwards an unknown argument, so nothing proves the rule.
         assert_eq!(a.status, Status::Unknown);
+    }
+
+    #[test]
+    fn null_that_may_come_with_length_zero_ranks_lower() {
+        let copy = |id: &str, cond: Expr| {
+            let body = vec![if_(cond, vec![set(deref(param("v")), int(1))], vec![])];
+            func(id, void())
+                .param("v", ptr())
+                .param("n", int_ty())
+                .body(body)
+        };
+        let score = |cond: Expr, n: Expr| {
+            let got = run(vec![
+                copy("copy", cond),
+                func("user", void()).param("n", int_ty()).body(vec![call(
+                    None,
+                    "copy",
+                    vec![Expr::Null, n],
+                )]),
+            ]);
+            got.findings.first().map(|f| f.confidence)
+        };
+        assert_eq!(score(param("n"), int(0)), None);
+        let unknown = score(param("n"), param("n")).unwrap();
+        let certain = score(param("n"), int(3)).unwrap();
+        let unrelated = score(global("on"), param("n")).unwrap();
+        assert!(unknown < certain && certain == unrelated);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::expr::{strip_casts, walk};
 use super::models::ContextKind;
-use super::{FnIdx, Place, Point, Program, Root};
+use super::{FnIdx, Place, Point, Program, ProgramSet, Root};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -27,8 +27,10 @@ impl FnRef {
 /// How a call target was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Via {
+    /// Called by name. There can be several such targets if several programs
+    /// share the call and each defines the name its own way.
     Direct,
-    /// Called by name, but several programs in the project define it.
+    /// Called by name, but one program seems to define it several times.
     Ambiguous,
     /// Through a function pointer whose stored functions were tracked:
     /// record fields, tables, variables, arguments, return values.
@@ -47,6 +49,9 @@ pub struct Target {
     pub via: Via,
     /// 1.0 for direct calls. Multiply into findings that rely on this edge.
     pub confidence: f64,
+    /// The programs in which this call goes there. A chain of calls only
+    /// exists in programs all its steps share.
+    pub programs: ProgramSet,
 }
 
 /// A call statement with everything it may call. `targets` is empty when a
@@ -134,7 +139,8 @@ impl CallGraph {
     }
 
     /// Breadth-first search over calls from `start`. `follow` decides whether
-    /// to take an edge (for example, to skip [`Via::Signature`]).
+    /// to take an edge (for example, to skip [`Via::Signature`]). Every path
+    /// found is possible within one program.
     pub fn reach(&self, start: FnIdx, mut follow: impl FnMut(&CallSite, &Target) -> bool) -> Reach {
         let mut reach = Reach {
             start,
@@ -150,7 +156,15 @@ impl CallGraph {
                     {
                         continue;
                     }
-                    reach.steps.insert(t.func.clone(), (site.at, t.confidence));
+                    let programs = match reach.steps.get(&FnRef::Def(f)) {
+                        Some((_, _, so_far)) => so_far.intersect(&t.programs),
+                        None => t.programs.clone(),
+                    };
+                    if programs.is_empty() {
+                        continue;
+                    }
+                    let step = (site.at, t.confidence, programs);
+                    reach.steps.insert(t.func.clone(), step);
                     todo.extend(t.func.def());
                 }
             }
@@ -163,7 +177,9 @@ impl CallGraph {
 #[derive(Debug, Clone)]
 pub struct Reach {
     pub start: FnIdx,
-    steps: BTreeMap<FnRef, (Point, f64)>,
+    /// The call that leads there, its confidence, and the programs in which
+    /// the whole path exists.
+    steps: BTreeMap<FnRef, (Point, f64, ProgramSet)>,
 }
 
 impl Reach {
@@ -182,7 +198,7 @@ impl Reach {
         let (mut path, mut confidence) = (vec![], 1.0);
         let mut cur = f.clone();
         while cur != FnRef::Def(self.start) {
-            let (at, c) = self.steps.get(&cur)?;
+            let (at, c, _) = self.steps.get(&cur)?;
             path.push(*at);
             confidence *= c;
             cur = FnRef::Def(at.func);
@@ -335,7 +351,7 @@ pub(super) fn build(p: &Program) -> CallGraph {
                 (Some(r), Some(f)) => Slot::Field(r, f),
                 _ => Slot::Global(&g.id),
             };
-            for f in super::resolve(&p.by_id, &p.unit_of, None, &i.func) {
+            for f in p.resolve_anywhere(&i.func) {
                 taken.insert(f.clone());
                 slots.put(slot, f);
             }
@@ -406,7 +422,9 @@ pub(super) fn build(p: &Program) -> CallGraph {
                 continue;
             };
             for func in slots.values(site.at.func, expr) {
+                let programs = p.shared_programs(site.at.func, &func);
                 if accepts(p, &func, call.args.len())
+                    && !programs.is_empty()
                     && !site.targets.iter().any(|t| t.func == func)
                 {
                     if let FnRef::Def(g) = func {
@@ -416,6 +434,7 @@ pub(super) fn build(p: &Program) -> CallGraph {
                         func,
                         via: Via::Pointer,
                         confidence: 0.9,
+                        programs,
                     });
                     changed = true;
                 }
@@ -438,6 +457,7 @@ pub(super) fn build(p: &Program) -> CallGraph {
             .iter()
             .filter_map(|t| p.model(&t.func))
             .collect();
+        let here = |f: &FnRef| !p.shared_programs(site.at.func, f).is_empty();
         let mut callbacks = BTreeSet::new();
         for m in models {
             for &i in &m.callbacks {
@@ -454,7 +474,8 @@ pub(super) fn build(p: &Program) -> CallGraph {
                 } else {
                     stored_in_fields(&slots, site.at.func, a, &r.fields)
                 };
-                registrations.extend(handlers.into_iter().map(|handler| Registration {
+                let handlers = handlers.into_iter().filter(here);
+                registrations.extend(handlers.map(|handler| Registration {
                     context: r.context,
                     handler,
                     at: site.at,
@@ -464,7 +485,8 @@ pub(super) fn build(p: &Program) -> CallGraph {
             }
         }
         site.targets
-            .extend(callbacks.into_iter().map(|func| Target {
+            .extend(callbacks.into_iter().filter(here).map(|func| Target {
+                programs: p.shared_programs(site.at.func, &func),
                 func,
                 via: Via::Callback,
                 confidence: 0.95,
@@ -489,19 +511,25 @@ pub(super) fn build(p: &Program) -> CallGraph {
 
 fn by_name(p: &Program, from: FnIdx, id: &str) -> Vec<Target> {
     let found = p.resolve(from, id);
-    let n = found.len();
-    let (via, confidence) = match n {
-        1 => (Via::Direct, 1.0),
-        _ => (Via::Ambiguous, 0.8),
+    let programs: Vec<_> = found.iter().map(|f| p.shared_programs(from, f)).collect();
+    // Certain if in each program only one can be meant.
+    let clash = |i: usize| {
+        let mut others = programs.iter().enumerate().filter(|(j, _)| *j != i);
+        found.len() > 1 && (programs[i].is_empty() || others.any(|(_, o)| o.meets(&programs[i])))
     };
-    found
-        .into_iter()
-        .map(|func| Target {
-            func,
+    let target = |(i, func): (usize, &FnRef)| {
+        let (via, confidence) = match clash(i) {
+            false => (Via::Direct, 1.0),
+            true => (Via::Ambiguous, 0.8),
+        };
+        Target {
+            func: func.clone(),
             via,
             confidence,
-        })
-        .collect()
+            programs: programs[i].clone(),
+        }
+    };
+    found.iter().enumerate().map(target).collect()
 }
 
 fn note_mentions(p: &Program, at: Point, e: &Expr, out: &mut HashMap<FnRef, Vec<Point>>) {
@@ -541,7 +569,7 @@ fn stored_in_fields<'a>(
         for i in p.global(g).iter().flat_map(|g| &g.init_funcs) {
             if i.field.as_deref().is_some_and(is_one) {
                 own_found = true;
-                own.extend(super::resolve(&p.by_id, &p.unit_of, None, &i.func));
+                own.extend(p.resolve_anywhere(&i.func));
             }
         }
     }
@@ -615,16 +643,22 @@ fn by_signature(
                 }
             })
     };
-    let fitting: Vec<_> = taken.iter().filter(fits).collect();
+    let mut fitting: Vec<_> = taken.iter().filter(fits).collect();
+    if fitting.len() > 16 {
+        return vec![];
+    }
+    // Being in the same program does not make a common signature telling, so
+    // the others only leave after the count.
+    fitting.retain(|f| !p.shared_programs(from, f).is_empty());
     let confidence = match fitting.len() {
         0..=4 => 0.4,
-        5..=16 => 0.2,
-        _ => return vec![],
+        _ => 0.2,
     };
     fitting
         .into_iter()
         .map(|f| Target {
             func: f.clone(),
+            programs: p.shared_programs(from, f),
             via: Via::Signature,
             confidence,
         })

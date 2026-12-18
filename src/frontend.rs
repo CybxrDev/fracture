@@ -2,11 +2,12 @@
 
 use crate::capture::DATABASE;
 use crate::ir::{Unit, FIR_VERSION};
-use crate::program::{Linker, Models, Program};
+use crate::link::{self, normalize, Link};
+use crate::program::{Linker, Models, Program, Recipe};
 use crate::scan::FailedFile;
 use serde::Deserialize;
-use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -32,6 +33,8 @@ pub struct Inputs {
 struct DbEntry {
     directory: PathBuf,
     file: PathBuf,
+    #[serde(default)]
+    arguments: Vec<String>,
 }
 
 impl Inputs {
@@ -85,21 +88,6 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Removes `.` and `..` without touching the file system.
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn find_database(project: &Path) -> Result<Option<(PathBuf, Vec<PathBuf>)>, String> {
     for dir in ["", "build", ".fracture"] {
         let dir = normalize(&project.join(dir));
@@ -114,10 +102,32 @@ fn find_database(project: &Path) -> Result<Option<(PathBuf, Vec<PathBuf>)>, Stri
     Ok(None)
 }
 
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let text = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// How the programs of a build are linked, if `dir` has a record of it.
+fn recipes(dir: &Path) -> Result<Vec<Recipe>, String> {
+    let recorded = dir.join(link::DATABASE);
+    if !recorded.is_file() {
+        return Ok(vec![]);
+    }
+    let links: Vec<Link> = read_json(&recorded)?;
+    let compiles: Vec<DbEntry> = read_json(&dir.join(DATABASE))?;
+    let objects: HashMap<PathBuf, PathBuf> = compiles
+        .into_iter()
+        .map(|e| {
+            let source = normalize(&e.directory.join(&e.file));
+            let object = link::object_of(&e.directory, &source, &e.arguments);
+            (object, source)
+        })
+        .collect();
+    Ok(link::recipes(&links, &objects))
+}
+
 fn database_files(db: &Path) -> Result<Vec<PathBuf>, String> {
-    let text = std::fs::read(db).map_err(|e| format!("cannot read {}: {e}", db.display()))?;
-    let entries: Vec<DbEntry> =
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", db.display()))?;
+    let entries: Vec<DbEntry> = read_json(db)?;
     let mut seen = BTreeSet::new();
     Ok(entries
         .into_iter()
@@ -231,6 +241,9 @@ pub fn load(inputs: &Inputs, fir_dir: &Path, models: Models) -> Result<Loaded, S
         ));
     }
     let mut linker = Linker::default();
+    for (dir, _) in &inputs.databases {
+        linker.link(recipes(dir)?);
+    }
     for f in &files {
         linker.add(read_unit(f)?);
     }

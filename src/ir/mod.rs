@@ -90,6 +90,9 @@ pub struct Global {
     pub name: String,
     pub ty: Ty,
     pub loc: Loc,
+    /// Only declared in this unit: another one defines it.
+    #[serde(default, rename = "extern", skip_serializing_if = "std::ops::Not::not")]
+    pub is_extern: bool,
     /// Functions stored by the initialiser, for resolving indirect calls.
     #[serde(default)]
     pub init_funcs: Vec<InitFunc>,

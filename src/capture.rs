@@ -10,7 +10,11 @@
 //! compiler sees the original `PATH`. Shims stay behind after the build,
 //! because `configure` may have written their paths into a Makefile. Without a
 //! capture running they only pass the call on.
+//!
+//! Archivers and linkers get shims too, so that a scan knows which objects
+//! form one program. Those commands go into a second file next to the first.
 
+use crate::link::{self, Link};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -29,8 +33,15 @@ pub const DATABASE: &str = "compile_commands.json";
 const SHIMS: &str = "fracture-shims";
 /// Programs that take a whole compiler command as their arguments.
 const WRAPPERS: [&str; 3] = ["ccache", "sccache", "distcc"];
-/// Variables that name a C compiler.
-const CC_VARS: [&str; 4] = ["CC", "HOSTCC", "BUILD_CC", "CC_FOR_BUILD"];
+/// Variables that name a C compiler, linker or archiver.
+const TOOL_VARS: [&str; 6] = ["CC", "HOSTCC", "BUILD_CC", "CC_FOR_BUILD", "LD", "AR"];
+
+/// What one shimmed command did.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Recorded {
+    compiles: Vec<Entry>,
+    links: Vec<Link>,
+}
 
 /// One entry of a compile database.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -54,7 +65,7 @@ pub fn run(out: &Path, build: &[OsString]) -> Result<ExitCode, String> {
     let mut words = build.iter().map(|w| shims.assignment(w));
     let mut command = Command::new(words.next().ok_or("no build command given")?);
     command.args(words);
-    for var in CC_VARS {
+    for var in TOOL_VARS {
         if let Some(value) = std::env::var_os(var) {
             command.env(var, shims.compiler(&value));
         }
@@ -66,11 +77,11 @@ pub fn run(out: &Path, build: &[OsString]) -> Result<ExitCode, String> {
 
     std::fs::create_dir(&shims.records).map_err(|e| failed(&shims.records, e))?;
     let status = command.status();
-    let entries = read_records(&shims.records);
+    let recorded = read_records(&shims.records);
     let _ = std::fs::remove_dir_all(&shims.records);
     let status =
         status.map_err(|e| format!("cannot run {}: {e}", Path::new(&build[0]).display()))?;
-    report(&out.join(DATABASE), entries?)?;
+    report(&out, recorded?)?;
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
@@ -85,8 +96,9 @@ struct Shims {
 }
 
 impl Shims {
-    /// Creates a shim for every C compiler on `PATH`, and only for those: a
-    /// `configure` script must not find compilers that do not exist.
+    /// Creates a shim for every C compiler, linker and archiver on `PATH`, and
+    /// only for those: a `configure` script must not find tools that do not
+    /// exist.
     fn install(root: &Path) -> Result<Shims, String> {
         let shims = Shims {
             exe: std::env::current_exe()
@@ -112,7 +124,7 @@ impl Shims {
         for dir in std::env::split_paths(&path) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let name = entry.file_name();
-                if name.to_str().is_some_and(is_compiler) && is_executable(&entry.path()) {
+                if name.to_str().is_some_and(is_tool) && is_executable(&entry.path()) {
                     names.insert(name);
                 }
             }
@@ -135,7 +147,7 @@ impl Shims {
 
     /// `word`, or if it is like `CC=/opt/bin/gcc`, the same naming a shim.
     fn assignment(&self, word: &OsStr) -> OsString {
-        for var in CC_VARS {
+        for var in TOOL_VARS {
             let value = word
                 .as_bytes()
                 .strip_prefix(var.as_bytes())
@@ -221,12 +233,20 @@ fn is_compiler(name: &str) -> bool {
     ["cc", "gcc", "clang", "c99", "c89", "c11", "c17", "tcc"].contains(&base)
 }
 
+fn is_linker(name: &str) -> bool {
+    name.rsplit('-').next() == Some("ld")
+}
+
+fn is_tool(name: &str) -> bool {
+    is_compiler(name) || is_linker(name) || link::is_archiver(name)
+}
+
 fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// All records in the order the compilers started.
-fn read_records(dir: &Path) -> Result<Vec<Entry>, String> {
+fn read_records(dir: &Path) -> Result<Recorded, String> {
     let io = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
     let mut files = vec![];
     for entry in std::fs::read_dir(dir).map_err(io)? {
@@ -236,21 +256,24 @@ fn read_records(dir: &Path) -> Result<Vec<Entry>, String> {
         }
     }
     files.sort();
-    let mut entries = vec![];
+    let mut all = Recorded::default();
     for f in files {
         let text = std::fs::read(&f).map_err(io)?;
-        let some: Vec<Entry> =
+        let some: Recorded =
             serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", f.display()))?;
-        entries.extend(some);
+        all.compiles.extend(some.compiles);
+        all.links.extend(some.links);
     }
-    Ok(entries)
+    Ok(all)
 }
 
-/// Writes the database and says on stderr what is and is not in it.
-fn report(database: &Path, entries: Vec<Entry>) -> Result<(), String> {
+/// Writes the databases and says on stderr what is and is not in them.
+fn report(out: &Path, recorded: Recorded) -> Result<(), String> {
+    let database = &out.join(DATABASE);
     let source = |e: &Entry| Path::new(&e.directory).join(&e.file);
     let mut seen = BTreeSet::new();
-    let (kept, gone): (Vec<Entry>, Vec<Entry>) = entries
+    let (kept, gone): (Vec<Entry>, Vec<Entry>) = recorded
+        .compiles
         .into_iter()
         .filter(|e| seen.insert(e.clone()))
         .partition(|e| source(e).is_file());
@@ -295,19 +318,25 @@ fn report(database: &Path, entries: Vec<Entry>) -> Result<(), String> {
         );
     }
 
-    let io = |e: std::io::Error| format!("cannot write {}: {e}", database.display());
-    let mut text = serde_json::to_vec_pretty(&kept).expect("plain strings");
-    text.push(b'\n');
-    let partial = database.with_extension("json.tmp");
-    std::fs::write(&partial, text).map_err(io)?;
-    std::fs::rename(&partial, database).map_err(io)?;
+    write_database(&out.join(link::DATABASE), &recorded.links)?;
+    write_database(database, &kept)?;
     eprintln!(
-        "fracture: captured {} compile commands for {} files in {}",
+        "fracture: captured {} compile commands for {} files and {} link commands in {}",
         kept.len(),
         files.len(),
+        recorded.links.len(),
         database.display()
     );
     Ok(())
+}
+
+fn write_database(path: &Path, entries: &[impl Serialize]) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let mut text = serde_json::to_vec_pretty(entries).expect("plain strings");
+    text.push(b'\n');
+    let partial = path.with_extension("json.tmp");
+    std::fs::write(&partial, text).map_err(io)?;
+    std::fs::rename(&partial, path).map_err(io)
 }
 
 // --- Being a compiler ---
@@ -412,8 +441,8 @@ fn record(dir: &Path, called: &OsStr, args: &[OsString]) {
     };
     let text = |s: &OsStr| s.to_string_lossy().into_owned();
     let words = std::iter::once(text(called)).chain(args.iter().map(|a| text(a)));
-    let entries = entries(&text(cwd.as_os_str()), expand(words, &cwd, 0));
-    if entries.is_empty() {
+    let recorded = commands(&text(cwd.as_os_str()), expand(words, &cwd, 0));
+    if recorded.compiles.is_empty() && recorded.links.is_empty() {
         return;
     }
     let now = SystemTime::now()
@@ -422,7 +451,7 @@ fn record(dir: &Path, called: &OsStr, args: &[OsString]) {
     // The name is unique, and the rename keeps half-written files out.
     let name = dir.join(format!("{now:024}-{}", std::process::id()));
     let partial = name.with_extension("tmp");
-    if serde_json::to_vec(&entries).is_ok_and(|t| std::fs::write(&partial, t).is_ok()) {
+    if serde_json::to_vec(&recorded).is_ok_and(|t| std::fs::write(&partial, t).is_ok()) {
         let _ = std::fs::rename(&partial, name.with_extension("json"));
     }
 }
@@ -533,14 +562,43 @@ const TAKES_VALUE: &[&str] = &[
     "-filelist",
 ];
 
+/// What a command line of a shimmed program compiles and links.
+fn commands(directory: &str, words: Vec<String>) -> Recorded {
+    let name = words[0].rsplit('/').next().unwrap_or(&words[0]);
+    if link::is_archiver(name) || is_linker(name) {
+        let made = match is_linker(name) {
+            true => link::link(directory, &words, TAKES_VALUE),
+            false => link::archive(directory, &words),
+        };
+        return Recorded {
+            compiles: vec![],
+            links: made.into_iter().collect(),
+        };
+    }
+    let no_link = ["-c", "-S", "-E", "-M", "-MM", "-fsyntax-only"];
+    let made = match words.iter().any(|w| no_link.contains(&w.as_str())) {
+        true => None,
+        false => link::link(directory, unwrapped(&words), TAKES_VALUE),
+    };
+    Recorded {
+        links: made.into_iter().collect(),
+        compiles: entries(directory, words),
+    }
+}
+
+/// The command without `ccache` or the like before it.
+fn unwrapped(words: &[String]) -> &[String] {
+    let base = words[0].rsplit('/').next().unwrap_or(&words[0]);
+    match words.len() > 1 && WRAPPERS.contains(&base) && !words[1].starts_with('-') {
+        true => &words[1..],
+        false => words,
+    }
+}
+
 /// The database entries for one compiler command: one per C source, each a
 /// command that compiles only that source.
-fn entries(directory: &str, mut words: Vec<String>) -> Vec<Entry> {
-    let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
-    if words.len() > 1 && WRAPPERS.contains(&base(&words[0]).as_str()) && !words[1].starts_with('-')
-    {
-        words.remove(0);
-    }
+fn entries(directory: &str, words: Vec<String>) -> Vec<Entry> {
+    let words = unwrapped(&words);
     let has = |names: &[&str]| words.iter().any(|w| names.contains(&w.as_str()));
     // Preprocessing only, usually to find dependencies.
     if has(&["-E", "-M", "-MM"]) {
@@ -590,7 +648,7 @@ fn entries(directory: &str, mut words: Vec<String>) -> Vec<Entry> {
 mod tests {
     use super::*;
 
-    fn commands(line: &str) -> Vec<String> {
+    fn compiles(line: &str) -> Vec<String> {
         entries("/p", split_words(line))
             .iter()
             .map(|e| e.arguments.join(" "))
@@ -600,25 +658,25 @@ mod tests {
     #[test]
     fn one_entry_per_source() {
         assert_eq!(
-            commands("cc -DX -c a.c sub/b.c -Iinc"),
+            compiles("cc -DX -c a.c sub/b.c -Iinc"),
             ["cc -DX -c a.c -Iinc", "cc -DX -c sub/b.c -Iinc"]
         );
-        assert_eq!(commands("cc -c -o a.o a.c"), ["cc -c -o a.o a.c"]);
+        assert_eq!(compiles("cc -c -o a.o a.c"), ["cc -c -o a.o a.c"]);
     }
 
     #[test]
     fn linking_is_left_out() {
         assert_eq!(
-            commands("cc -O2 a.c x.o b.c libz.a -lm -o prog"),
+            compiles("cc -O2 a.c x.o b.c libz.a -lm -o prog"),
             ["cc -c -O2 a.c -lm", "cc -c -O2 b.c -lm"]
         );
-        assert!(commands("cc a.o b.o -o prog").is_empty());
+        assert!(compiles("cc a.o b.o -o prog").is_empty());
     }
 
     #[test]
     fn option_values_are_not_sources() {
         assert_eq!(
-            commands("cc -include pre.c -MT x.c -c a.c"),
+            compiles("cc -include pre.c -MT x.c -c a.c"),
             ["cc -include pre.c -MT x.c -c a.c"]
         );
         for line in [
@@ -628,14 +686,14 @@ mod tests {
             "cc -c -",
             "cc -c a.s",
         ] {
-            assert!(commands(line).is_empty(), "{line}");
+            assert!(compiles(line).is_empty(), "{line}");
         }
     }
 
     #[test]
     fn wrappers_are_removed() {
-        assert_eq!(commands("/x/ccache gcc -c a.c"), ["gcc -c a.c"]);
-        assert!(commands("ccache --show-stats").is_empty());
+        assert_eq!(compiles("/x/ccache gcc -c a.c"), ["gcc -c a.c"]);
+        assert!(compiles("ccache --show-stats").is_empty());
     }
 
     #[test]
@@ -662,6 +720,18 @@ mod tests {
         ] {
             assert!(!is_compiler(n), "{n}");
         }
+        assert!(is_tool("ld") && is_tool("gcc-ar") && !is_tool("ranlib"));
+    }
+
+    #[test]
+    fn links_are_recorded_apart_from_compiles() {
+        let r = commands("/p", split_words("ccache gcc -O2 a.c b.o -o prog"));
+        assert_eq!((r.compiles.len(), r.links.len()), (1, 1));
+        assert_eq!(r.links[0].inputs, ["a.c", "b.o"]);
+        for line in ["cc -c a.c", "cc -E a.c", "cc -v", "ar t l.a"] {
+            assert!(commands("/p", split_words(line)).links.is_empty(), "{line}");
+        }
+        assert_eq!(commands("/p", split_words("ar r l.a a.o")).links.len(), 1);
     }
 
     #[test]

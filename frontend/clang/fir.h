@@ -131,6 +131,7 @@ struct Global {
   std::string id, name;
   TyP ty;
   Loc loc;
+  bool isExtern = false;
   std::vector<InitFunc> initFuncs;
 };
 

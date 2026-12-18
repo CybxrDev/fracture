@@ -69,6 +69,7 @@ private:
     g.name = vd->getNameAsString();
     g.ty = ctx.type(vd->getType());
     g.loc = ctx.loc(vd->getLocation());
+    g.isExtern = !vd->getDefinition() && !vd->getActingDefinition();
     if (const Expr *init = vd->getAnyInitializer(); init && !init->containsErrors())
       collectInitFuncs(ctx, init, g.initFuncs);
     unit.globals.push_back(std::move(g));

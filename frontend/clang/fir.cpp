@@ -275,6 +275,7 @@ public:
             str("name", g.name);
             ty("ty", g.ty);
             loc(g.loc);
+            if (g.isExtern) J.attribute("extern", true);
             J.attributeArray("init_funcs", [&] {
               for (auto &i : g.initFuncs)
                 J.object([&] {

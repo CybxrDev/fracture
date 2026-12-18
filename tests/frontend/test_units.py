@@ -56,6 +56,12 @@ class Files(Workspace):
         self.assertIn("return *p", u.lines("f"))
         self.assertEqual(u.lines("g"), ["return 2"])
 
+    def test_globals_say_whether_they_are_only_declared(self):
+        u = Unit("""extern int out, unused; int tentative; static int own = 1; struct s { int *p; };
+            struct s table[] = {{&out}, {&own}}; extern int late; int late = 2; int f(void) { return tentative; }""")
+        self.assertEqual({n: g.get("extern", False) for n, g in u.named("globals").items()},
+                         {"out": True, "tentative": False, "own": False, "table": False, "late": False})
+
     def test_old_c_is_accepted(self):
         u = Unit("f(p) char *p; { return g(p); }", "-std=gnu89")
         self.assertEqual(u.json["diagnostics"], [])

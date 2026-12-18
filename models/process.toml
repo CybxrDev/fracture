@@ -23,7 +23,8 @@ success = [0]
 
 [[fn]]
 names = ["getopt", "getopt_long", "getopt_long_only"]
-failure = [-1, 63]
+# 63 is `?`. -1 is the normal end of the options.
+failure = [63]
 
 [[fn]]
 names = ["system"]
@@ -47,8 +48,19 @@ success = [0]
 sinks = [{ arg = 1, role = "command" }]
 
 [[fn]]
-names = ["setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid", "setgroups", "initgroups", "setsid", "setpgid", "chroot", "daemon", "kill", "killpg", "raise", "nice", "setrlimit", "getrlimit", "getrusage", "gethostname", "sethostname", "uname", "gettimeofday", "clock_gettime", "nanosleep", "usleep", "setitimer", "getitimer", "getloadavg", "getgroups"]
+names = ["setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid", "setgroups", "initgroups", "setpgid", "chroot", "daemon", "kill", "killpg", "setrlimit", "getrlimit", "getrusage", "gethostname", "sethostname", "gettimeofday", "clock_gettime", "nanosleep", "usleep", "setitimer", "getitimer"]
 failure = [-1]
+success = [0]
+
+# These return an id, a count or a priority, or a positive number.
+[[fn]]
+names = ["setsid", "nice", "getloadavg", "getgroups", "uname"]
+failure = [-1]
+
+[[fn]]
+names = ["raise"]
+success = [0]
+raises = 0
 
 [[fn]]
 names = ["getpwnam", "getpwuid", "getgrnam", "getgrgid", "getpwent", "getgrent", "getspnam", "getlogin", "getutent", "getutxent", "getutline", "getutxline"]
@@ -64,7 +76,8 @@ returns_null = "ordinary"
 
 [[fn]]
 names = ["localtime", "gmtime", "localtime_r", "gmtime_r", "ctime", "asctime", "ctime_r", "asctime_r"]
-returns_null = "ordinary"
+# Only for a year that does not fit the result.
+returns_null = "extreme"
 nonnull = [0]
 
 [[fn]]

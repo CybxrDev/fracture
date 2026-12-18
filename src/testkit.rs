@@ -336,6 +336,7 @@ impl Unit {
     pub fn with_global(mut self, id: &str, ty: Ty, init_funcs: Vec<InitFunc>) -> Self {
         let loc = loc(&self.file, 1);
         self.globals.push(Global {
+            is_extern: false,
             id: id.into(),
             name: id.into(),
             ty,

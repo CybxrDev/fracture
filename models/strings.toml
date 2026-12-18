@@ -141,8 +141,13 @@ flows = [{ from = 0, to = 2 }]
 sinks = [{ arg = 1, role = "format" }]
 
 [[fn]]
-names = ["setlocale", "nl_langinfo"]
+names = ["setlocale"]
 returns_null = "ordinary"
+
+# An empty string for an unknown item.
+[[fn]]
+names = ["nl_langinfo", "nl_langinfo_l"]
+returns_null = "never"
 
 [[fn]]
 names = ["iconv_open"]
