@@ -1,0 +1,178 @@
+#!/usr/bin/env python3.13
+"""Historic CVE benchmark: prepare, scan and score vulnerable and fixed releases.
+
+  bench/run prepare [ID...]   verify checksums, unpack, configure and capture (sandboxed)
+  bench/run scan [ID...]      scan prepared releases, no focus, model or hint
+  bench/run score [ID...]     print the table; --markdown for docs/benchmarks.md
+  -j N                        releases handled at the same time (default 2)
+
+A flaw counts as found when a finding of the expected family names one expected holder
+and, where providers are listed, one expected provider. It counts as told apart when no
+such finding remains in the fixed release. Rank is by confidence among all findings.
+"""
+import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile, time, tomllib, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORK = ROOT / "bench/work"
+FRACTURE = ROOT / "target/release/fracture"
+SANDBOX = ROOT / "scripts/sandboxed"
+OPENSSL_FLAGS = "-Iinclude -I. -Icrypto -DOPENSSL_THREADS -D_REENTRANT -DDSO_DLFCN -DHAVE_DLFCN_H -DL_ENDIAN".split()
+
+
+def sandboxed(tree, *cmd):
+    with open(tree / "bench-build.log", "ab") as log:
+        return subprocess.run([SANDBOX, tree, *cmd], stdout=log, stderr=log).returncode
+
+
+def openssh(tree):
+    configure = './configure --without-openssl --with-sandbox=no --prefix="$PWD/.sandbox/prefix"'
+    if sandboxed(tree, "sh", "-c", configure):
+        return "configure failed"
+    # -k: some old files do not compile on current systems. The scan reports what is missing.
+    sandboxed(tree, FRACTURE, "capture", "--", "make", "-k", "-j2")
+    return None if (tree / ".fracture/compile_commands.json").exists() else "nothing captured"
+
+
+def openssl(tree):
+    """Old releases cannot be configured on arm64 macOS: write the database by hand."""
+    database = []
+    for source in sorted([*tree.glob("ssl/*.c"), *tree.glob("crypto/*.c"), *tree.glob("crypto/*/*.c")]):
+        if "int main(" in source.read_text(errors="replace"):
+            continue
+        name = str(source.relative_to(tree))
+        database.append({"directory": str(tree), "file": name,
+                         "arguments": ["cc", *OPENSSL_FLAGS, f"-I{source.parent.relative_to(tree)}", "-c", name]})
+    (tree / "compile_commands.json").write_text(json.dumps(database))
+
+
+RECIPES = {"openssh": openssh, "openssl": openssl}
+
+
+def releases(target):
+    for side in ("vulnerable", "fixed"):
+        archive = target[side]["url"].rsplit("/", 1)[1]
+        yield side, archive, archive.split(".tar")[0], target[side]
+
+
+def recipe(name):
+    return RECIPES.get(name.split("-")[0])
+
+
+def prepare(archive, name, pin):
+    tree = WORK / "build" / name
+    if (tree / ".bench-ready").exists():
+        return f"{name}: ready"
+    if not recipe(name):
+        return f"{name}: no build recipe yet"
+    file = WORK / "downloads" / archive
+    if not file.exists():
+        file.parent.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(pin["url"], file)
+    if hashlib.sha256(file.read_bytes()).hexdigest() != pin["sha256"]:
+        return f"{name}: CHECKSUM MISMATCH, not unpacked"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    with tarfile.open(file) as tar:
+        top = tar.getmembers()[0].name.split("/")[0]
+        tar.extractall(tree.parent / f".{name}", filter="data")
+    tree.rmdir()
+    (tree.parent / f".{name}" / top).rename(tree)
+    shutil.rmtree(tree.parent / f".{name}")
+    problem = recipe(name)(tree)
+    if problem:
+        return f"{name}: {problem}, see {tree}/bench-build.log"
+    (tree / ".bench-ready").touch()
+    return f"{name}: prepared"
+
+
+def scan(name):
+    tree, out = WORK / "build" / name, WORK / "results" / name
+    if not (tree / ".bench-ready").exists():
+        return f"{name}: not prepared"
+    out.mkdir(parents=True, exist_ok=True)
+    start = time.time()
+    with open(out / "scan.json", "wb") as stdout, open(out / "scan.log", "wb") as stderr:
+        code = subprocess.run([FRACTURE, "scan", tree, "--json"], cwd=out, stdout=stdout, stderr=stderr).returncode
+    seconds = time.time() - start
+    (out / "meta.json").write_text(json.dumps({"exit": code, "seconds": round(seconds, 1)}))
+    return f"{name}: exit {code}, {seconds:.0f} s"
+
+
+def short(function):
+    return function.rsplit("::", 1)[-1]
+
+
+def matches(result, target):
+    """Findings for the target's flaw as (rank, finding), best first."""
+    holders = {h["function"] for h in target["expected"].get("holder", [])}
+    providers = {p["function"] for p in target["expected"].get("provider", [])}
+    assumptions = {a["id"]: a for a in result["assumptions"]}
+    guarantees = {g["id"]: g for g in result["guarantees"]}
+    ranked = sorted(result["findings"], key=lambda f: -f["confidence"])
+    for rank, f in enumerate(ranked, 1):
+        if f["family"] != target["family"]:
+            continue
+        on_path = {short(step["func"]) for step in f["path"]}
+        held_by = {short(assumptions[f["assumption"]]["holder"])} | on_path
+        provided_by = {short(f["violator"])} | on_path | {short(guarantees[g]["provider"]) for g in f["guarantees"]}
+        if held_by & holders and (not providers or provided_by & providers):
+            yield rank, f
+
+
+def load(name):
+    out = WORK / "results" / name
+    if not (out / "meta.json").exists():
+        return None, None
+    meta = json.loads((out / "meta.json").read_text())
+    return (json.loads((out / "scan.json").read_text()) if meta["exit"] == 0 else None), meta
+
+
+def score(targets, markdown):
+    rows = [("CVE", "Family", "Found", "Rank", "Conf.", "Fixed release", "Findings", "Strong", "Time")]
+    for t in targets:
+        (_, _, bad, _), (_, _, good, _) = releases(t)
+        result, meta = load(bad)
+        if not result:
+            rows.append((t["cve"], t["family"], "NOT RUN", "", "", "", "", "", ""))
+            continue
+        hit = next(matches(result, t), None)
+        fixed, _ = load(good)
+        left = next(matches(fixed, t), None) if fixed else None
+        after = "not run" if not fixed else f"still #{left[0]} ({left[1]['confidence']:.2f})" if left else "gone"
+        strong = sum(f["classification"] != "potential_issue" for f in result["findings"])
+        rows.append((t["cve"], t["family"], "yes" if hit else "MISSED", f"{hit[0]}" if hit else "-",
+                     f"{hit[1]['confidence']:.2f}" if hit else "-", after if hit else "-",
+                     str(len(result["findings"])), str(strong), f"{meta['seconds']:.0f} s"))
+    if markdown:
+        rows.insert(1, ("---",) * len(rows[0]))
+        print("\n".join("| " + " | ".join(r) + " |" for r in rows))
+    else:
+        widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+        print("\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("action", choices=["prepare", "scan", "score"])
+    p.add_argument("ids", nargs="*")
+    p.add_argument("-j", type=int, default=2)
+    p.add_argument("--markdown", action="store_true")
+    args = p.parse_args()
+    targets = tomllib.loads((ROOT / "bench/targets.toml").read_text())["target"]
+    unknown = set(args.ids) - {t["id"] for t in targets}
+    if unknown:
+        sys.exit(f"unknown target: {', '.join(sorted(unknown))}")
+    targets = [t for t in targets if not args.ids or t["id"] in args.ids]
+    if args.action == "score":
+        return score(targets, args.markdown)
+    os.environ.setdefault("FRACTURE_CLANG", str(ROOT / "build/frontend/fracture-clang"))
+    # Two CVEs can share a release: handle each release once.
+    jobs = {name: (archive, name, pin) for t in targets for _, archive, name, pin in releases(t)}
+    with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
+        work = [pool.submit(prepare, *j) if args.action == "prepare" else pool.submit(scan, j[1]) for j in jobs.values()]
+        for done in concurrent.futures.as_completed(work):
+            print(done.result(), flush=True)
+
+
+main()
