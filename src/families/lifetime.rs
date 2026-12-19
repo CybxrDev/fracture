@@ -497,16 +497,15 @@ impl<'a> Matcher<'a, '_> {
                 place: *place,
                 dead: *dead,
             };
-            // Blame the innermost function that has the storage.
-            while let Some((g, q)) = left.dead.via {
+            // Blame the innermost function that has the storage. Functions that call
+            // each other can each name the other as the one that frees.
+            let mut seen = BTreeSet::from([(f, *place)]);
+            while let Some((g, q)) = left.dead.via.filter(|n| seen.insert(*n)) {
                 let summary = self.t.summaries.get(g);
                 let mut all = summary.outcomes.iter().filter_map(|o| o.stores.get(&q));
                 let Some(d) = all.find_map(|v| v.iter().find_map(|v| v.dead)) else {
                     break;
                 };
-                if g == left.at {
-                    break;
-                }
                 left = Leftover {
                     at: g,
                     place: q,

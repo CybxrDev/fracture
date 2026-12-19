@@ -14,6 +14,7 @@ import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subproc
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "bench/work"
+LIMIT = 300  # seconds for one scan: more than that is a defect
 FRACTURE = ROOT / "target/release/fracture"
 SANDBOX = ROOT / "scripts/sandboxed"
 OPENSSL_FLAGS = "-Iinclude -I. -Icrypto -DOPENSSL_THREADS -D_REENTRANT -DDSO_DLFCN -DHAVE_DLFCN_H -DL_ENDIAN".split()
@@ -131,7 +132,10 @@ def scan(name, engine, commit):
     out.mkdir(parents=True, exist_ok=True)
     start = time.time()
     with open(out / "scan.json", "wb") as stdout, open(out / "scan.log", "wb") as stderr:
-        code = subprocess.run([engine, "scan", tree, "--json"], cwd=out, stdout=stdout, stderr=stderr).returncode
+        try:
+            code = subprocess.run([engine, "scan", tree, "--json"], cwd=out, stdout=stdout, stderr=stderr, timeout=LIMIT).returncode
+        except subprocess.TimeoutExpired:
+            code = "TIMEOUT"
     seconds = time.time() - start
     (out / "meta.json").write_text(json.dumps({"exit": code, "seconds": round(seconds, 1), "commit": commit}))
     return f"{name}: exit {code}, {seconds:.0f} s"
@@ -172,7 +176,7 @@ def score(targets, markdown):
         (_, _, bad, _), (_, _, good, _) = releases(t)
         result, meta = load(bad)
         if not result:
-            rows.append((t["cve"], t["family"], "NOT RUN", "", "", "", "", "", ""))
+            rows.append((t["cve"], t["family"], f"FAILED ({meta['exit']})" if meta else "NOT RUN", "", "", "", "", "", ""))
             continue
         hit = next(matches(result, t), None)
         fixed, _ = load(good)
