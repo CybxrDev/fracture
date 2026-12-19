@@ -66,6 +66,15 @@ pub struct FnModel {
     /// Returns the length of the string in this argument.
     pub measures: Option<u32>,
     pub locks: Vec<LockOp>,
+    /// Initialises or destroys the lock this argument points to, so nobody
+    /// else can be using it.
+    pub sets_up_lock: Option<u32>,
+    /// Reads or writes the object this argument points to atomically.
+    pub atomic: Option<u32>,
+    /// Waits for a thread to end.
+    pub joins_thread: bool,
+    /// Its callbacks run at most once, and nobody passes before they are done.
+    pub once: bool,
     /// Functions handed over to be run later in another context.
     pub registers: Vec<Registers>,
     /// Function arguments called before this function returns.
@@ -331,6 +340,8 @@ macro_rules! each_field {
         $scalar!($a.returns_arg, $b.returns_arg);
         $scalar!($a.decrements, $b.decrements);
         $scalar!($a.measures, $b.measures);
+        $scalar!($a.sets_up_lock, $b.sets_up_lock);
+        $scalar!($a.atomic, $b.atomic);
         $scalar!($a.raises, $b.raises);
         $scalar!($a.signal_safe, $b.signal_safe);
         $scalar!($a.signal_set, $b.signal_set);
@@ -375,6 +386,8 @@ impl FnModel {
         self.failure = self.failure.union(&b.failure);
         self.success = self.success.union(&b.success);
         self.noreturn |= b.noreturn;
+        self.joins_thread |= b.joins_thread;
+        self.once |= b.once;
         each_field!(self, b, set_if_some, extend);
     }
 
@@ -382,6 +395,8 @@ impl FnModel {
         set_if_nonempty!(self.failure, b.failure);
         set_if_nonempty!(self.success, b.success);
         self.noreturn |= b.noreturn;
+        self.joins_thread |= b.joins_thread;
+        self.once |= b.once;
         each_field!(self, b, set_if_some, set_if_nonempty);
     }
 }

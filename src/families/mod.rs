@@ -5,6 +5,7 @@ mod lifetime;
 mod nullness;
 mod signal_context;
 mod return_domain;
+mod shared_state;
 mod trust_boundary;
 
 use crate::contract::*;
@@ -28,6 +29,7 @@ pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
         Box::new(lifetime::Lifetime),
         Box::new(return_domain::ReturnDomain),
         Box::new(trust_boundary::TrustBoundary),
+        Box::new(shared_state::SharedState),
     ]
 }
 
