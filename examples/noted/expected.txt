@@ -1,0 +1,9 @@
+# What a scan of this directory must report: family, function, words of the title.
+# Every finding must match a line, and every line must be matched.
+nullness        session_quota     user_find
+return-domain   session_store     digest_check
+signal-context  session_expired   log_line
+lifetime        session_store     queue_push
+trust-boundary  session_echo      length
+shared-state    reporter          stats.lock
+object-state    session_goodbye   conn_hang_up

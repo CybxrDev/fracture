@@ -120,7 +120,11 @@ mod tests {
             seen.push(b);
             let b = &f.blocks[b as usize];
             for s in &b.stmts {
-                if let StmtKind::Call { callee: Callee::Direct { func }, .. } = &s.kind {
+                if let StmtKind::Call {
+                    callee: Callee::Direct { func },
+                    ..
+                } = &s.kind
+                {
                     out.push(func.clone());
                 }
             }
@@ -153,20 +157,32 @@ mod tests {
         let is_zero = || bin("==", temp("%2"), int(0));
         assert_eq!(shortened(vec![set(temp("%2"), int(0))], is_zero()), ["yes"]);
         assert_eq!(shortened(vec![set(temp("%2"), int(34))], is_zero()), ["no"]);
-        assert_eq!(shortened(vec![set(local("r"), int(3))], not(local("r"))), ["no"]);
+        assert_eq!(
+            shortened(vec![set(local("r"), int(3))], not(local("r"))),
+            ["no"]
+        );
     }
 
     #[test]
     fn an_undecided_test_stays() {
         let both = ["no", "yes"];
-        assert_eq!(shortened(vec![set(temp("%2"), param("p"))], temp("%2")), both);
+        assert_eq!(
+            shortened(vec![set(temp("%2"), param("p"))], temp("%2")),
+            both
+        );
         assert_eq!(shortened(vec![set(local("a"), int(1))], local("b")), both);
         // A call may change a local through a pointer to it.
         let call_after = vec![set(local("r"), int(0)), call(None, "yes", vec![])];
-        assert_eq!(shortened(call_after, local("r")), ["no", "yes", "yes", "yes"]);
+        assert_eq!(
+            shortened(call_after, local("r")),
+            ["no", "yes", "yes", "yes"]
+        );
         let store_after = vec![set(local("r"), int(0)), set(deref(param("p")), int(1))];
         assert_eq!(shortened(store_after, local("r")), both);
         // Signs make order comparisons of negative numbers uncertain.
-        assert_eq!(shortened(vec![set(temp("%2"), int(-1))], bin("<", temp("%2"), int(0))), both);
+        assert_eq!(
+            shortened(vec![set(temp("%2"), int(-1))], bin("<", temp("%2"), int(0))),
+            both
+        );
     }
 }
