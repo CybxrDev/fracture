@@ -24,6 +24,7 @@ A family is one file in `src/families/`, plus its `mod` line and one line in `al
 | Which pointers does this really dereference? | `expr::dereferenced` |
 | What type is it? | `program.type_of(f, expr)` |
 | Can control come back or skip this block? | `program.call_returns(at)` for one call (it also knows fatal signals), `program.may_return`, `program.avoidable` |
+| Which library calls open, need or close a handle? | `FnModel::handles`, with `allocates` and `frees` |
 | Which programs is this function part of? | `program.programs(f)`; `Target::programs` for a call |
 | Which integers can this expression be? | `consts::eval` and `consts::edge`; `program.call_results(at)` for a call |
 

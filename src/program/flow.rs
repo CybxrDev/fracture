@@ -565,7 +565,7 @@ fn through_block<A: Analysis>(
 }
 
 /// Position of each block in reverse postorder.
-fn reverse_postorder(f: &Function) -> Vec<u32> {
+pub fn reverse_postorder(f: &Function) -> Vec<u32> {
     let n = f.blocks.len();
     let mut post = vec![];
     let mut seen = vec![false; n];

@@ -3,6 +3,7 @@
 
 mod lifetime;
 mod nullness;
+mod object_state;
 mod signal_context;
 mod return_domain;
 mod shared_state;
@@ -30,6 +31,7 @@ pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
         Box::new(return_domain::ReturnDomain),
         Box::new(trust_boundary::TrustBoundary),
         Box::new(shared_state::SharedState),
+        Box::new(object_state::ObjectState),
     ]
 }
 

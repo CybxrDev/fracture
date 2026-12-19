@@ -13,6 +13,7 @@ const SHIPPED: &[(&str, &str)] = &[
     ("memory.toml", include_str!("../../models/memory.toml")),
     ("strings.toml", include_str!("../../models/strings.toml")),
     ("io.toml", include_str!("../../models/io.toml")),
+    ("handles.toml", include_str!("../../models/handles.toml")),
     ("process.toml", include_str!("../../models/process.toml")),
     (
         "concurrency.toml",
@@ -43,6 +44,10 @@ pub struct FnModel {
     pub nonnull: Vec<u32>,
     pub allocates: Vec<Allocates>,
     pub frees: Vec<Frees>,
+    /// Handles this function opens, needs open, or closes, beyond what
+    /// `allocates` and `frees` say. An integer argument is the handle itself;
+    /// a pointer argument points to it.
+    pub handles: Vec<HandleOp>,
     pub noreturn: bool,
     /// Sends the signal in this argument to the caller itself.
     pub raises: Option<u32>,
@@ -114,6 +119,24 @@ pub struct Frees {
     /// Frees what the object holds, not the object itself, like `regfree`.
     #[serde(default)]
     pub contents: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandleOp {
+    pub arg: u32,
+    /// As in [`Allocates`].
+    pub kind: String,
+    pub op: HandleAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandleAction {
+    Open,
+    /// Only works while it is open.
+    Use,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -349,6 +372,7 @@ macro_rules! each_field {
         $list!($a.nonnull, $b.nonnull);
         $list!($a.allocates, $b.allocates);
         $list!($a.frees, $b.frees);
+        $list!($a.handles, $b.handles);
         $list!($a.signal_hazards, $b.signal_hazards);
         $list!($a.sources, $b.sources);
         $list!($a.sinks, $b.sinks);

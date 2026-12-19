@@ -1,0 +1,53 @@
+# Handles with a life cycle: which calls need them open. Opening and closing
+# is in the other files where `allocates` and `frees` describe it. Pointers
+# such as `FILE *` are not listed: using one after it was closed is use of
+# freed memory.
+
+[[fn]]
+names = ["read", "readv", "pread", "pread64", "preadv", "recv", "recvfrom", "recvmsg", "recvmmsg", "write", "writev", "pwrite", "send", "sendto", "sendmsg", "bind", "connect", "listen", "accept", "accept4", "shutdown", "setsockopt", "getsockopt", "getsockname", "getpeername", "fsync", "fdatasync", "ftruncate", "fstat", "fchmod", "fchown", "fchdir", "futimens", "lseek", "ioctl", "flock", "tcgetattr", "tcsetattr", "fdopen", "fdopendir", "dup", "dup2", "dup3", "dprintf"]
+handles = [{ arg = 0, kind = "fd", op = "use" }]
+
+# The second descriptor is closed if it was open, and open afterwards.
+[[fn]]
+names = ["dup2", "dup3"]
+handles = [{ arg = 1, kind = "fd", op = "open" }]
+
+[[fn]]
+names = ["mmap", "mmap64"]
+handles = [{ arg = 4, kind = "fd", op = "use" }]
+
+[[fn]]
+names = ["regexec"]
+handles = [{ arg = 0, kind = "regex", op = "use" }]
+
+[[fn]]
+names = ["pthread_mutex_init", "pthread_rwlock_init", "pthread_cond_init", "pthread_spin_init", "pthread_attr_init", "pthread_mutexattr_init", "sem_init"]
+handles = [{ arg = 0, kind = "lock", op = "open" }]
+
+[[fn]]
+names = ["pthread_mutex_destroy", "pthread_rwlock_destroy", "pthread_cond_destroy", "pthread_spin_destroy", "pthread_attr_destroy", "pthread_mutexattr_destroy", "sem_destroy"]
+handles = [{ arg = 0, kind = "lock", op = "close" }]
+
+[[fn]]
+names = ["pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_timedlock", "pthread_mutex_unlock", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock", "pthread_rwlock_unlock", "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast", "pthread_spin_lock", "pthread_spin_unlock", "pthread_attr_setdetachstate", "pthread_attr_setstacksize", "pthread_mutexattr_settype", "sem_wait", "sem_post"]
+handles = [{ arg = 0, kind = "lock", op = "use" }]
+
+[[fn]]
+names = ["tcgetattr"]
+handles = [{ arg = 1, kind = "terminal settings", op = "open" }]
+
+[[fn]]
+names = ["tcsetattr"]
+handles = [{ arg = 2, kind = "terminal settings", op = "use" }]
+
+[[fn]]
+names = ["sigemptyset", "sigfillset"]
+handles = [{ arg = 0, kind = "signal set", op = "open" }]
+
+[[fn]]
+names = ["sigaddset", "sigdelset", "sigismember"]
+handles = [{ arg = 0, kind = "signal set", op = "use" }]
+
+[[fn]]
+names = ["sigprocmask", "pthread_sigmask"]
+handles = [{ arg = 1, kind = "signal set", op = "use" }, { arg = 2, kind = "signal set", op = "open" }]
