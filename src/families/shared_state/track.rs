@@ -132,7 +132,9 @@ impl State {
             if !h.may_be_held() {
                 continue;
             }
-            let other = self.aliases.locations(&p).into_iter().find(|q| !through(q));
+            // A loop that prepends to a list would find a longer name each round.
+            let mut names = self.aliases.locations(&p).into_iter();
+            let other = names.find(|q| !through(q) && !too_far(q));
             let to = other.unwrap_or(Place {
                 root: lost(),
                 path: p.path,
@@ -273,6 +275,17 @@ pub struct Facts {
     pub takes: Vec<(Point, Place)>,
     /// Locks taken and released here.
     pub paired: BTreeSet<Place>,
+}
+
+/// Whether a lock is too remote to tell callers about, or to ask them about: many pointers away, or
+/// reached by following the same link twice. Recursion over linked objects
+/// would otherwise name one more lock per round (`o->next->next->lock`), and
+/// every caller would inherit them all.
+pub(super) fn too_far(l: &Place) -> bool {
+    const POINTERS: usize = 4;
+    let pointers = l.path.iter().filter(|p| **p == Proj::Deref).count();
+    let fields = || l.path.iter().filter(|p| matches!(p, Proj::Field { .. }));
+    pointers > POINTERS || fields().enumerate().any(|(i, p)| fields().skip(i + 1).any(|q| p == q))
 }
 
 pub struct Tracker<'a> {
@@ -453,6 +466,9 @@ impl<'a> Tracker<'a> {
 
     /// A lock or object as callers would name it.
     fn exportable(&self, l: &Place, handle: Option<&Place>) -> Option<Place> {
+        if too_far(l) {
+            return None;
+        }
         match &l.root {
             Root::Global(_) => Some(l.clone()),
             Root::Param(n) if !self.moved.contains(&**n) => {
@@ -1090,4 +1106,36 @@ impl Tracker<'_> {
 /// Locks held for certain.
 pub fn held(locks: &Locks) -> BTreeMap<&Place, &Hold> {
     locks.iter().filter(|(_, h)| h.is_held()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::*;
+
+    /// `while (more) { n = get(); lock(&n->lock); n->next = o->head; o->head = n; }`
+    /// Each round puts the locks held one link further down the list.
+    #[test]
+    fn locks_on_a_growing_list_settle() {
+        let of = |v: Expr, f: &str| arrow(v, "node", f);
+        let list = func("fill", void())
+            .param("o", ptr())
+            .param("more", int_ty())
+            .local("n", ptr())
+            .body(vec![while_(
+                param("more"),
+                vec![
+                    call(Some(local("n")), "get", vec![]),
+                    call(None, "pthread_mutex_lock", vec![addr(of(local("n"), "lock"))]),
+                    set(of(local("n"), "next"), of(param("o"), "head")),
+                    set(of(param("o"), "head"), local("n")),
+                ],
+            )]);
+        let program = Program::new([unit("/p/a.c").with(list)], Models::shipped());
+        let names = Names::new(&program);
+        let done = summarize(&program, |_, _| Summary::default());
+        let f = program.functions().next().unwrap().0;
+        let flow = Flow::run(&program, f, &Tracker::new(&program, &done, &names, f));
+        assert!(flow.converged);
+    }
 }

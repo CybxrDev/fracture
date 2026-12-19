@@ -21,6 +21,7 @@ pub mod models;
 pub mod place;
 pub mod programs;
 pub mod ranges;
+mod shortcut;
 pub mod summary;
 
 pub use callgraph::{CallGraph, CallSite, FnRef, Reach, Registration, Target, Via};
@@ -450,12 +451,13 @@ impl Linker {
             file: unit.file,
             diagnostics: unit.diagnostics,
         });
-        for f in unit.functions {
+        for mut f in unit.functions {
             let key = (f.id.clone(), f.loc.file.clone());
             match self.seen.get(&key) {
                 Some(i) => self.units_of[*i].push(idx),
                 None => {
                     self.seen.insert(key, self.functions.len());
+                    shortcut::apply(&mut f);
                     self.functions.push(f);
                     self.units_of.push(vec![idx]);
                 }

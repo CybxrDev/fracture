@@ -4,7 +4,7 @@ use super::basics::{certain, leads_to};
 use super::locks::*;
 use super::track::*;
 use crate::program::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -20,6 +20,8 @@ const MIN_SHARE: f64 = 0.6;
 /// from an object: beyond this only names are kept.
 const MAX_OFFERED: usize = 16;
 const MAX_PATH: usize = 8;
+/// How many callers up to look for a lock. Longer chains explain nothing.
+const MAX_CALLERS: usize = 24;
 
 /// A lock as seen from the object it protects.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -148,6 +150,8 @@ pub struct Rules<'a> {
     /// signals, such as a semaphore that counts items.
     paired: HashSet<Arc<str>>,
     answers: RefCell<HashMap<(FnIdx, Need), Rc<Answer>>>,
+    /// How many callers up the current question is.
+    depth: Cell<usize>,
     certain: RefCell<HashMap<(FnIdx, u32, BTreeSet<u32>), bool>>,
 }
 
@@ -198,6 +202,7 @@ impl<'a> Rules<'a> {
             offered: HashMap::new(),
             paired,
             answers: RefCell::default(),
+            depth: Cell::default(),
             certain: RefCell::default(),
         };
         out.offer();
@@ -569,11 +574,19 @@ impl<'a> Rules<'a> {
         if let Some(a) = self.answers.borrow().get(&key) {
             return a.clone();
         }
+        if self.depth.get() >= MAX_CALLERS {
+            return Rc::new(Answer {
+                unclear: true,
+                ..Answer::default()
+            });
+        }
         // Recursive calls add nothing.
         self.answers
             .borrow_mut()
             .insert(key.clone(), Rc::new(Answer::default()));
+        self.depth.set(self.depth.get() + 1);
         let answer = Rc::new(self.ask_callers(f, need));
+        self.depth.set(self.depth.get() - 1);
         self.answers.borrow_mut().insert(key, answer.clone());
         answer
     }
@@ -637,6 +650,9 @@ impl<'a> Rules<'a> {
                         (Some(o), Some((Proj::Deref, rest))) => {
                             let mut q = o.clone();
                             q.path.extend_from_slice(rest);
+                            if too_far(&q) {
+                                return unclear();
+                            }
                             Lock::At(q)
                         }
                         _ => return unclear(),
