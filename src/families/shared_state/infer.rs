@@ -389,6 +389,14 @@ impl<'a> Rules<'a> {
         rule.missed = missed.len();
         let functions: BTreeSet<FnIdx> = held.iter().map(|(h, ..)| *h).collect();
         let share = rule.count as f64 / (rule.count + rule.missed).max(1) as f64;
+        // Callers of a helper may hold a lock that has nothing to do with what
+        // the helper touches. A lock in some other object needs functions that
+        // take it and use the data themselves.
+        let own_use = held.iter().filter(|(h, user, _)| h == user);
+        let users: BTreeSet<FnIdx> = own_use.map(|(h, ..)| *h).collect();
+        if matches!(rule.lock, Shape::Named(_)) && users.len() < MIN_FUNCTIONS {
+            return None;
+        }
         (written
             && rule.count >= MIN_HELD
             && functions.len() >= MIN_FUNCTIONS
