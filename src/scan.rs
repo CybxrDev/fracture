@@ -15,6 +15,9 @@ pub struct ScanResult {
     pub version: u32,
     /// Directory that file names inside function ids are relative to.
     pub root: String,
+    /// The families that ran.
+    #[serde(default)]
+    pub families: Vec<Family>,
     pub units: Vec<UnitReport>,
     /// Source files that could not be analysed at all.
     pub failed: Vec<FailedFile>,
@@ -41,15 +44,18 @@ pub struct UnitReport {
 /// Runs the given families, or all if `only` is empty.
 pub fn analyze(program: &Program, only: &[Family]) -> ScanResult {
     let mut store = Store::default();
+    let mut ran = vec![];
     for f in families::all() {
         if only.is_empty() || only.contains(&f.family()) {
             f.run(program, &mut store);
+            ran.push(f.family());
         }
     }
     let (assumptions, guarantees, findings) = store.finish();
     ScanResult {
         version: RESULT_VERSION,
         root: program.root.clone(),
+        families: ran,
         units: program
             .units
             .iter()

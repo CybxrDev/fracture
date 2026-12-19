@@ -11,6 +11,7 @@ pub mod frontend;
 pub mod ir;
 pub mod link;
 pub mod program;
+pub mod report;
 pub mod scan;
 #[doc(hidden)]
 pub mod testkit;

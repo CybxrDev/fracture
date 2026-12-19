@@ -125,6 +125,11 @@ fn check(label: &str, case: &Path, family: Family) -> Vec<String> {
         if !want.contains(&place) {
             problems.push(format!("{label}: unexpected at {place}: {}", f.title));
         }
+        // What every report has to say about a finding.
+        let answers = [&a.statement, &a.holder, &f.violator, &f.why];
+        if answers.iter().any(|s| s.is_empty()) || a.loc.line == 0 || f.path.is_empty() {
+            problems.push(format!("{label}: incomplete at {place}: {}", f.title));
+        }
         got.insert(place);
     }
     for missing in want.difference(&got) {

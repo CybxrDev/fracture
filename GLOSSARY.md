@@ -41,6 +41,10 @@ _Avoid_: bug, violation, defect
 A reported **Mismatch**, with the path connecting both sides, a reason it matters, a confidence and a **Classification**.
 _Avoid_: alert, warning, issue
 
+**Group**:
+**Findings** with one cause, reported as one entry: the best is shown and the others are counted.
+_Avoid_: cluster, duplicate
+
 **Classification**:
 One of potential issue, strong candidate, or verified vulnerability. Static analysis alone can never reach verified.
 

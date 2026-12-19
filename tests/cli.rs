@@ -54,15 +54,53 @@ fn listing_shows_both_sides() {
     let dir = project("listing");
     let out = fracture(&dir, &["scan", "."]);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        text.contains("`user` assumes `get` does not return NULL (/p/a.c:"),
-        "{text}"
-    );
-    assert!(text.contains("guaranteed: `get` may return NULL"), "{text}");
-    assert!(
-        text.contains("1 findings; 2 functions in 1 files"),
-        "{text}"
-    );
+    for part in [
+        "`user` assumes `get` does not return NULL",
+        "`user` at /p/a.c:",
+        "`get` may return NULL",
+        "1 findings in 1 groups; 2 functions in 1 files",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+}
+
+#[test]
+fn filters_narrow_the_output_and_not_the_saved_scan() {
+    let dir = project("filters");
+    let full: ScanResult = {
+        let out = fracture(&dir, &["scan", "--json", "a.fir.json"]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let cases: [(&[&str], usize); 6] = [
+        (&["--focus", "user"], 1),
+        (&["--focus", "elsewhere"], 0),
+        (&["--min-confidence", "0.01"], 1),
+        (&["--min-confidence", "1"], 0),
+        (&["--family", "nullness"], 1),
+        (&["--limit", "1"], 1),
+    ];
+    for (args, want) in cases {
+        let out = fracture(&dir, &[&["scan", "--json", "a.fir.json"], args].concat());
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let shown: ScanResult = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(shown.findings.len(), want, "{args:?}");
+        let saved = ScanResult::load(&dir).unwrap();
+        for r in [&shown, &saved].iter().filter(|r| !r.findings.is_empty()) {
+            let (a, b) = (&r.findings[0], &full.findings[0]);
+            assert_eq!((&a.id, a.confidence), (&b.id, b.confidence), "{args:?}");
+        }
+        assert_eq!(saved.findings.len(), 1, "{args:?}");
+    }
+}
+
+#[test]
+fn a_scan_can_fail_on_findings() {
+    let dir = project("fail");
+    let code = |args: &[&str]| fracture(&dir, args).status.code();
+    assert_eq!(code(&["scan", "."]), Some(0));
+    assert_eq!(code(&["scan", "--fail-on", "potential", "."]), Some(1));
+    assert_eq!(code(&["scan", "--fail-on", "verified", "."]), Some(0));
+    assert_eq!(code(&["scan", "--min-confidence", "2", "."]), Some(2));
 }
 
 #[test]

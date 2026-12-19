@@ -1,0 +1,79 @@
+//! Source excerpts, read from the files as they are on disk now.
+
+use crate::ir::Loc;
+use std::collections::HashMap;
+use std::time::SystemTime;
+
+/// Longer lines are cut: generated code can hold a whole file in one.
+const WIDTH: usize = 160;
+
+pub struct Sources {
+    scanned: SystemTime,
+    files: HashMap<String, Result<Vec<String>, &'static str>>,
+}
+
+impl Sources {
+    /// Files changed after `scanned` are not quoted: their line numbers may
+    /// no longer fit.
+    pub fn new(scanned: SystemTime) -> Sources {
+        Sources {
+            scanned,
+            files: HashMap::new(),
+        }
+    }
+
+    /// The line at `loc`, marked, with `around` lines on each side; or one
+    /// line saying why there is none.
+    pub fn excerpt(&mut self, loc: &Loc, around: usize) -> Vec<String> {
+        let scanned = self.scanned;
+        let file = self
+            .files
+            .entry(loc.file.clone())
+            .or_insert_with(|| read(&loc.file, scanned));
+        let lines = match file {
+            Ok(lines) => lines,
+            Err(why) => return vec![format!("({why})")],
+        };
+        let at = loc.line as usize;
+        if at == 0 || at > lines.len() {
+            return vec!["(no such line in the file)".into()];
+        }
+        let first = at.saturating_sub(around).max(1);
+        let last = (at + around).min(lines.len());
+        (first..=last)
+            .map(|n| {
+                let mark = if n == at { '>' } else { ' ' };
+                format!("{mark} {n:>5} | {}", lines[n - 1])
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+}
+
+fn read(file: &str, scanned: SystemTime) -> Result<Vec<String>, &'static str> {
+    let missing = |_| "source file cannot be read";
+    let changed = std::fs::metadata(file).and_then(|m| m.modified());
+    if changed.map_err(missing)? > scanned {
+        return Err("source file changed after the scan");
+    }
+    let bytes = std::fs::read(file).map_err(missing)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.lines().map(clean).collect())
+}
+
+/// Analysed code is not trusted: its control characters must not reach the
+/// reader's terminal.
+fn clean(line: &str) -> String {
+    let mut out: String = line
+        .replace('\t', "    ")
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(WIDTH + 1)
+        .collect();
+    if out.chars().count() > WIDTH {
+        out.pop();
+        out.push_str("...");
+    }
+    out
+}
