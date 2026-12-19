@@ -114,16 +114,26 @@ def prepare(archive, name, pin):
     return f"{name}: prepared"
 
 
-def scan(name):
+def snapshot():
+    """Scan with a copy of the engine, so that a rebuild cannot change it halfway."""
+    copy = WORK / "engine" / "fracture"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.unlink(missing_ok=True)
+    shutil.copy2(FRACTURE, copy)
+    head = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return copy, head
+
+
+def scan(name, engine, commit):
     tree, out = WORK / "build" / name, WORK / "results" / name
     if not (tree / ".bench-ready").exists():
         return f"{name}: not prepared"
     out.mkdir(parents=True, exist_ok=True)
     start = time.time()
     with open(out / "scan.json", "wb") as stdout, open(out / "scan.log", "wb") as stderr:
-        code = subprocess.run([FRACTURE, "scan", tree, "--json"], cwd=out, stdout=stdout, stderr=stderr).returncode
+        code = subprocess.run([engine, "scan", tree, "--json"], cwd=out, stdout=stdout, stderr=stderr).returncode
     seconds = time.time() - start
-    (out / "meta.json").write_text(json.dumps({"exit": code, "seconds": round(seconds, 1)}))
+    (out / "meta.json").write_text(json.dumps({"exit": code, "seconds": round(seconds, 1), "commit": commit}))
     return f"{name}: exit {code}, {seconds:.0f} s"
 
 
@@ -197,8 +207,9 @@ def main():
     os.environ.setdefault("FRACTURE_CLANG", str(ROOT / "build/frontend/fracture-clang"))
     # Two CVEs can share a release: handle each release once.
     jobs = {name: (archive, name, pin) for t in targets for _, archive, name, pin in releases(t)}
+    engine = snapshot() if args.action == "scan" else None
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
-        work = [pool.submit(prepare, *j) if args.action == "prepare" else pool.submit(scan, j[1]) for j in jobs.values()]
+        work = [pool.submit(scan, name, *engine) if engine else pool.submit(prepare, *job) for name, job in jobs.items()]
         for done in concurrent.futures.as_completed(work):
             print(done.result(), flush=True)
 

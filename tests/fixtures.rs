@@ -10,6 +10,8 @@ use fracture::scan::ScanResult;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 fn sorted(dir: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -71,44 +73,62 @@ fn fixtures() {
     }
     let only = std::env::var("FRACTURE_FIXTURES").unwrap_or_default();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut problems = vec![];
-    let mut ran = 0;
+    let mut cases = vec![];
     for dir in sorted(&root) {
-        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
-        let family: Family = name.parse().unwrap();
+        let family: Family = dir.file_name().unwrap().to_str().unwrap().parse().unwrap();
         for case in sorted(&dir) {
-            let label = format!("{name}/{}", case.file_stem().unwrap().to_string_lossy());
-            if !label.starts_with(&only) {
-                continue;
-            }
-            ran += 1;
-            let files = if case.is_dir() {
-                sorted(&case)
-            } else {
-                vec![case.clone()]
-            };
-            let want: BTreeSet<String> =
-                files.iter().flat_map(|f| expectations(f, family)).collect();
-            let result = scan(&case, family);
-            for u in &result.units {
-                if !u.diagnostics.is_empty() {
-                    problems.push(format!("{label}: does not compile: {}", u.diagnostics[0]));
-                }
-            }
-            let mut got = BTreeSet::new();
-            for f in &result.findings {
-                let a = result.assumption(&f.assumption).unwrap();
-                let place = at(Path::new(&a.loc.file), a.loc.line);
-                if !want.contains(&place) {
-                    problems.push(format!("{label}: unexpected at {place}: {}", f.title));
-                }
-                got.insert(place);
-            }
-            for missing in want.difference(&got) {
-                problems.push(format!("{label}: nothing reported at {missing}"));
+            let label = format!("{}/{}", family.name(), case.file_stem().unwrap().to_string_lossy());
+            if label.starts_with(&only) {
+                cases.push((label, case, family));
             }
         }
     }
-    assert!(ran > 0, "no fixture matches `{only}`");
+    assert!(!cases.is_empty(), "no fixture matches `{only}`");
+    // Cases are independent: a few workers share the list. Each scan runs its own frontend, so
+    // more workers would strain a small machine.
+    let next = AtomicUsize::new(0);
+    let problems = Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while let Some((label, case, family)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let found = check(label, case, *family);
+                    problems.lock().unwrap().extend(found);
+                }
+            });
+        }
+    });
+    let mut problems = problems.into_inner().unwrap();
+    problems.sort();
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// Scans one case and lists every difference from its expectations.
+fn check(label: &str, case: &Path, family: Family) -> Vec<String> {
+    let mut problems = vec![];
+    let files = if case.is_dir() {
+        sorted(case)
+    } else {
+        vec![case.to_path_buf()]
+    };
+    let want: BTreeSet<String> = files.iter().flat_map(|f| expectations(f, family)).collect();
+    let result = scan(case, family);
+    for u in &result.units {
+        if !u.diagnostics.is_empty() {
+            problems.push(format!("{label}: does not compile: {}", u.diagnostics[0]));
+        }
+    }
+    let mut got = BTreeSet::new();
+    for f in &result.findings {
+        let a = result.assumption(&f.assumption).unwrap();
+        let place = at(Path::new(&a.loc.file), a.loc.line);
+        if !want.contains(&place) {
+            problems.push(format!("{label}: unexpected at {place}: {}", f.title));
+        }
+        got.insert(place);
+    }
+    for missing in want.difference(&got) {
+        problems.push(format!("{label}: nothing reported at {missing}"));
+    }
+    problems
 }
