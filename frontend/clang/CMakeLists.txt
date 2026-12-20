@@ -16,7 +16,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(fracture-clang
-  fir.cpp simplify.cpp context.cpp lower.cpp unit.cpp toolchain.cpp main.cpp)
+  fir.cpp simplify.cpp context.cpp lower.cpp unit.cpp toolchain.cpp reuse.cpp main.cpp)
 
 target_include_directories(fracture-clang SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFS NATIVE_COMMAND "${LLVM_DEFINITIONS}")

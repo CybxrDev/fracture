@@ -76,6 +76,10 @@ struct ScanArgs {
     /// Extra model file describing library or project functions.
     #[arg(long, value_name = "FILE")]
     model: Vec<PathBuf>,
+    /// Compile this many files and run this many families at the same time.
+    /// More is faster and needs more memory; the result is the same.
+    #[arg(short, long, value_name = "N", default_value = "2", value_parser = clap::value_parser!(u8).range(1..))]
+    jobs: u8,
     #[command(flatten)]
     view: ViewArgs,
     /// Compiler flags for C files given directly.
@@ -177,8 +181,9 @@ fn run_scan(args: ScanArgs) -> Result<ExitCode, String> {
         let db = dir.join(capture::DATABASE);
         eprintln!("fracture: using {}", db.display());
     }
-    let loaded = frontend::load(&inputs, Path::new(".fracture/fir"), models)?;
-    let mut result = scan::analyze(&loaded.program, &args.view.family);
+    let jobs = args.jobs.into();
+    let loaded = frontend::load(&inputs, Path::new(".fracture/fir"), models, jobs)?;
+    let mut result = scan::analyze_with(&loaded.program, &args.view.family, jobs);
     result.failed = loaded.failed;
     verify::apply(&mut result, Path::new("."))?;
     let saved = result.save(Path::new("."))?;

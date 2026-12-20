@@ -285,7 +285,10 @@ pub(super) fn too_far(l: &Place) -> bool {
     const POINTERS: usize = 4;
     let pointers = l.path.iter().filter(|p| **p == Proj::Deref).count();
     let fields = || l.path.iter().filter(|p| matches!(p, Proj::Field { .. }));
-    pointers > POINTERS || fields().enumerate().any(|(i, p)| fields().skip(i + 1).any(|q| p == q))
+    pointers > POINTERS
+        || fields()
+            .enumerate()
+            .any(|(i, p)| fields().skip(i + 1).any(|q| p == q))
 }
 
 pub struct Tracker<'a> {
@@ -1126,7 +1129,11 @@ mod tests {
                 param("more"),
                 vec![
                     call(Some(local("n")), "get", vec![]),
-                    call(None, "pthread_mutex_lock", vec![addr(of(local("n"), "lock"))]),
+                    call(
+                        None,
+                        "pthread_mutex_lock",
+                        vec![addr(of(local("n"), "lock"))],
+                    ),
                     set(of(local("n"), "next"), of(param("o"), "head")),
                     set(of(param("o"), "head"), local("n")),
                 ],

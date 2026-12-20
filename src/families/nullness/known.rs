@@ -32,7 +32,9 @@ pub fn content_was_tested(program: &Program, call: Point, target: &FnRef) -> boo
     let func = program.func(call.func);
     places.iter().all(|p| {
         (0..func.blocks.len() as u32).any(|b| {
-            b != call.block && tests_content(&func.blocks[b as usize], p) && unavoidable(func, b, call.block)
+            b != call.block
+                && tests_content(&func.blocks[b as usize], p)
+                && unavoidable(func, b, call.block)
         })
     })
 }
@@ -56,7 +58,9 @@ pub fn index_was_tested(program: &Program, call: Point, target: &FnRef) -> bool 
         })
     };
     c.args.iter().any(|a| {
-        let is_int = program.type_of(call.func, a).is_some_and(|t| t.kind == TyKind::Int);
+        let is_int = program
+            .type_of(call.func, a)
+            .is_some_and(|t| t.kind == TyKind::Int);
         is_int && Place::of(strip_casts(a)).is_some_and(|p| tested(&p))
     })
 }
@@ -133,7 +137,10 @@ fn points_into(program: &Program, f: &FnRef) -> Option<u32> {
 /// Whether the block branches on something read through `p`, or on what a
 /// function says about it. Testing the pointer itself does not count.
 fn tests_content(b: &Block, p: &Place) -> bool {
-    let is_test = matches!(b.term.kind, TermKind::Branch { .. } | TermKind::Switch { .. });
+    let is_test = matches!(
+        b.term.kind,
+        TermKind::Branch { .. } | TermKind::Switch { .. }
+    );
     let Some(cond) = term_expr(&b.term).filter(|_| is_test) else {
         return false;
     };

@@ -1124,7 +1124,9 @@ impl Collector<'_> {
                             }
                         }
                     }
-                    let given = args.iter().map(|a| all_values(&self.values.eval(at, a, st)));
+                    let given = args
+                        .iter()
+                        .map(|a| all_values(&self.values.eval(at, a, st)));
                     let given = given.collect();
                     let u = self.uses.entry((at.block, at.stmt)).or_default();
                     u.args = given;

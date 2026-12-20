@@ -13,6 +13,8 @@ fracture-clang --out DIR FILE... -- CLANG_FLAGS    # explicit flags
 
 It writes `DIR/<file name>.<hash of path and command>.fir.json` for each, prints one `path<TAB>output` line per unit, and exits non-zero only if no unit could be produced. Compiler errors go in `diagnostics`; everything that still parsed is emitted.
 
+With `--reuse`, a file already in `DIR` is kept if everything it was made from is unchanged, and is printed like a new one. Next to it, `<output>.inputs` has a key on its first line, which covers the frontend program, the Clang version, the final compiler arguments and the environment variables Clang reads. Each further line is a hash of the content read from a path, or `present` or `missing` for a path that was only looked for. `fracture scan` always uses this. The values of `__DATE__` and `__TIME__` are those of the run that made the file.
+
 ## Rules
 
 1. **Control flow is explicit.** Lower from `clang::CFG`. `&&`, `||` and `?:` become branches. When their value is used, a `temp` is assigned on each side and read after the join.

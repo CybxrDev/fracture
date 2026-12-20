@@ -6,7 +6,8 @@ use crate::link::{self, normalize, Link};
 use crate::program::{Linker, Models, Program, Recipe};
 use crate::scan::FailedFile;
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,8 +15,6 @@ use std::sync::Mutex;
 
 /// Files handed to one frontend process.
 const BATCH: usize = 16;
-/// Each process can need hundreds of megabytes.
-const MAX_PROCESSES: usize = 2;
 
 /// What to scan, sorted out from the command line.
 #[derive(Debug, Default, PartialEq)]
@@ -190,17 +189,19 @@ pub struct Loaded {
     pub failed: Vec<FailedFile>,
 }
 
-/// Runs the frontend where needed, writing FIR to `fir_dir`, and links all
-/// units.
-pub fn load(inputs: &Inputs, fir_dir: &Path, models: Models) -> Result<Loaded, String> {
+/// Runs the frontend, up to `jobs` processes at a time, and links all units.
+/// FIR is kept in `fir_dir`; the frontend makes again only what has changed.
+/// Afterwards the directory holds the units of this scan and no others.
+pub fn load(
+    inputs: &Inputs,
+    fir_dir: &Path,
+    models: Models,
+    jobs: usize,
+) -> Result<Loaded, String> {
     let mut files = inputs.fir.clone();
     let mut failed = vec![];
     if !inputs.sources.is_empty() || !inputs.databases.is_empty() {
         let frontend = locate()?;
-        if fir_dir.exists() {
-            std::fs::remove_dir_all(fir_dir)
-                .map_err(|e| format!("cannot clear {}: {e}", fir_dir.display()))?;
-        }
         std::fs::create_dir_all(fir_dir)
             .map_err(|e| format!("cannot create {}: {e}", fir_dir.display()))?;
         for (dir, sources) in &inputs.databases {
@@ -211,6 +212,7 @@ pub fn load(inputs: &Inputs, fir_dir: &Path, models: Models) -> Result<Loaded, S
                 &frontend,
                 fir_dir,
                 sources,
+                jobs,
                 &args,
                 &|_| {},
                 &mut files,
@@ -224,11 +226,13 @@ pub fn load(inputs: &Inputs, fir_dir: &Path, models: Models) -> Result<Loaded, S
             &frontend,
             fir_dir,
             &inputs.sources,
+            jobs,
             &|_| {},
             &flags,
             &mut files,
             &mut failed,
         )?;
+        prune(fir_dir, &files)?;
     }
     if files.is_empty() {
         let failed: Vec<String> = failed
@@ -253,6 +257,23 @@ pub fn load(inputs: &Inputs, fir_dir: &Path, models: Models) -> Result<Loaded, S
     })
 }
 
+/// Removes what earlier scans left in `dir`, except the FIR in `files` and the
+/// lists of what it was made from.
+fn prune(dir: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let keep: HashSet<&OsStr> = files.iter().filter_map(|f| f.file_name()).collect();
+    let error = |e| format!("cannot clean {}: {e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(error)?.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        let fir = text.strip_suffix(".inputs").unwrap_or(&text);
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if is_file && !keep.contains(OsStr::new(fir)) {
+            std::fs::remove_file(entry.path()).map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_unit(path: &Path) -> Result<Unit, String> {
     let text = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let unit: Unit =
@@ -271,10 +292,12 @@ type Args<'a> = &'a (dyn Fn(&mut Command) + Sync);
 
 /// Runs the frontend over `sources` in batches. Files missing from a batch's
 /// output are tried once more alone, so one crash costs one file.
+#[allow(clippy::too_many_arguments)]
 fn run_all(
     frontend: &Path,
     out: &Path,
     sources: &[PathBuf],
+    jobs: usize,
     before: Args,
     after: Args,
     files: &mut Vec<PathBuf>,
@@ -284,7 +307,7 @@ fn run_all(
     // Returns (source, FIR) pairs and why there might be fewer than asked for.
     let run = |batch: &[PathBuf]| -> Result<(Done, String), String> {
         let mut c = Command::new(frontend);
-        c.arg("--out").arg(out);
+        c.arg("--reuse").arg("--out").arg(out);
         before(&mut c);
         c.args(batch);
         after(&mut c);
@@ -337,7 +360,7 @@ fn run_all(
         Ok((done.into_iter().map(|(_, fir)| fir).collect(), lost))
     };
     std::thread::scope(|s| {
-        for _ in 0..MAX_PROCESSES.min(batches.len()) {
+        for _ in 0..jobs.min(batches.len()) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(batch) = batches.get(i) else { break };

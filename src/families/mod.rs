@@ -4,9 +4,9 @@
 mod lifetime;
 mod nullness;
 mod object_state;
-mod signal_context;
 mod return_domain;
 mod shared_state;
+mod signal_context;
 mod trust_boundary;
 
 use crate::contract::*;
@@ -113,6 +113,40 @@ impl Store {
             .filter(|a| a.id == id)
     }
 
+    /// Adds everything from a store that another family filled. Ids hash the
+    /// family, so they do not clash.
+    pub fn append(&mut self, other: Store) {
+        let (a, g, f) = (
+            self.assumptions.len(),
+            self.guarantees.len(),
+            self.findings.len(),
+        );
+        self.index.extend(
+            other
+                .assumptions
+                .iter()
+                .zip(a..)
+                .map(|(x, i)| (x.id.clone(), i)),
+        );
+        self.index.extend(
+            other
+                .guarantees
+                .iter()
+                .zip(g..)
+                .map(|(x, i)| (x.id.clone(), i)),
+        );
+        self.index.extend(
+            other
+                .findings
+                .iter()
+                .zip(f..)
+                .map(|(x, i)| (x.id.clone(), i)),
+        );
+        self.assumptions.extend(other.assumptions);
+        self.guarantees.extend(other.guarantees);
+        self.findings.extend(other.findings);
+    }
+
     /// Everything collected; findings by descending confidence.
     pub fn finish(mut self) -> (Vec<Assumption>, Vec<Guarantee>, Vec<Finding>) {
         self.findings.sort_by(|a, b| {
@@ -126,7 +160,10 @@ impl Store {
         self.findings.retain(|f| {
             let a = &assumptions[index[&f.assumption]];
             let path: Vec<_> = f.path.iter().map(|e| (&e.func, &e.loc)).collect();
-            seen.insert(format!("{} {:?} {:?} {path:?}", f.title, a.subject, a.predicate))
+            seen.insert(format!(
+                "{} {:?} {:?} {path:?}",
+                f.title, a.subject, a.predicate
+            ))
         });
         (self.assumptions, self.guarantees, self.findings)
     }

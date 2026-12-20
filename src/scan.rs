@@ -6,6 +6,8 @@ use crate::program::Program;
 use crate::verify;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const RESULT_VERSION: u32 = 1;
 
@@ -42,15 +44,46 @@ pub struct UnitReport {
     pub diagnostics: Vec<String>,
 }
 
+/// Stack of a thread that runs families, which recurse over expressions and
+/// calls. The default of 2 MB is less than a main thread has.
+const STACK: usize = 64 << 20;
+
 /// Runs the given families, or all if `only` is empty.
 pub fn analyze(program: &Program, only: &[Family]) -> ScanResult {
-    let mut store = Store::default();
-    let mut ran = vec![];
-    for f in families::all() {
-        if only.is_empty() || only.contains(&f.family()) {
-            f.run(program, &mut store);
-            ran.push(f.family());
+    analyze_with(program, only, 1)
+}
+
+/// The same with up to `jobs` families at a time. The result does not depend
+/// on `jobs`; peak memory does.
+pub fn analyze_with(program: &Program, only: &[Family], jobs: usize) -> ScanResult {
+    let ran: Vec<Family> = families::all()
+        .iter()
+        .map(|f| f.family())
+        .filter(|f| only.is_empty() || only.contains(f))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let stores: Vec<Mutex<Store>> = ran.iter().map(|_| Mutex::default()).collect();
+    let work = || {
+        // Made per thread because a family need not be shareable.
+        let families = families::all();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(family) = ran.get(i) else { break };
+            let family = families.iter().find(|f| f.family() == *family);
+            let mut store = Store::default();
+            family.expect("listed above").run(program, &mut store);
+            *stores[i].lock().expect("no panics hold the lock") = store;
         }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..jobs.clamp(1, ran.len().max(1)) {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            thread.spawn_scoped(s, work).expect("can start a thread");
+        }
+    });
+    let mut store = Store::default();
+    for s in stores {
+        store.append(s.into_inner().expect("threads are done"));
     }
     let (assumptions, guarantees, mut findings) = store.finish();
     verify::mark_code(program, &assumptions, &guarantees, &mut findings);

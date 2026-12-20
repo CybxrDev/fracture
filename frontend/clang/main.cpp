@@ -1,4 +1,5 @@
 // fracture-clang: C source to FIR. Usage is documented in docs/fir.md.
+#include "reuse.h"
 #include "toolchain.h"
 #include "unit.h"
 #include "clang/Basic/Diagnostic.h"
@@ -14,11 +15,13 @@ using namespace clang::tooling;
 namespace {
 
 const char *Usage =
-    "usage: fracture-clang --out DIR -p BUILD_DIR FILE...\n"
-    "       fracture-clang --out DIR FILE... -- CLANG_FLAGS\n"
+    "usage: fracture-clang --out DIR [--reuse] -p BUILD_DIR FILE...\n"
+    "       fracture-clang --out DIR [--reuse] FILE... -- CLANG_FLAGS\n"
     "\n"
     "Writes one FIR file per compiled source and prints `path<TAB>output` for each.\n"
-    "With -p and no FILE, every file in compile_commands.json is processed.\n";
+    "With -p and no FILE, every file in compile_commands.json is processed.\n"
+    "With --reuse, FIR already in DIR is kept if everything it was made from is\n"
+    "unchanged. `<output>.inputs` lists that.\n";
 
 /// A database holding the single command being run.
 class OneCommand : public CompilationDatabase {
@@ -83,7 +86,7 @@ int main(int argc, const char **argv) {
   llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
   std::string out, buildDir;
   std::vector<std::string> files, flags;
-  bool explicitFlags = false;
+  bool explicitFlags = false, reuse = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--") {
@@ -93,6 +96,8 @@ int main(int argc, const char **argv) {
     }
     if ((a == "--out" || a == "-p") && i + 1 < argc) {
       (a == "-p" ? buildDir : out) = argv[++i];
+    } else if (a == "--reuse") {
+      reuse = true;
     } else if (a == "-h" || a == "--help") {
       llvm::outs() << Usage;
       return 0;
@@ -128,16 +133,36 @@ int main(int argc, const char **argv) {
   }
 
   ArgumentsAdjuster toolchain = toolchainArguments();
+  const std::string frontend = reuse ? frontendKey() : "";
+  Reuse earlier;
   unsigned written = 0;
   for (const std::string &file : files) {
     std::string path = getAbsolutePath(file);
     std::vector<CompileCommand> commands = db->getCompileCommands(path);
     if (commands.empty()) llvm::errs() << "fracture-clang: no compile command for " << path << "\n";
     for (const CompileCommand &command : commands) {
+      llvm::SmallString<256> target(out);
+      llvm::sys::path::append(target, outputName(path, command));
+      const std::string output = target.str().str();
+      std::string key;
+      if (reuse && !frontend.empty()) {
+        std::vector<std::string> parts = toolchain(command.CommandLine, path);
+        parts.insert(parts.end(), {frontend, command.Directory, path});
+        key = hashOf(parts);
+        if (earlier.fresh(output, key)) {
+          llvm::outs() << path << "\t" << output << "\n";
+          llvm::outs().flush();
+          ++written;
+          continue;
+        }
+      }
       fir::Unit unit;
+      Inputs inputs;
       ErrorCollector errors(unit.diagnostics);
       OneCommand one(command);
-      ClangTool tool(one, {path});
+      auto disk = llvm::vfs::getRealFileSystem();
+      if (reuse) disk = recording(disk, inputs);
+      ClangTool tool(one, {path}, std::make_shared<clang::PCHContainerOperations>(), disk);
       tool.setPrintErrorMessage(false);
       tool.appendArgumentsAdjuster(toolchain);
       tool.setDiagnosticConsumer(&errors);
@@ -148,10 +173,10 @@ int main(int argc, const char **argv) {
         llvm::errs() << "fracture-clang: no unit for " << path << "\n";
         continue;
       }
-      llvm::SmallString<256> target(out);
-      llvm::sys::path::append(target, outputName(path, command));
-      if (!writeUnit(unit, target.str().str())) continue;
-      llvm::outs() << path << "\t" << target << "\n";
+      Reuse::forget(output);
+      if (!writeUnit(unit, output)) continue;
+      if (reuse) Reuse::remember(output, key, inputs);
+      llvm::outs() << path << "\t" << output << "\n";
       llvm::outs().flush();
       ++written;
     }

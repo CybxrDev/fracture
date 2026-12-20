@@ -528,11 +528,17 @@ impl<'a> Nulls<'a> {
 
     /// Whether `e` is an integer parameter.
     fn is_size(&self, f: FnIdx, e: &Expr) -> bool {
-        let Expr::Var { scope: Scope::Param, name } = strip_casts(e) else {
+        let Expr::Var {
+            scope: Scope::Param,
+            name,
+        } = strip_casts(e)
+        else {
             return false;
         };
         let params = &self.program.func(f).params;
-        params.iter().any(|p| p.name == *name && p.ty.kind == TyKind::Int)
+        params
+            .iter()
+            .any(|p| p.name == *name && p.ty.kind == TyKind::Int)
     }
 
     fn summarize(&self, f: FnIdx) -> Summary {
@@ -775,7 +781,10 @@ impl Analysis for Nulls<'_> {
             return true;
         };
         let f = edge.from.func;
-        if self.is_size(f, e) && !allowed.is_empty() && allowed.is_subset(&Ranges::new([(i64::MIN, 0)])) {
+        if self.is_size(f, e)
+            && !allowed.is_empty()
+            && allowed.is_subset(&Ranges::new([(i64::MIN, 0)]))
+        {
             st.blame(Cause::NoSize);
             return true;
         }
