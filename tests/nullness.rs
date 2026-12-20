@@ -74,3 +74,39 @@ fn a_macro_that_repeats_its_argument_gives_one_finding() {
                void put(struct buf *b, int v) { PUT(buf_ptr(b), v); }";
     check("macro", put, true);
 }
+
+#[test]
+fn a_null_for_a_size_of_nothing_is_not_an_ordinary_one() {
+    let get = |test: &str| {
+        format!(
+            "void *(*real)(int); void *get(int n) {{ if ({test}) return NULL; return real(n); }}
+             void fill(int n) {{ char *p = get(n + 1); p[0] = 'x'; }}"
+        )
+    };
+    check("no_size", &get("n <= 0"), false);
+    check("too_much", &get("n > 4096"), true);
+    check("not_the_size", &get("rand() == 0"), true);
+}
+
+#[test]
+fn checking_the_last_of_several_requests_counts() {
+    let pool = "struct pool { int left; int bad; char *mem; };
+        char *take(struct pool *p) { if (p->left == 0) { p->bad = 1; return NULL; } p->left--; return p->mem++; }";
+    let both = |test: &str, second: &str| {
+        format!("{pool} int use(struct pool *p, struct pool *q) {{ char *a = take(p); char *b = take({second}); if (!{test}) return 0; return *a + *b; }}")
+    };
+    check("last_checked", &both("b", "p"), false);
+    check("other_pool", &both("b", "q"), true);
+    let late = format!("{pool} int use(struct pool *p) {{ char *a = take(p); int n = *a; char *b = take(p); if (!b) return 0; return n + *b; }}");
+    check("checked_too_late", &late, true);
+}
+
+#[test]
+fn an_index_just_tested_is_not_strong() {
+    let get = "static struct entry all[9]; struct entry *get(struct buf *b, int i) {
+        if (i < 0 || i >= (int)b->len) return NULL; return &all[i]; }";
+    let tested = format!("{get} int value(struct buf *b, int i) {{ if (i == -1) return 0; return get(b, i)->value; }}");
+    check("index_tested", &tested, false);
+    let untested = format!("{get} int value(struct buf *b, int i, int j) {{ if (j == -1) return 0; return get(b, i)->value; }}");
+    check("index_untested", &untested, true);
+}

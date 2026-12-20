@@ -37,6 +37,69 @@ pub fn content_was_tested(program: &Program, call: Point, target: &FnRef) -> boo
     })
 }
 
+/// Whether an integer passed to `target`, such as an index, was tested on the
+/// way to `call`. The function then has no reason to refuse it.
+pub fn index_was_tested(program: &Program, call: Point, target: &FnRef) -> bool {
+    let Some(c) = program.call(call).filter(|_| target.def().is_some()) else {
+        return false;
+    };
+    let func = program.func(call.func);
+    let tested = |p: &Place| {
+        (0..func.blocks.len() as u32).any(|b| {
+            let term = &func.blocks[b as usize].term;
+            let is_test = matches!(term.kind, TermKind::Branch { .. } | TermKind::Switch { .. });
+            let mut named = false;
+            if let Some(cond) = term_expr(term).filter(|_| is_test && b != call.block) {
+                walk(cond, &mut |e| named |= Place::of(e).as_ref() == Some(p));
+            }
+            named && unavoidable(func, b, call.block)
+        })
+    };
+    c.args.iter().any(|a| {
+        let is_int = program.type_of(call.func, a).is_some_and(|t| t.kind == TyKind::Int);
+        is_int && Place::of(strip_casts(a)).is_some_and(|p| tested(&p))
+    })
+}
+
+/// Whether the same function is called again with the same arguments, one of
+/// them an object, and that result is checked before `used`. Objects that hand
+/// things out often keep failing once they have failed, so that checking the
+/// last result is enough.
+pub fn repeated_and_checked(
+    program: &Program,
+    call: Point,
+    used: Point,
+    target: &FnRef,
+    checked: &BTreeSet<Point>,
+) -> bool {
+    let Some(c) = program.call(call).filter(|_| target.def().is_some()) else {
+        return false;
+    };
+    let pointer = |e: &Expr| {
+        let ty = program.type_of(call.func, e);
+        Place::of(strip_casts(e)).is_some() && ty.is_some_and(|t| t.kind == TyKind::Ptr)
+    };
+    if !c.args.iter().any(pointer) {
+        return false;
+    }
+    let func = program.func(call.func);
+    program.calls().callers(target).iter().any(|again| {
+        if again.func != call.func || *again == call || !checked.contains(again) {
+            return false;
+        }
+        if program.call(*again).is_none_or(|a| a.args != c.args) {
+            return false;
+        }
+        if again.block == call.block {
+            // The test comes at the end of the block.
+            return again.stmt > call.stmt && used.block != call.block;
+        }
+        successors(&func.blocks[call.block as usize].term.kind)
+            .into_iter()
+            .all(|from| from == again.block || between(func, from, again.block, used.block))
+    })
+}
+
 /// The argument the result of `f` points into.
 fn points_into(program: &Program, f: &FnRef) -> Option<u32> {
     let Some(g) = f.def() else {
@@ -106,8 +169,13 @@ fn tests_content(b: &Block, p: &Place) -> bool {
 
 /// Whether every way to block `to` goes through block `by`.
 fn unavoidable(f: &Function, by: u32, to: u32) -> bool {
+    between(f, f.entry, by, to)
+}
+
+/// Whether every way from block `from` to block `to` goes through `by`.
+fn between(f: &Function, from: u32, by: u32, to: u32) -> bool {
     let mut seen = BTreeSet::from([by]);
-    let mut todo = vec![f.entry];
+    let mut todo = vec![from];
     while let Some(b) = todo.pop() {
         if b == to {
             return false;

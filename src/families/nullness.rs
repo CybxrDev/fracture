@@ -60,6 +60,9 @@ enum Cause {
     OutOfMemory,
     /// This parameter was NULL: the caller's own doing.
     NullParam(u32),
+    /// An integer parameter was zero or negative, as in an allocator that
+    /// refuses to allocate nothing.
+    NoSize,
 }
 
 #[derive(Clone)]
@@ -98,6 +101,19 @@ impl Domain for State {
         self.vals.kill(var);
         self.ints.kill(var);
         self.aliases.kill(var);
+    }
+}
+
+impl State {
+    /// From here on the path is a failure path, for this reason.
+    fn blame(&mut self, cause: Cause) {
+        self.cause = Some(cause);
+        // `ret = NULL` before the failure is returned because of it.
+        for v in self.vals.values_mut() {
+            for s in v.iter_mut().filter(|s| **s == Src::Null(None)) {
+                *s = Src::Null(Some(cause));
+            }
+        }
     }
 }
 
@@ -510,6 +526,15 @@ impl<'a> Nulls<'a> {
         }
     }
 
+    /// Whether `e` is an integer parameter.
+    fn is_size(&self, f: FnIdx, e: &Expr) -> bool {
+        let Expr::Var { scope: Scope::Param, name } = strip_casts(e) else {
+            return false;
+        };
+        let params = &self.program.func(f).params;
+        params.iter().any(|p| p.name == *name && p.ty.kind == TyKind::Int)
+    }
+
     fn summarize(&self, f: FnIdx) -> Summary {
         let func = self.program.func(f);
         let mut out = Summary {
@@ -586,6 +611,7 @@ impl<'a> Nulls<'a> {
         match s {
             Src::NonNull => {}
             Src::Null(Some(Cause::OutOfMemory)) => null(out, NullKind::Allocation, None, 1.0),
+            Src::Null(Some(Cause::NoSize)) => null(out, NullKind::Extreme, None, 1.0),
             Src::Null(None) => null(out, NullKind::Ordinary, None, 1.0),
             Src::NullOther => null(out, NullKind::Ordinary, None, 0.9),
             // Depends on what the caller passed.
@@ -749,6 +775,10 @@ impl Analysis for Nulls<'_> {
             return true;
         };
         let f = edge.from.func;
+        if self.is_size(f, e) && !allowed.is_empty() && allowed.is_subset(&Ranges::new([(i64::MIN, 0)])) {
+            st.blame(Cause::NoSize);
+            return true;
+        }
         let (may_be_null, only_null) = (allowed.contains(0), allowed == Ranges::single(0));
         if may_be_null && !only_null {
             return true;
@@ -802,14 +832,8 @@ impl Analysis for Nulls<'_> {
             }
             _ => None,
         };
-        if cause.is_some() {
-            st.cause = cause;
-            // `ret = NULL` before the failure is returned because of it.
-            for v in st.vals.values_mut() {
-                for s in v.iter_mut().filter(|s| **s == Src::Null(None)) {
-                    *s = Src::Null(cause);
-                }
-            }
+        if let Some(cause) = cause {
+            st.blame(cause);
         }
         true
     }
@@ -850,7 +874,7 @@ impl FamilyAnalysis for Nullness {
 struct Candidate {
     finding: Finding,
     /// The call that returned the value, and the target blamed.
-    provider: Option<(Point, FnRef)>,
+    provider: Option<(Point, Point, FnRef)>,
 }
 
 /// A parameter of a function, by index.
@@ -1057,7 +1081,7 @@ impl<'a> Matcher<'a, '_> {
 
             let when = match kind {
                 NullKind::Allocation => " when memory runs out",
-                NullKind::Extreme => " for extreme input",
+                NullKind::Extreme => " for extreme or empty input",
                 _ => "",
             };
             let (title, why) = match to_param {
@@ -1098,19 +1122,22 @@ impl<'a> Matcher<'a, '_> {
             finding.path = path;
             let name = match kind {
                 NullKind::Allocation => "NULL only when memory runs out",
-                NullKind::Extreme => "NULL only for extreme input",
+                NullKind::Extreme => "NULL only for extreme or empty input",
                 _ => "NULL on ordinary paths",
             };
             finding.factor(name, kind_factor(kind));
             if known::content_was_tested(program, call, &t.func) {
                 finding.factor("the data it points into was tested before", 0.7);
             }
+            if known::index_was_tested(program, call, &t.func) {
+                finding.factor("the number passed was tested before", 0.7);
+            }
             let certainty = t.confidence * way.map_or(1.0, |w| w.confidence);
             let need = need.zip(to_param).map(|(n, (t, ..))| (&**n, t));
             self.common_factors(&mut finding, certainty, need, mixed, hops);
             self.found.push(Candidate {
                 finding,
-                provider: Some((call, t.func.clone())),
+                provider: Some((call, at, t.func.clone())),
             });
         }
     }
@@ -1318,7 +1345,7 @@ impl<'a> Matcher<'a, '_> {
             provider,
         } in self.found
         {
-            if let Some((call, f)) = provider {
+            if let Some((call, at, f)) = provider {
                 let (mut total, mut checked) = (0, 0);
                 for c in calls.callers(&f).iter().filter(|c| **c != call) {
                     total += 1;
@@ -1331,6 +1358,9 @@ impl<'a> Matcher<'a, '_> {
                 };
                 let name = format!("{checked} of {total} other callers check for NULL");
                 finding.factor(name, value);
+                if known::repeated_and_checked(self.nulls.program, call, at, &f, &tested) {
+                    finding.factor("a later call for the same object is checked", 0.6);
+                }
             }
             self.store.report(finding);
         }
