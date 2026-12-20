@@ -3,6 +3,7 @@
 use crate::capture;
 use crate::contract::{Classification, Family};
 use crate::frontend::{self, Inputs};
+use crate::graph::{self, Graph};
 use crate::program::Models;
 use crate::report::{self, Filter, Format, Report};
 use crate::scan::{self, ScanResult};
@@ -28,11 +29,37 @@ enum Cmd {
     Scan(ScanArgs),
     /// Show the findings of the last scan in this directory again.
     Report(ReportArgs),
+    /// Export the assumption graph of the last scan in this directory, or
+    /// follow one assumption through it.
+    Graph(GraphArgs),
     /// Run a build and record how it compiles each C file, for `scan`.
     Capture(CaptureArgs),
     /// Run a reproduction, and mark a finding verified if a sanitizer reports
     /// the same problem in the same place.
     Verify(VerifyArgs),
+}
+
+#[derive(clap::Args)]
+struct GraphArgs {
+    /// Only what is near this function, file, or id of a finding, assumption
+    /// or guarantee.
+    #[arg(long, value_name = "NAME")]
+    around: Option<String>,
+    /// How many steps away still counts as near.
+    #[arg(long, value_name = "N", default_value = "2", requires = "around")]
+    depth: usize,
+    #[arg(long, value_enum, default_value = "json")]
+    format: GraphFormat,
+    /// Print, as text, the chain from this assumption, or the one behind this
+    /// finding, to its guarantees and findings.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["around", "format"])]
+    trace: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GraphFormat {
+    Json,
+    Dot,
 }
 
 #[derive(clap::Args)]
@@ -155,6 +182,7 @@ pub fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Cmd::Scan(args) => run_scan(args),
         Cmd::Report(args) => run_report(args),
+        Cmd::Graph(args) => run_graph(args),
         Cmd::Capture(args) => capture::run(&args.out, &args.build),
         Cmd::Verify(args) => run_verify(args),
     };
@@ -195,6 +223,38 @@ fn run_report(args: ReportArgs) -> Result<ExitCode, String> {
     let mut result = ScanResult::load(Path::new("."))?;
     verify::apply(&mut result, Path::new("."))?;
     show(&result, &args.view, args.finding.as_deref())
+}
+
+fn run_graph(args: GraphArgs) -> Result<ExitCode, String> {
+    let result = ScanResult::load(Path::new("."))?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let written = if let Some(id) = &args.trace {
+        graph::trace(&result, id, &mut out)
+            .ok_or_else(|| format!("the last scan has no assumption or finding `{id}`"))?
+    } else {
+        let mut graph = Graph::new(&result);
+        if let Some(name) = &args.around {
+            graph = graph
+                .around(name, args.depth)
+                .ok_or_else(|| format!("nothing in the graph is called `{name}`"))?;
+        }
+        match args.format {
+            GraphFormat::Dot => graph.dot(&mut out),
+            GraphFormat::Json => serde_json::to_writer_pretty(&mut out, &graph)
+                .map_err(std::io::Error::from)
+                .and_then(|()| writeln!(out)),
+        }
+    };
+    finish_output(written.and_then(|()| out.flush()))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The reader may close the pipe early, e.g. `| head`.
+fn finish_output(written: std::io::Result<()>) -> Result<(), String> {
+    match written {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        r => r.map_err(|e| format!("cannot write output: {e}")),
+    }
 }
 
 /// Exit code 1 means that the finding was not verified.
@@ -240,11 +300,9 @@ fn show(result: &ScanResult, view: &ViewArgs, finding: Option<&str>) -> Result<E
         let markdown = format == Format::Markdown;
         report::render(&mut out, &report, markdown, finding.is_some(), scanned)
     };
-    match written.and_then(|()| out.flush()) {
-        // The reader closed the pipe early, e.g. `| head`.
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
-        r => r.map_err(|e| format!("cannot write output: {e}"))?,
-    }
-    let fail = view.fail_on.is_some_and(|c| report.strongest >= Some(c.into()));
+    finish_output(written.and_then(|()| out.flush()))?;
+    let fail = view
+        .fail_on
+        .is_some_and(|c| report.strongest >= Some(c.into()));
     Ok(ExitCode::from(u8::from(fail)))
 }

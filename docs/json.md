@@ -93,3 +93,27 @@ A predicate says what `is` the case:
 | 2 | The command failed, or its arguments are wrong |
 
 Files that could not be analysed do not change the exit code. They are in `failed`.
+
+## The graph
+
+`fracture graph` prints the assumption graph of the last scan in the directory, as JSON or with `--format dot` for Graphviz. A whole project is too large to look at: `--around NAME` keeps what is within `--depth` steps (default 2) of a function, a file, or the id of a finding, assumption or guarantee. `--trace ID` prints text instead: an assumption, what is guaranteed about it, and the steps of its findings.
+
+`nodes` have `id`, `kind`, `label` and, where they apply, `family`, `status`, `confidence` and `loc`. `edges` have `from`, `to` and `kind`.
+
+| Node | What it is |
+| --- | --- |
+| `component` | A source file, or `libraries` for functions only known from a model |
+| `function` | A function that holds, provides or takes part in something |
+| `object` | What an assumption or guarantee is about |
+| `assumption`, `guarantee`, `finding` | As above, with the same id |
+
+| Edge | From, to |
+| --- | --- |
+| `contains` | Component to function, function to object |
+| `assumes`, `provides` | Function to its assumption or guarantee |
+| `about` | Assumption or guarantee to object |
+| `satisfies` | Guarantee to an assumption that holds |
+| `informs` | Guarantee to an assumption that is mismatched or unknown |
+| `violates`, `blames` | Finding to the assumption, and to the function that breaks it |
+| `depends_on` | Function to function, component to component: relies on what the other guarantees. Not every call |
+| `flows_to` | Function to function: consecutive steps on the path of a finding |
