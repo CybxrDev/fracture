@@ -12,6 +12,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+/// A call through a pointer that may run more functions than this is followed
+/// into some of them only.
+const MAX_TARGETS: usize = 32;
+
 /// A source, together with the function it belongs to if it is a parameter.
 pub type Node = (Option<FnIdx>, Src);
 
@@ -58,8 +62,17 @@ pub struct Shared {
     pub links: BTreeMap<(Node, Node, Point), Link>,
     pub checks: BTreeMap<(Point, u32), Check>,
     pub origins: BTreeMap<Src, Origin>,
-    /// Statements that put an integer together from bytes.
-    pub decoded: BTreeSet<Point>,
+    /// Integers put together from bytes, with the statement that does it and
+    /// how sure it is that this is where they come from.
+    pub decoded: BTreeMap<Src, (Point, f64)>,
+    /// Results that are not always decoded.
+    mixed: BTreeSet<Src>,
+    /// Results that say how much a call put into a buffer.
+    counts: BTreeSet<Src>,
+    /// What the names a function gives to its own intermediate values stand
+    /// for. A caller sees through them, so that a helper does not pass what
+    /// one caller gave it on to all others.
+    names: BTreeMap<Src, Val>,
     /// Untrusted content a function writes through its parameters.
     outs: BTreeMap<(FnIdx, u32), Val>,
     /// Parameters a function writes through at all.
@@ -80,6 +93,31 @@ pub struct Taint<'a> {
     pub program: &'a Program,
     pub summaries: &'a Summaries<Summary>,
     pub shared: &'a RefCell<Shared>,
+    /// See [`State::built`].
+    pub built: Arc<HashSet<String>>,
+}
+
+/// The structures that hold pointers, directly or in one of their parts.
+pub fn built(program: &Program) -> Arc<HashSet<String>> {
+    fn within(p: &Program, ty: &Ty, depth: u32) -> bool {
+        match ty.kind {
+            TyKind::Ptr => true,
+            TyKind::Array => ty.elem.as_ref().is_some_and(|e| within(p, e, depth)),
+            TyKind::Record => {
+                let r = ty.record.as_ref().and_then(|r| p.record(r));
+                let mut fields = r.iter().flat_map(|r| &r.fields);
+                depth < 6 && fields.any(|f| within(p, &f.ty, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    let mut out = HashSet::new();
+    for r in program.records() {
+        if r.fields.iter().any(|f| within(program, &f.ty, 0)) {
+            out.insert(r.name.clone());
+        }
+    }
+    Arc::new(out)
 }
 
 fn strip_offset(e: &Expr) -> &Expr {
@@ -171,7 +209,7 @@ impl<'a> Taint<'a> {
             let fits = b.lo >= 0 && !b.neg && room.is_some_and(|r| b.hi <= r);
             let link = Link {
                 bounds: b.clone(),
-                trusted: fits || b.checks.iter().any(|c| self.good_check(c, s, near)),
+                trusted: fits || b.check(|c| self.good_check(c, s, near)).is_some(),
                 confidence,
             };
             self.link(to.clone(), node(at.func, s), at, link);
@@ -185,8 +223,13 @@ impl<'a> Taint<'a> {
         let Some(c) = shared.checks.get(&(id.at, id.side)) else {
             return false;
         };
-        if id.wraps || c.callee.is_some() {
+        if id.wraps {
             return false;
+        }
+        if c.callee.is_some() {
+            // It made room in the very object that will hold the number.
+            let same = |p: &Place| near.places.iter().any(|q| q != p && q.is_within(p));
+            return near.stored && c.places.iter().any(same);
         }
         let known = near.size.as_ref();
         let numeric = known.map(|v| v.hull().0).filter(|n| *n > 0);
@@ -234,23 +277,72 @@ impl<'a> Taint<'a> {
         })
     }
 
+    /// Gives `v` a name of its own.
+    fn name(&self, at: Point, name: &Src, v: &Val, confidence: f64) {
+        self.link_all(at, node(at.func, name), v, &Near::default(), confidence);
+        let shared = &mut self.shared.borrow_mut();
+        let known = shared.names.entry(name.clone()).or_default();
+        for (s, b) in v.sources().filter(|(s, _)| *s != name) {
+            known.add(s.clone(), b);
+        }
+    }
+
+    /// Replaces the names a callee made up by what they stand for: its
+    /// parameters, fields, globals, and the places where data enters.
+    fn unfold(&self, v: &Val) -> Val {
+        let shared = self.shared.borrow();
+        let mut out = Val::default();
+        let mut seen: BTreeSet<Src> = BTreeSet::new();
+        let mut todo: Vec<(Src, Bounds)> =
+            v.0.iter().map(|(s, b)| (s.clone(), b.clone())).collect();
+        while let Some((s, b)) = todo.pop() {
+            match shared.names.get(&s) {
+                Some(inner) if !shared.origins.contains_key(&s) => {
+                    if seen.insert(s) {
+                        todo.extend(inner.0.iter().map(|(s, x)| (s.clone(), b.over(x))));
+                    }
+                }
+                _ => {
+                    out.add(s, &b);
+                }
+            }
+        }
+        out
+    }
+
+    /// Where `v` was decoded, if it is nothing but decoded integers.
+    fn decoding(&self, v: &Val) -> Option<(Point, f64)> {
+        let shared = self.shared.borrow();
+        let mut all = v.sources().map(|(s, _)| shared.decoded.get(s).copied());
+        let first = all.next()??;
+        all.all(|d| d.is_some()).then_some(first)
+    }
+
+    fn mark_decoded(&self, name: Src, by: Point, confidence: f64) {
+        let shared = &mut self.shared.borrow_mut();
+        if shared.mixed.contains(&name) {
+            return;
+        }
+        let old = shared.decoded.entry(name).or_insert((by, confidence));
+        old.1 = old.1.max(confidence);
+    }
+
     /// A value read from memory that has no name of its own.
     fn read(&self, at: Point, content: &Val) -> Val {
         if !content.has_sources() {
             return Val::plain(-INF, INF);
         }
-        self.link_all(
-            at,
-            node(at.func, &Src::Read(at)),
-            content,
-            &Near::default(),
-            1.0,
-        );
+        self.name(at, &Src::Read(at), content, 1.0);
         Val::of(Src::Read(at), Bounds::unknown())
     }
 
     fn load(&self, at: Point, e: &Expr, p: &Place, st: &State) -> Abs {
-        let l = st.load(p);
+        let mut l = st.load(p);
+        if l.built {
+            // Unless it was read from outside as a whole.
+            let shared = self.shared.borrow();
+            l.outer.0.retain(|s, _| shared.origins.contains_key(s));
+        }
         let mut a = l.abs;
         if let (Some(s), true) = (st.shared(p), l.outer.has_sources()) {
             for to in [Some(s), st.owner(p)].into_iter().flatten() {
@@ -397,6 +489,21 @@ impl<'a> Taint<'a> {
         );
         let part = decode_step(op, &a, &b);
         let mut val = arithmetic(op, &a.val, &b.val, ty);
+        let mixed = |v: &Val| v.hull().0 != v.hull().1;
+        if op == "^" && ty.is_some_and(|t| t.0 > 8) && mixed(&a.val) && mixed(&b.val) {
+            // Hashing or encryption: nobody means a size or an index by it.
+            val.0.retain(|s, _| *s == Src::Plain);
+            if val.0.is_empty() {
+                let (lo, hi) = ty.map_or((-INF, INF), range_of);
+                val = Val::plain(lo, hi);
+            }
+            return Abs::int(val);
+        }
+        // `m - x % m`, what is missing to the next multiple, is positive.
+        let rest = matches!(strip_casts(r), Expr::Bin { op, r: m, .. } if op == "%" && strip_casts(m) == strip_casts(l));
+        if op == "-" && rest {
+            val = val.each(|b| (b.lo, b.neg) = (0, false));
+        }
         if op == "%" || op == "&" {
             // What it is reduced by limits the result.
             let id = CheckId {
@@ -418,10 +525,10 @@ impl<'a> Taint<'a> {
             let read = Src::Read(at);
             let fresh = !val.sources().any(|(s, _)| *s == read) || val.sources().count() > 1;
             if fresh {
-                self.link_all(at, node(f, &read), &val, &Near::default(), 1.0);
+                self.name(at, &read, &val, 1.0);
             }
             let (lo, hi) = val.hull();
-            self.shared.borrow_mut().decoded.insert(at);
+            self.mark_decoded(read.clone(), at, 1.0);
             val = Val::of(read, Bounds::new(lo, hi));
         }
         Abs {
@@ -448,9 +555,28 @@ impl<'a> Taint<'a> {
             }
             _ => {}
         });
-        c.sources = self.eval(at, e, st).val.0.into_keys().collect();
-        c.sources.remove(&Src::Plain);
+        let limit = self.eval(at, e, st).val;
         c.natural = self.is_pointer(at.func, e);
+        // What limits the limit also limits what is below it.
+        let shared = self.shared.borrow();
+        let passed = |b: &Bounds| -> Vec<&Check> {
+            let sound = b.checks.iter().filter(|c| !c.wraps);
+            sound
+                .filter_map(|c| shared.checks.get(&(c.at, c.side)))
+                .collect()
+        };
+        let natural = |b: &Bounds| passed(b).iter().any(|c| c.natural);
+        c.natural |= limit.has_sources() && limit.sources().all(|(_, b)| natural(b));
+        if limit.0.len() == 1 {
+            for l in limit.sources().flat_map(|(_, b)| passed(b)) {
+                if l.callee.is_none() && l.under.is_empty() {
+                    c.places.extend(l.places.iter().cloned());
+                    c.sizeof |= l.sizeof;
+                }
+            }
+        }
+        c.sources = limit.0.into_keys().collect();
+        c.sources.remove(&Src::Plain);
         c
     }
 
@@ -483,9 +609,11 @@ impl<'a> Taint<'a> {
                 let (Some(to), Some(from)) = (int_type(ty), self.int_ty(f, x)) else {
                     return;
                 };
-                let (min, max) = range_of(from);
                 let (tmin, tmax) = range_of(to);
-                if min >= tmin && max <= tmax {
+                let (min, max) = range_of(from);
+                let now = self.eval(at, x, st).val;
+                let small = now.hull().0 >= tmin && now.hull().1 <= tmax;
+                if small && now.sources().all(|(_, b)| !b.neg) || min >= tmin && max <= tmax {
                     again(x, (lo, hi), check, st);
                 } else if to.0 >= from.0 {
                     // The sign changes: negative values became huge ones, or
@@ -530,6 +658,16 @@ impl<'a> Taint<'a> {
                         again(l, (-INF, INF), check, st);
                         again(r, (-INF, INF), check, st);
                     }
+                    // The upper bits are zero.
+                    ("&", Some(k)) if (lo, hi) == (0, 0) && check.is_some() => {
+                        let k = k as u64;
+                        let low = (1 << k.trailing_zeros().min(63)) - 1;
+                        let top = self.eval(at, l, st).val.hull().1;
+                        let rest = !(k | low) as Num;
+                        if k != 0 && low > 0 && (rest == 0 || top < rest & -rest) {
+                            again(l, (-INF, low as Num), check, st)
+                        }
+                    }
                     ("/", Some(k)) if k > 0 && check.is_some() && hi < INF => {
                         again(l, (-INF, hi * k + k - 1), check, st)
                     }
@@ -546,9 +684,16 @@ impl<'a> Taint<'a> {
                 if self.is_pointer(f, e) {
                     return;
                 }
+                // An unsigned number that passed is really that small, even if
+                // it was negative before.
+                let real = check.is_some_and(|c| !c.wraps)
+                    && self
+                        .int_ty(f, e)
+                        .is_some_and(|t| !t.1 && hi < range_of(t).1);
                 let mut a = self.eval(at, e, st);
                 for (s, b) in a.val.0.iter_mut() {
                     b.meet(lo, hi);
+                    b.neg &= !real;
                     if check.is_some() {
                         b.checks.extend(check);
                         if let Src::Param(i) = s {
@@ -595,7 +740,7 @@ impl<'a> Taint<'a> {
                 let sub = self.eval(at, r, st).val;
                 let unsigned = self.int_ty(f, l).is_some_and(|t| !t.1);
                 if unsigned {
-                    let loose = sub.sources().filter(|(_, b)| b.checks.is_empty());
+                    let loose = sub.sources().filter(|(_, b)| b.unchecked());
                     info.under = loose.map(|(s, _)| s.clone()).collect();
                 }
             }
@@ -632,7 +777,9 @@ impl<'a> Taint<'a> {
                 for (s, b) in limit.val.sources() {
                     let mut b = Bounds {
                         checks: b.checks.clone(),
+                        either: b.either.clone(),
                         limit: b.hi - less,
+                        measured: b.measured,
                         ..Bounds::new(olo.max(0), (b.hi - less).min(ohi).max(0))
                     };
                     b.checks.insert(id);
@@ -760,6 +907,7 @@ impl<'a> Taint<'a> {
         // Fields next to this one: `b->data` for `b->len`.
         let mut near = Near::default();
         if p.field().is_some() {
+            near.stored = true;
             near.places.insert(p.clone());
             near.places.insert(st.aliases.canonical(p));
         }
@@ -797,6 +945,7 @@ impl<'a> Taint<'a> {
                         s.clone(),
                         Bounds {
                             checks: BTreeSet::new(),
+                            either: BTreeSet::new(),
                             ..b.clone()
                         },
                     )
@@ -838,7 +987,7 @@ impl<'a> Taint<'a> {
     /// An integer taken whole out of a byte buffer.
     fn decoded(&self, at: Point, mem: &Val, ty: IntTy) -> Val {
         self.read(at, mem);
-        self.shared.borrow_mut().decoded.insert(at);
+        self.mark_decoded(Src::Read(at), at, 1.0);
         let (lo, hi) = range_of(ty);
         Val::of(Src::Read(at), Bounds::new(lo, hi))
     }
@@ -850,7 +999,7 @@ impl<'a> Taint<'a> {
         let program = self.program;
         let f = at.func;
         let targets: Vec<&Target> = match program.calls().site(at) {
-            Some(s) => s.callees().take(8).collect(),
+            Some(s) => s.callees().take(MAX_TARGETS).collect(),
             None => vec![],
         };
         let abs: Vec<Abs> = args
@@ -876,7 +1025,13 @@ impl<'a> Taint<'a> {
                     let near = self.near(at, &others, st);
                     let pair = Place::of(strip_casts(&args[i as usize]))
                         .is_some_and(|p| near.companions(&BTreeSet::from([p])));
-                    if !pair {
+                    let measured = Place::of(strip_casts(&args[i as usize]));
+                    let measured = measured.and_then(|p| st.measures.get(&p));
+                    let own_length = measured.is_some_and(|s| {
+                        let mut bytes = others.iter().filter(|x| self.holds_bytes(f, x));
+                        bytes.all(|x| Place::of(strip_casts(x)).as_ref() == Some(s))
+                    });
+                    if !pair && !own_length && !self.same_result(&a.val, &near) {
                         let to = (Some(g), Src::Param(i));
                         self.link_all(at, to, &a.val, &near, t.confidence);
                     }
@@ -964,6 +1119,10 @@ impl<'a> Taint<'a> {
                             self.shared.borrow_mut().origins.insert(src.clone(), origin);
                             Val::of(src, Bounds::unknown())
                         };
+                        if s.out.is_some() && !pointer {
+                            let count = Src::Call(at, 0);
+                            self.shared.borrow_mut().counts.insert(count);
+                        }
                         match s.out {
                             None if pointer => ret.mem = leaf(1 << 16),
                             None => ret.val = leaf(1 << 16),
@@ -977,6 +1136,8 @@ impl<'a> Taint<'a> {
                             }
                         }
                     }
+                    // Reading text by a format is not decoding.
+                    let parses = m.sinks.iter().any(|s| s.role == SinkRole::Format);
                     for x in &m.flows {
                         let last = if x.rest {
                             args.len() as u32
@@ -995,7 +1156,10 @@ impl<'a> Taint<'a> {
                                         continue;
                                     };
                                     if let Some((p, ty)) = self.integer_target(f, to) {
-                                        if ty.0 > 8 && self.holds_bytes(f, strip_casts(e)) {
+                                        if ty.0 > 8
+                                            && !parses
+                                            && self.holds_bytes(f, strip_casts(e))
+                                        {
                                             let v = self.decoded(at, &a.mem, ty);
                                             self.store(at, &p, Abs::int(v), st);
                                             continue;
@@ -1005,20 +1169,24 @@ impl<'a> Taint<'a> {
                                     self.store_through(at, to, v, st);
                                 }
                                 None if pointer => {
-                                    ret.mem = a.mem.clone().each(|b| b.checks.clear());
+                                    ret.mem = a.mem.clone().each(|b| {
+                                        b.checks.clear();
+                                        b.either.clear();
+                                    });
                                     ret.origin = a.origin.clone();
                                 }
                                 None if from_memory => {
                                     if a.mem.has_sources() {
-                                        let to = node(f, &Src::Call(at, 0));
-                                        self.link_all(at, to, &a.mem, &Near::default(), 1.0);
+                                        self.name(at, &Src::Call(at, 0), &a.mem, 1.0);
                                     }
                                 }
                                 None => {
                                     ret.val = a.val.clone().each(|b| {
-                                        let limited = b.checks.clone();
-                                        *b = Bounds::new(-INF, INF);
-                                        b.checks = limited;
+                                        *b = Bounds {
+                                            checks: std::mem::take(&mut b.checks),
+                                            either: std::mem::take(&mut b.either),
+                                            ..Bounds::new(-INF, INF)
+                                        }
                                     })
                                 }
                             }
@@ -1058,14 +1226,26 @@ impl<'a> Taint<'a> {
                 FnRef::Def(g) => {
                     let s = self.summaries.get(*g);
                     if let Some(r) = &s.ret {
-                        give(self.instantiate(at, r, &abs, t.confidence));
+                        // A function that also hands out content returns how
+                        // much, wherever it keeps that number.
+                        let getter = !s.outs.iter().any(Val::has_sources);
+                        if !getter && self.is_count(r, s) {
+                            let count = Src::Call(at, 0);
+                            self.shared.borrow_mut().counts.insert(count.clone());
+                            give(Abs {
+                                val: Val::of(count, Bounds::unknown()),
+                                ..Abs::default()
+                            });
+                        } else {
+                            give(self.instantiate(at, r, getter, &abs, t.confidence));
+                        }
                     } else {
                         give(Abs::int(Val::of(Src::Call(at, 0), Bounds::unknown())));
                     }
                     for (v, i) in s.outs.iter().zip(0u32..) {
                         let Some(a) = args.get(i as usize) else { break };
                         if v.has_sources() {
-                            let v = self.name_result(at, i + 1, v, &abs, t.confidence);
+                            let v = self.name_result(at, (i + 1, false), v, &abs, t.confidence);
                             self.store_through(at, a, &v, st);
                         }
                     }
@@ -1076,9 +1256,16 @@ impl<'a> Taint<'a> {
                             continue;
                         }
                         let side = 16 + i;
+                        let others = args.iter().filter(|x| self.is_pointer(f, x));
+                        let objects = others.filter_map(|x| match strip_casts(x) {
+                            Expr::Addr { e } => Place::of(e),
+                            e => Place::of(e),
+                        });
+                        let names = objects.flat_map(|p| [st.aliases.canonical(&p), p]);
                         let c = Check {
                             text: format!("a test inside `{}`", program.func(*g).name),
                             callee: Some(*g),
+                            places: names.collect(),
                             ..Check::default()
                         };
                         self.note_check(at, side, c);
@@ -1113,6 +1300,45 @@ impl<'a> Taint<'a> {
         }
     }
 
+    /// Whether a number and the content of a buffer were handed out by one
+    /// call: the one describes the other.
+    fn same_result(&self, number: &Val, buffer: &Near) -> bool {
+        let calls = |s: &Src| match s {
+            Src::Call(at, n) if *n > 0 => Some(*at),
+            _ => None,
+        };
+        let from: BTreeSet<Point> = buffer.content.iter().filter_map(calls).collect();
+        let shared = self.shared.borrow();
+        let same = |s: &Src| {
+            calls(s).is_some_and(|at| from.contains(&at)) && !shared.decoded.contains_key(s)
+        };
+        let mut all = number
+            .sources()
+            .map(|(s, b)| match (s, shared.names.get(s)) {
+                (Src::Read(_), Some(v)) => v.sources().all(|(s, _)| same(s)),
+                // The length of a string is no answer of the call.
+                _ => !b.measured && same(s),
+            });
+        !from.is_empty() && all.next() == Some(true) && all.all(|same| same)
+    }
+
+    /// Whether a function that hands out content returns how much of it. It
+    /// does if it returns what another such call did, or the length of the
+    /// string it wrote, and never a number found in the content.
+    fn is_count(&self, ret: &Abs, s: &Summary) -> bool {
+        let shared = self.shared.borrow();
+        let written = |i: &u32| s.outs.get(*i as usize).is_some_and(Val::has_sources);
+        let mut count = false;
+        for (s, b) in ret.val.sources() {
+            if shared.decoded.contains_key(s) {
+                return false;
+            }
+            count |= shared.counts.contains(s)
+                || matches!(s, Src::ParamMem(i) if b.measured && written(i));
+        }
+        count
+    }
+
     /// The integer variable `&x` points to.
     fn integer_target(&self, f: FnIdx, e: &Expr) -> Option<(Place, IntTy)> {
         let Expr::Addr { e } = strip_casts(e) else {
@@ -1123,11 +1349,18 @@ impl<'a> Taint<'a> {
 
     /// Gives data produced inside a callee the name of this call, and keeps
     /// what it got from the arguments.
-    fn name_result(&self, at: Point, slot: u32, v: &Val, args: &[Abs], confidence: f64) -> Val {
+    fn name_result(
+        &self,
+        at: Point,
+        (slot, getter): (u32, bool),
+        v: &Val,
+        args: &[Abs],
+        confidence: f64,
+    ) -> Val {
         let mut out = Val::default();
         let mut inner = Val::default();
+        let arg = |i: &u32| args.get(*i as usize);
         for (s, b) in &v.0 {
-            let arg = |i: &u32| args.get(*i as usize);
             let passed = match s {
                 Src::Param(i) => arg(i).map(|a| &a.val),
                 Src::ParamMem(i) => arg(i).map(|a| &a.mem),
@@ -1136,37 +1369,42 @@ impl<'a> Taint<'a> {
                     continue;
                 }
                 // What a getter returns keeps its name.
-                Src::Field(..) | Src::Global(_) | Src::Span if slot == 0 => {
+                Src::Field(..) | Src::Global(_) | Src::Span if getter => {
                     out.add(s.clone(), b);
                     continue;
                 }
                 _ => {
-                    inner.add(s.clone(), b);
+                    let one = Val::of(s.clone(), b.clone());
+                    for (s, b) in self.unfold(&one).0 {
+                        match &s {
+                            Src::Param(i) => inner.join_over(arg(i).map(|a| &a.val), &b),
+                            Src::ParamMem(i) => inner.join_over(arg(i).map(|a| &a.mem), &b),
+                            _ => {
+                                inner.add(s, &b);
+                            }
+                        }
+                    }
                     continue;
                 }
             };
-            for (s, own) in passed.iter().flat_map(|v| &v.0) {
-                let mut new = own.clone();
-                if b.raw {
-                    new.meet(b.lo, b.hi);
-                } else {
-                    (new.lo, new.hi) = (b.lo, b.hi);
-                    (new.raw, new.measured) = (false, false);
-                    new.neg |= b.neg;
-                }
-                new.checks.extend(&b.checks);
-                out.add(s.clone(), &new);
-            }
+            out.join_over(passed, b);
+        }
+        let decoded = self.decoding(v);
+        if decoded.is_some() && inner.0.is_empty() {
+            inner = Val::plain(-INF, INF);
         }
         if !inner.0.is_empty() {
             let name = Src::Call(at, slot);
-            self.link_all(
-                at,
-                node(at.func, &name),
-                &inner,
-                &Near::default(),
-                confidence,
-            );
+            self.name(at, &name, &inner, confidence);
+            match decoded {
+                Some((by, sure)) => self.mark_decoded(name.clone(), by, sure * confidence),
+                None => {
+                    // One of several functions that may run here.
+                    let shared = &mut self.shared.borrow_mut();
+                    shared.decoded.remove(&name);
+                    shared.mixed.insert(name.clone());
+                }
+            }
             let mut b = inner.0.values().next().expect("not empty").clone();
             inner.0.values().for_each(|x| {
                 b.join(x);
@@ -1177,11 +1415,11 @@ impl<'a> Taint<'a> {
         out
     }
 
-    fn instantiate(&self, at: Point, r: &Abs, args: &[Abs], confidence: f64) -> Abs {
+    fn instantiate(&self, at: Point, r: &Abs, getter: bool, args: &[Abs], confidence: f64) -> Abs {
         let content = |v: &Val| {
             let mut out = Val::default();
-            for (s, b) in &v.0 {
-                match s {
+            for (s, b) in self.unfold(v).0 {
+                match &s {
                     Src::ParamMem(i) => {
                         if let Some(a) = args.get(*i as usize) {
                             out.join(&a.mem);
@@ -1193,7 +1431,7 @@ impl<'a> Taint<'a> {
                         }
                     }
                     _ => {
-                        out.add(s.clone(), b);
+                        out.add(s, &b);
                     }
                 }
             }
@@ -1202,7 +1440,7 @@ impl<'a> Taint<'a> {
         let val = if r.val.0.iter().all(|(s, b)| *s == Src::Plain && b.hi >= INF) {
             Val::of(Src::Call(at, 0), Bounds::unknown())
         } else {
-            self.name_result(at, 0, &r.val, args, confidence)
+            self.name_result(at, (0, getter), &r.val, args, confidence)
         };
         let origin = r.mem.0.keys().find_map(|s| match s {
             Src::ParamMem(i) => args.get(*i as usize)?.origin.clone(),
@@ -1214,7 +1452,7 @@ impl<'a> Taint<'a> {
             size: r
                 .size
                 .as_ref()
-                .map(|z| self.name_result(at, 0, z, args, confidence)),
+                .map(|z| self.name_result(at, (0, true), z, args, confidence)),
             origin,
             part: None,
         }
@@ -1301,6 +1539,8 @@ pub struct Near {
     pub from_param: bool,
     /// Where their content comes from.
     pub content: BTreeSet<Src>,
+    /// The number is stored in a field here, not used as a size.
+    pub stored: bool,
 }
 
 impl Near {
@@ -1376,7 +1616,24 @@ pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
                 raw: false,
                 ..x.clone()
             };
-            let own = (x.lo, x.hi);
+            if op == "-" && !left && x.measured {
+                // Less the length of a string that is there.
+                continue;
+            }
+            let mut own = (x.lo, x.hi);
+            // What a negative number became is reduced like any other.
+            let reduced = match op {
+                ">>" | "/" => left && fixed && o.0 > 0,
+                "%" => left,
+                "&" => other.hull().0 >= 0,
+                _ => false,
+            };
+            if reduced && (min == 0 || op == "%") {
+                if n.neg && min == 0 {
+                    own = (min, max);
+                }
+                n.neg = false;
+            }
             n.limit = match op {
                 "+" if x.limit < INF => x.limit + o.1,
                 _ => INF,
@@ -1389,7 +1646,7 @@ pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
             if op == "-" {
                 if !fixed && x.lo >= 0 {
                     // Usually a relation this analysis cannot see holds.
-                    n.lo = if left || !x.checks.is_empty() {
+                    n.lo = if left || !x.unchecked() {
                         0
                     } else {
                         n.lo.min(0)
@@ -1400,7 +1657,7 @@ pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
                 }
             }
             let over = n.hi > max || n.lo < min && op != "-";
-            n.wrapped |= over && matches!(op, "+" | "*") && x.checks.is_empty() && !x.measured;
+            n.wrapped |= over && matches!(op, "+" | "*") && x.unchecked() && !x.measured;
             if n.lo < 0 && min == 0 {
                 n.neg = true;
             }
@@ -1465,6 +1722,7 @@ impl Analysis for Taint<'_> {
             defs: PlaceMap::default(),
             measures: PlaceMap::default(),
             params: params.into(),
+            built: self.built.clone(),
             argv,
         }
     }

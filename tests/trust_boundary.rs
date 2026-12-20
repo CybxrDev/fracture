@@ -135,3 +135,32 @@ fn scanning_twice_gives_the_same_result() {
     let text = |r: ScanResult| serde_json::to_string(&r.findings).unwrap();
     assert_eq!(text(scan("structures.c")), text(scan("structures.c")));
 }
+
+#[test]
+fn a_decoded_length_is_traced_to_where_the_bytes_come_from() {
+    let r = scan("origins.c");
+    let traced = held_by(&r, "answer");
+    let unknown = held_by(&r, "answer_unknown");
+    assert!(has_factor(
+        unknown,
+        "looks like external data, being decoded from bytes"
+    ));
+    assert!(traced.confidence >= unknown.confidence + 0.1, "{traced:?}");
+    assert_eq!(traced.violator, "origins.c::socket_pull");
+    assert!(traced.title.contains("from the network"));
+    let first = &traced.path[0];
+    assert!(first.func.ends_with("socket_pull") && first.note.contains("`recv`"));
+    assert!(traced.path.iter().any(|e| e.func == "fill"));
+}
+
+#[test]
+fn distance_makes_a_finding_less_certain() {
+    // The same steps within one file and across five.
+    let r = scan("distance.c");
+    let (near, far) = (held_by(&r, "near"), held_by(&r, "far"));
+    assert_eq!(near.classification, Classification::StrongCandidate);
+    assert!(far.confidence < near.confidence);
+    let r = scan("distance_files");
+    let across = held_by(&r, "far");
+    assert!(across.confidence < far.confidence - 0.1, "{across:?}");
+}

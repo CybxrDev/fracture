@@ -126,8 +126,10 @@ impl FamilyAnalysis for TrustBoundary {
 
     fn run(&self, program: &Program, store: &mut Store) {
         let shared = RefCell::new(Shared::default());
+        let built = taint::built(program);
         let summaries = summarize::<Summary>(program, |f, done| {
             Taint {
+                built: built.clone(),
                 program,
                 summaries: done,
                 shared: &shared,
@@ -135,6 +137,7 @@ impl FamilyAnalysis for TrustBoundary {
             .summarize(f)
         });
         let taint = Taint {
+            built,
             program,
             summaries: &summaries,
             shared: &shared,
@@ -146,13 +149,34 @@ impl FamilyAnalysis for TrustBoundary {
                 collect(&taint, at, step, st, &mut uses)
             });
         }
-        let reached = trace(&shared.borrow());
+        let reached = trace(program, &shared.borrow());
         let judge = Judge {
             taint: &taint,
             reached: &reached,
         };
+        // The same value used with the same buffer again and again is one
+        // problem: the most certain place is reported.
+        let mut problems: BTreeMap<_, Finding> = BTreeMap::new();
         for u in &uses {
-            judge.settle(u, store);
+            let Some((source, f)) = judge.settle(u, store) else {
+                continue;
+            };
+            let write = matches!(u.kind, Kind::Index { write: true } | Kind::Copy { .. });
+            let key = (u.at.func, source, u.buffer.clone(), f.cwe, write);
+            match problems.get_mut(&key) {
+                Some(best) => {
+                    store.settle(&f.assumption, &f.guarantees, Status::Mismatched);
+                    if f.confidence > best.confidence {
+                        *best = f;
+                    }
+                }
+                None => {
+                    problems.insert(key, f);
+                }
+            }
+        }
+        for f in problems.into_values() {
+            store.report(f);
         }
         for (f, func) in program.functions() {
             if argv::is_main(func) {
@@ -192,7 +216,7 @@ fn collect(t: &Taint, at: Point, step: Step, st: &value::State, uses: &mut Vec<U
         accesses(e, write, &mut |base, idx, write| {
             // Not integers: `p[q - r]` is fine, `argv` has its own rules.
             let val = t.eval(at, idx, st).val;
-            if !val.has_sources() {
+            if !val.has_sources() || whole_table(t, f, base, &val) {
                 return;
             }
             let mut into = t.near(at, &[base], st);
@@ -263,6 +287,22 @@ fn collect(t: &Taint, at: Point, step: Step, st: &value::State, uses: &mut Vec<U
     }
 }
 
+/// Whether an index covers a table exactly, starting a constant distance into
+/// it: `((uint32_t *)((char *)table + 1))[x >> 24]`. FIR does not show casts
+/// between pointers, so the distance may be smaller than an element.
+fn whole_table(t: &Taint, f: FnIdx, base: &Expr, val: &Val) -> bool {
+    let Expr::Bin { op, l, r } = strip_casts(base) else {
+        return false;
+    };
+    let len = t.program.type_of(f, l).and_then(|t| t.len);
+    let (lo, hi) = val.hull();
+    op == "+"
+        && expr::const_int(r).is_some()
+        && lo >= 0
+        && len.is_some_and(|n| hi + 1 == Num::from(n))
+        && val.sources().all(|(_, b)| !b.neg)
+}
+
 /// Calls `f(base, index, written)` for every element really accessed.
 fn accesses<'e>(e: &'e Expr, write: bool, f: &mut dyn FnMut(&'e Expr, &'e Expr, bool)) {
     match e {
@@ -329,7 +369,7 @@ impl Judge<'_> {
 
     /// The first check that suffices for a value from `s` near a buffer.
     fn sufficient(&self, u: &Use, s: &Src, b: &Bounds, near: &Near) -> Option<CheckId> {
-        b.checks.iter().copied().find(|id| {
+        b.check(|id| {
             self.taint.good_check(id, s, near)
                 && !self
                     .check(*id)
@@ -342,7 +382,7 @@ impl Judge<'_> {
     /// Why the bounds of a value from `s` are not enough.
     fn weakness(&self, u: &Use, s: &Src, b: &Bounds, capacity: Option<Num>) -> Reason {
         let mut out = Reason::Missing;
-        for id in &b.checks {
+        for id in b.checks.iter().chain(&b.either) {
             let c = self.check(*id);
             if c.sources.contains(s) && c.constant.is_none() && !id.wraps {
                 // Says only that it is at most itself.
@@ -385,9 +425,16 @@ impl Judge<'_> {
         if b.raw {
             (lo, hi) = (lo.max(r.lo), hi.min(r.hi));
         }
-        let negative = (b.neg || lo < 0) && !(b.raw && r.lo >= 0);
-        let measured = b.measured || b.raw && r.measured;
+        // A sum so large that it overflows is not a negative number read.
+        let small = b.wrapped && r.lo >= 0 && r.hi <= 1 << 24;
+        let negative = (b.neg || lo < 0 && !b.wrapped) && !(b.raw && r.lo >= 0) && !small;
+        let measured = b.measured || r.measured;
         let capacity = u.into.size.as_ref().map(|v| v.hull().0).filter(|n| *n > 0);
+        // A size of at least 1 tells nothing.
+        let sized = u.into.size.as_ref().is_some_and(|v| {
+            let (lo, hi) = v.hull();
+            lo > 0 && hi / 64 <= lo
+        });
         let covers = |n: &Near| n.size.as_ref().is_some_and(|z| z.0.contains_key(s));
 
         match u.kind {
@@ -395,7 +442,7 @@ impl Judge<'_> {
             Kind::Alloc => {
                 if b.wrapped {
                     verdict(Reason::SizeWraps, false, vec![])
-                } else if b.checks.is_empty() && hi >= 1 << 31 && r.kind != "decoded" && !measured {
+                } else if b.unchecked() && hi >= 1 << 31 && !r.decoded && !measured {
                     let weak = ("only exhausts memory", 0.4);
                     verdict(Reason::Missing, false, vec![weak])
                 } else {
@@ -413,7 +460,7 @@ impl Judge<'_> {
                     return Err(Some(c));
                 }
                 let mut factors = vec![];
-                if capacity.is_none() {
+                if !sized {
                     factors.push(("size of the destination unknown", 0.7));
                 }
                 verdict(self.weakness(u, s, b, capacity), false, factors)
@@ -422,7 +469,10 @@ impl Judge<'_> {
                 let good = self.sufficient(u, s, b, &u.into);
                 let fits = capacity.is_some_and(|c| hi < c / u.element);
                 let narrow = capacity.is_none() && lo >= -128 && hi <= 255;
-                if narrow || capacity.is_none() && u.beside {
+                // The end of a string, in all likelihood of this one.
+                let read = matches!(u.kind, Kind::Index { write: false });
+                let narrow = narrow || capacity.is_none() && measured && read;
+                if narrow || self.same_call(u, s, measured) || capacity.is_none() && u.beside {
                     return Err(None);
                 }
                 if fits || good.is_some() || covers(&u.into) {
@@ -430,13 +480,13 @@ impl Judge<'_> {
                         return Err(good.or(b.checks.first().copied()));
                     }
                     let mut factors = vec![];
-                    if b.checks.is_empty() {
+                    if b.unchecked() {
                         factors.push(("limited by its type only", 0.6));
                     }
                     return verdict(Reason::Negative, false, factors);
                 }
                 let mut factors = vec![];
-                if capacity.is_none() {
+                if !sized {
                     factors.push(("size of the array unknown", 0.6));
                 }
                 verdict(self.weakness(u, s, b, capacity), false, factors)
@@ -455,8 +505,10 @@ impl Judge<'_> {
                 let mut factors = vec![];
                 let room = !writes || covers(&u.into) || capacity.is_none() && u.beside;
                 if !room {
-                    if capacity.is_none() {
-                        factors.push(("size of the destination unknown", 0.8));
+                    if !sized {
+                        // Room for a string is usually made by measuring it.
+                        let doubt = if measured { 0.6 } else { 0.8 };
+                        factors.push(("size of the destination unknown", doubt));
                     }
                     return verdict(self.weakness(u, s, b, capacity), false, factors);
                 }
@@ -475,6 +527,18 @@ impl Judge<'_> {
                 verdict(self.weakness(u, s, b, None), true, factors)
             }
         }
+    }
+
+    /// Whether one call filled the buffer and returned the value: it says how
+    /// much it wrote.
+    fn same_call(&self, u: &Use, s: &Src, measured: bool) -> bool {
+        if measured && u.into.content.contains(s) {
+            // The length of the very string in there.
+            return true;
+        }
+        let Src::Call(at, 0) = s else { return false };
+        let filled = |c: &Src| matches!(c, Src::Call(x, n) if x == at && *n > 0);
+        !self.taint.shared.borrow().decoded.contains_key(s) && u.into.content.iter().any(filled)
     }
 
     /// Whether the length was read from the buffer that is now copied.
@@ -501,7 +565,9 @@ impl Judge<'_> {
             .any(|c| seen.contains(&node(u.at.func, c)))
     }
 
-    fn settle(&self, u: &Use, store: &mut Store) {
+    /// Records the assumption behind a use and what meets it. If that is not
+    /// enough, returns where the value came from and the finding.
+    fn settle(&self, u: &Use, store: &mut Store) -> Option<(Node, Finding)> {
         let f = u.at.func;
         let mut worst: Option<Verdict> = None;
         let mut safe: Option<(Node, Option<CheckId>)> = None;
@@ -524,7 +590,7 @@ impl Judge<'_> {
             .map(|w| w.source.clone())
             .or(safe.as_ref().map(|s| s.0.clone()))
         else {
-            return;
+            return None;
         };
         let over_read = worst.as_ref().is_some_and(|w| w.over_read);
         let func = self.program().func(f);
@@ -573,7 +639,7 @@ impl Judge<'_> {
                 guarantees.push(self.bound(id, what, true, store));
             }
             store.settle(&assumption, &guarantees, Status::Satisfied);
-            return;
+            return None;
         };
 
         let mut guarantees = vec![origin];
@@ -690,6 +756,7 @@ impl Judge<'_> {
         finding.factor(
             match reach.kind.as_str() {
                 "decoded" => "looks like external data, being decoded from bytes".to_string(),
+                k if reach.decoded => format!("untrusted: {k}, and decoded from bytes"),
                 k => format!("untrusted: {k}"),
             },
             reach.confidence,
@@ -697,7 +764,7 @@ impl Judge<'_> {
         for (name, value) in w.factors {
             finding.factor(name, value);
         }
-        store.report(finding);
+        Some((source, finding))
     }
 
     /// How `n` got its data. A field is shared by all objects of its type; if
@@ -937,10 +1004,10 @@ fn report_argv(program: &Program, u: &argv::Use, store: &mut Store) {
     );
     f.cwe = Some(125);
     f.path = vec![entry, read];
-    if empty {
-        f.factor("only with an empty argument list", 0.75);
-    } else {
-        f.factor("missing arguments are not handled", 0.8);
+    match u.reached {
+        Reached::NotIfEmpty => f.factor("only with an empty argument list", 0.75),
+        Reached::Unrelated => f.factor("nothing relates the index to the count", 0.6),
+        _ => f.factor("missing arguments are not handled", 0.8),
     }
     store.report(f);
 }

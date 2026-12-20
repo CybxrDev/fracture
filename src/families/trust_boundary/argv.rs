@@ -19,6 +19,9 @@ struct State {
     argc: Ranges,
     /// How much further `argv` was advanced than `argc` was reduced.
     skew: i64,
+    /// `argv` was advanced by a variable that `argc` was not reduced by, or
+    /// the other way round. Usually the other half follows at once.
+    apart: i32,
     /// Lower bounds of `argc - v`.
     ahead: PlaceMap<i64>,
     /// Variables that are a constant here.
@@ -70,7 +73,7 @@ impl State {
         changed |= self
             .known
             .join_with(&o.known, |a, b| (a == b).then(|| a.copied()).flatten());
-        let lost = self.lost || o.lost || self.skew != o.skew;
+        let lost = self.lost || o.lost || self.skew != o.skew || self.apart != o.apart;
         changed |= lost != self.lost;
         self.lost = lost;
         changed
@@ -200,6 +203,7 @@ impl Analysis for Args<'_> {
         State {
             argc: Ranges::new([(0, i64::from(i32::MAX))]),
             skew: 0,
+            apart: 0,
             ahead: PlaceMap::default(),
             known: PlaceMap::default(),
             lost: false,
@@ -273,6 +277,7 @@ impl Analysis for Args<'_> {
                     if let Some(d) = before.get(&v) {
                         st.argc = Ranges::new([(d + c, i64::MAX)]);
                     }
+                    st.apart -= 1;
                     st.skew += c;
                 }
                 _ => st.lost = true,
@@ -290,6 +295,7 @@ impl Analysis for Args<'_> {
                     let adds = matches!(src, Some(Expr::Bin { op, l, r })
                         if op == "+" && Place::of(l).is_some_and(|l| l == p) && const_int(r).is_none());
                     st.lost |= !adds;
+                    st.apart += 1;
                 }
             }
             return;
@@ -369,6 +375,8 @@ pub enum Reached {
     NotIfEmpty,
     /// Missing with too few arguments.
     Unproven,
+    /// The index is a variable that nothing relates to `argc`.
+    Unrelated,
 }
 
 /// A read of `argv` in `main`.
@@ -421,7 +429,7 @@ pub fn check(program: &Program, f: FnIdx) -> Vec<Use<'_>> {
                     let Some(element) = args.element(x) else {
                         return;
                     };
-                    if st.lost || !seen.insert((at, element.clone())) {
+                    if st.lost || st.apart != 0 || !seen.insert((at, element.clone())) {
                         return;
                     }
                     let tested = tested.contains(&Tested::Element(element.clone()))
@@ -456,7 +464,7 @@ fn reached(st: &State, (var, c): &(Option<Place>, i64), tested: bool) -> Reached
             Some(d) if d + 1 >= need && !tested => Reached::Unproven,
             Some(_) => Reached::NotIfEmpty,
             None if tested => Reached::Unknown,
-            None => Reached::Unproven,
+            None => Reached::Unrelated,
         };
     }
     let missing = st.argc.intersect(&Ranges::new([(i64::MIN, need - 1)]));

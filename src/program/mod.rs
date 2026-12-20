@@ -217,6 +217,10 @@ impl Program {
         }
     }
 
+    pub fn records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
+
     pub fn record(&self, name: &str) -> Option<&Record> {
         self.records.get(name)
     }

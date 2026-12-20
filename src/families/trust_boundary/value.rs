@@ -3,7 +3,7 @@
 
 use crate::ir::{Expr, Ty, TyKind};
 use crate::program::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 pub type Num = i128;
@@ -62,7 +62,13 @@ pub struct Bounds {
     /// Computed by unchecked arithmetic that can wrap.
     pub wrapped: bool,
     pub checks: BTreeSet<CheckId>,
+    /// If paths with different checks met: one of these was passed on each.
+    /// Room is often tested on one path and made by a callee on the other.
+    pub either: BTreeSet<CheckId>,
 }
+
+/// More alternatives than this say nothing.
+const MAX_EITHER: usize = 4;
 
 impl Bounds {
     pub fn new(lo: Num, hi: Num) -> Bounds {
@@ -75,6 +81,7 @@ impl Bounds {
             measured: false,
             wrapped: false,
             checks: BTreeSet::new(),
+            either: BTreeSet::new(),
         }
     }
 
@@ -95,7 +102,63 @@ impl Bounds {
         self.measured &= o.measured;
         self.wrapped |= o.wrapped;
         self.checks.retain(|c| o.checks.contains(c));
+        let implied = |either: &BTreeSet<CheckId>, b: &Bounds| {
+            !b.checks.is_disjoint(either) || !b.either.is_empty() && b.either.is_subset(either)
+        };
+        if self.either.is_empty() || !implied(&self.either, o) {
+            self.either.clear();
+            let (a, b) = (old.passed(), o.passed());
+            let few = a.union(b).count() <= MAX_EITHER;
+            if self.checks.is_empty() && !a.is_empty() && !b.is_empty() && few {
+                self.either = a.union(b).copied().collect();
+            }
+        }
         *self != old
+    }
+
+    /// The checks passed on every path, or else those of which one was.
+    fn passed(&self) -> &BTreeSet<CheckId> {
+        match self.checks.is_empty() {
+            true => &self.either,
+            false => &self.checks,
+        }
+    }
+
+    /// Whether nothing at all was compared.
+    pub fn unchecked(&self) -> bool {
+        self.passed().is_empty()
+    }
+
+    /// The first check that `enough` accepts. If only one of several was
+    /// passed, it must accept them all.
+    pub fn check(&self, enough: impl Fn(&CheckId) -> bool) -> Option<CheckId> {
+        let one = self.checks.iter().find(|c| enough(c)).copied();
+        one.or_else(|| {
+            let first = self.either.first().copied()?;
+            self.either.iter().all(enough).then_some(first)
+        })
+    }
+
+    /// The same bounds for something computed from, or made up of, a value
+    /// that has the bounds `inner`.
+    pub fn over(&self, inner: &Bounds) -> Bounds {
+        let mut out = if self.raw {
+            let mut b = inner.clone();
+            b.meet(self.lo, self.hi);
+            b.neg |= self.neg;
+            b.measured |= self.measured;
+            b
+        } else {
+            let mut b = self.clone();
+            b.neg |= inner.neg;
+            b.wrapped |= inner.wrapped;
+            b
+        };
+        out.checks.extend(self.checks.iter().chain(&inner.checks));
+        if out.either.is_empty() {
+            out.either.clone_from(&self.either);
+        }
+        out
     }
 
     /// Narrows to `[lo, hi]`, which is known to contain the value.
@@ -151,6 +214,14 @@ impl Val {
             .fold(false, |c, (s, b)| self.add(s.clone(), b) | c)
     }
 
+    /// Adds what is known about `v` after something with the bounds `b` was
+    /// made of it.
+    pub fn join_over(&mut self, v: Option<&Val>, b: &Bounds) {
+        for (s, own) in v.iter().flat_map(|v| &v.0) {
+            self.add(s.clone(), &b.over(own));
+        }
+    }
+
     /// Everything that may turn out to be untrusted.
     pub fn sources(&self) -> impl Iterator<Item = (&Src, &Bounds)> {
         self.0
@@ -176,7 +247,7 @@ impl Val {
     fn is_unknown(&self) -> bool {
         self.0
             .iter()
-            .all(|(s, b)| *s == Src::Plain && b.lo <= -INF && b.hi >= INF && b.checks.is_empty())
+            .all(|(s, b)| *s == Src::Plain && b.lo <= -INF && b.hi >= INF && b.unchecked())
     }
 }
 
@@ -281,6 +352,9 @@ pub struct State {
     /// Variables holding the length of the string in a place.
     pub measures: PlaceMap<Place>,
     pub params: Arc<[Arc<str>]>,
+    /// Structures that hold pointers. They are not an image of bytes from
+    /// outside: the program filled in each field itself.
+    pub built: Arc<HashSet<String>>,
     /// In `main`: its second parameter and where it is.
     pub argv: Option<(Arc<str>, Point)>,
 }
@@ -297,6 +371,8 @@ fn hops(path: &[Proj]) -> usize {
 pub struct Loaded {
     pub abs: Abs,
     pub outer: Val,
+    /// The memory holds a structure with pointers.
+    pub built: bool,
 }
 
 impl State {
@@ -328,12 +404,19 @@ impl State {
         }
     }
 
+    /// Whether a path leads into a structure that holds pointers.
+    fn is_built(&self, path: &[Proj]) -> bool {
+        path.iter()
+            .any(|x| matches!(x, Proj::Field { record, .. } if self.built.contains(&**record)))
+    }
+
     /// What a place holds if nothing happened to it in this function.
     pub fn identity(&self, p: &Place) -> Loaded {
         let src = |s: Src| Val::of(s, Bounds::unknown());
         let mut out = Loaded {
             abs: Abs::default(),
             outer: Val::default(),
+            built: false,
         };
         if let (Root::Param(n), Some((argv, at))) = (&p.root, &self.argv) {
             if n == argv {
@@ -348,14 +431,16 @@ impl State {
         // Memory written as a whole taints everything inside it.
         for (i, step) in p.path.iter().enumerate() {
             let rest = &p.path[i + 1..];
-            if let (Proj::Field { record, name }, false, true) =
-                (step, rest.is_empty(), hops(rest) <= 1)
-            {
+            if let (Proj::Field { record, name }, false, true) = (
+                step,
+                rest.is_empty(),
+                hops(rest) <= 1 && !self.is_built(rest),
+            ) {
                 let s = Src::FieldMem(record.clone(), name.clone());
                 out.outer.add(s, &Bounds::unknown());
             }
         }
-        if !p.path.is_empty() && hops(&p.path) <= 1 {
+        if !p.path.is_empty() && hops(&p.path) <= 1 && !self.is_built(&p.path) {
             match &p.root {
                 Root::Param(n) => {
                     if let Some(i) = self.param(n) {
@@ -394,6 +479,7 @@ impl State {
         let whole = |a: &Abs| Loaded {
             abs: a.clone(),
             outer: Val::default(),
+            built: false,
         };
         if let Some(a) = self.vals.get(p) {
             return whole(a);
@@ -412,6 +498,7 @@ impl State {
                 if let Some(a) = self.vals.get(&prefix) {
                     if !a.mem.0.is_empty() && hops(&q.path[n..]) <= 1 {
                         out.outer = a.mem.clone();
+                        out.built = self.is_built(&q.path[n..]);
                         if out.abs.val.is_unknown() {
                             out.abs.val = Val::default();
                         }
@@ -547,6 +634,12 @@ pub fn convert(b: &mut Bounds, ty: IntTy) {
     }
     if b.measured {
         b.meet(min.max(0), max);
+        return;
+    }
+    if ty.0 <= 16 && !ty.1 {
+        // So narrow that what a negative number becomes is no surprise.
+        (b.lo, b.hi) = (min, max);
+        (b.raw, b.neg) = (false, false);
         return;
     }
     if b.lo < 0 && !ty.1 {
