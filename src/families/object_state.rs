@@ -640,7 +640,9 @@ impl<'a> HabitMatcher<'a, '_> {
                 (held + 1.0) / (total + 2.0),
             );
             out.factor(r.relevance.0, r.relevance.1);
-            out.factor("a rule read off other code, not a documented one", 0.9);
+            // Measured on projects not used for tuning: none of 23 such
+            // findings above 0.7 was real. What most code does is a hint.
+            out.factor("a habit of other code, which may not be needed", 0.7);
             let done = matches!(r.want, Want::Called(..) | Want::Is(Topic::Result(..), _));
             if m.open && done {
                 out.factor("its callers are not here, and may have done it", 0.8);

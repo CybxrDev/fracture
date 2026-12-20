@@ -10,7 +10,8 @@ A flaw counts as found ("yes") when a finding of the expected family names one e
 and, where providers are listed, one expected provider. "holder only" means that the best
 finding in the right function does not name a provider: it may be about something else, so
 read it before counting it. A flaw counts as told apart when no
-such finding remains in the fixed release. Rank is by confidence among all findings.
+such finding remains in the fixed release. Rank is by confidence among all findings;
+Group is the place in the report, where findings with one cause are one entry.
 """
 import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile, time, tomllib, urllib.request
 
@@ -164,6 +165,12 @@ def matches(result, target, whole=True):
             yield rank, f
 
 
+def group_rank(result, finding):
+    """Place in the report, which shows findings with one cause as one entry."""
+    groups = result.get("groups", [])
+    return next((f"{i} of {len(groups)}" for i, g in enumerate(groups, 1) if finding["id"] in g["members"]), "-")
+
+
 def load(name):
     out = WORK / "results" / name
     if not (out / "meta.json").exists():
@@ -173,12 +180,12 @@ def load(name):
 
 
 def score(targets, markdown):
-    rows = [("CVE", "Family", "Found", "Rank", "Conf.", "Fixed release", "Findings", "Strong", "Time")]
+    rows = [("CVE", "Family", "Found", "Rank", "Group", "Conf.", "Fixed release", "Findings", "Strong", "Time")]
     for t in targets:
         (_, _, bad, _), (_, _, good, _) = releases(t)
         result, meta = load(bad)
         if not result:
-            rows.append((t["cve"], t["family"], f"FAILED ({meta['exit']})" if meta else "NOT RUN", "", "", "", "", "", ""))
+            rows.append((t["cve"], t["family"], f"FAILED ({meta['exit']})" if meta else "NOT RUN", *[""] * 7))
             continue
         hit = next(matches(result, t), None)
         whole = hit is not None
@@ -188,7 +195,7 @@ def score(targets, markdown):
         after = "not run" if not fixed else f"still #{left[0]} ({left[1]['confidence']:.2f})" if left else "gone"
         strong = sum(f["classification"] != "potential_issue" for f in result["findings"])
         rows.append((t["cve"], t["family"], "yes" if whole else "holder only" if hit else "MISSED", f"{hit[0]}" if hit else "-",
-                     f"{hit[1]['confidence']:.2f}" if hit else "-", after if hit else "-",
+                     group_rank(result, hit[1]) if hit else "-", f"{hit[1]['confidence']:.2f}" if hit else "-", after if hit else "-",
                      str(len(result["findings"])), str(strong), f"{meta['seconds']:.0f} s"))
     if markdown:
         rows.insert(1, ("---",) * len(rows[0]))
