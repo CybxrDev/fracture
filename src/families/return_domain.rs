@@ -1617,6 +1617,14 @@ impl<'a> Matcher<'a, '_> {
                 factor("returned after a failure".into(), 0.95);
             } else {
                 factor("a negative constant beside other results".into(), 0.85);
+                // `again` beside `error`: a test for the value that follows
+                // failures may leave out the other on purpose.
+                let tested = d.item(recognised, &s.target.programs, &u.args);
+                if s.kind == Kind::Partial && tested.is_some_and(|i| i.error) {
+                    let name = "the caller tests the value returned after failures, \
+                                and this one may only be a status";
+                    factor(name.into(), 0.7);
+                }
             }
         }
         if Domain::is_vague(&s.lost) {
