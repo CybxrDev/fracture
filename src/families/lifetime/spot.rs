@@ -178,6 +178,11 @@ impl Spot {
         std::iter::successors(Some(self), |s| s.parent())
     }
 
+    /// The variable it starts from.
+    pub fn root(self) -> Spot {
+        self.prefixes().last().expect("starts with itself")
+    }
+
     /// Whether this is `other`, or reached through it.
     pub fn starts_with(self, other: Spot) -> bool {
         self.prefixes().any(|s| s == other)

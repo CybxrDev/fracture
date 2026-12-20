@@ -15,6 +15,7 @@
 mod memory;
 mod spot;
 mod track;
+mod vals;
 
 use super::{FamilyAnalysis, Store};
 use crate::contract::*;
@@ -28,13 +29,33 @@ use track::*;
 
 pub struct Lifetime;
 
+/// Times a recursive function is summarised. After that, large ones only
+/// trade one approximation for another.
+const MAX_ROUNDS: u32 = 3;
+
 impl FamilyAnalysis for Lifetime {
     fn family(&self) -> Family {
         Family::Lifetime
     }
 
     fn run(&self, program: &Program, store: &mut Store) {
-        let summaries = summarize(program, |f, done| Tracker::new(program, done).summarize(f));
+        let mut rounds = vec![0; program.len()];
+        // What is not recursive is final after one round, so its flow can be
+        // looked at again below.
+        let mut flows: HashMap<FnIdx, Flow<State>> = HashMap::new();
+        let summaries = summarize(program, |f, done: &Summaries<Summary>| {
+            let round = &mut rounds[f.0 as usize];
+            *round += 1;
+            if *round > MAX_ROUNDS {
+                return done.get(f).clone();
+            }
+            let (summary, flow) = Tracker::new(program, done).summarize(f);
+            match *round == 1 && summary.sees_frees {
+                true => flows.insert(f, flow),
+                false => flows.remove(&f),
+            };
+            summary
+        });
         let tracker = Tracker::new(program, &summaries);
         let mut m = Matcher {
             t: &tracker,
@@ -50,7 +71,8 @@ impl FamilyAnalysis for Lifetime {
             if !summaries.get(f).sees_frees {
                 continue;
             }
-            let flow = Flow::run(program, f, &tracker);
+            let flow = flows.remove(&f);
+            let flow = flow.unwrap_or_else(|| Flow::run(program, f, &tracker));
             flow.replay(program, f, &tracker, |at, step, st| m.visit(at, step, st));
         }
         m.report();
@@ -337,13 +359,18 @@ impl<'a> Matcher<'a, '_> {
             let mut alive = false;
             for (i, vals) in &by_path {
                 let p = &st.paths[*i];
-                let live = vals.iter().any(|v| v.dead.is_none() && !p.is_null(v));
+                let live = |v: &&Val| v.dead.is_none() && !p.is_null(v);
+                // The same pointer, not freed on some of the paths merged here,
+                // is not another source.
+                let freed = |v: &Val| vals.iter().any(|d| d.dead.is_some() && d.sym == v.sym);
+                let spared = vals.iter().filter(live).any(freed);
+                let live = vals.iter().filter(live).any(|v| !freed(v));
                 let mut any = false;
                 for d in vals.iter().filter_map(|v| v.dead.as_ref()) {
                     any = true;
                     *deads.entry(*d).or_insert(true) &= live;
                 }
-                alive |= live && !any;
+                alive |= live && !any || spared;
             }
             if deads.is_empty() {
                 self.still_alive(at, &what, &by_path, st);

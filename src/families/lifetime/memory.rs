@@ -10,7 +10,9 @@
 //! merge, a copy kept only on the path that did not free stays alive.
 
 use super::spot::{Kind, Spot};
+use super::vals::Vals;
 use crate::program::*;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Ways through a function kept apart at one point, and the number of known
@@ -22,9 +24,9 @@ const MAX_VALUES: usize = 5;
 /// Pointers followed from a variable before values become unknown.
 const MAX_DEREFS: usize = 4;
 /// Places known per path. Beyond this the remote ones are forgotten.
-const MAX_PLACES: usize = 100;
+const MAX_PLACES: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Sym {
     /// A constant; NULL is 0.
     Int(i64),
@@ -32,11 +34,13 @@ pub enum Sym {
     At(Spot),
     /// The address of a place. `&*p` is `At(p)`, never this.
     Addr(Spot),
+    /// Unknown, but not zero.
+    NonZero,
     Other,
 }
 
 /// Why a value points to freed memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Dead {
     /// The call that freed it, in the function being looked at.
     pub at: Point,
@@ -46,7 +50,7 @@ pub struct Dead {
     pub counted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Val {
     pub sym: Sym,
     pub dead: Option<Dead>,
@@ -113,6 +117,11 @@ pub fn result_of(at: Point, part: u32) -> Spot {
     Spot::var(Root::Temp(name.into()))
 }
 
+/// Where the result is kept when a function returns.
+pub fn returned() -> Spot {
+    Spot::var(Root::Temp("#ret".into()))
+}
+
 /// Whether a caller can name what this place held at the start.
 pub fn from_caller(p: Spot) -> bool {
     matches!(p.kind(), Kind::Param | Kind::Global)
@@ -173,7 +182,7 @@ pub struct Freed {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Path {
     /// Only what differs from the start.
-    pub env: BTreeMap<Spot, Vec<Val>>,
+    pub env: BTreeMap<Spot, Vals>,
     /// Limits on the values places held at the start.
     pub ranges: BTreeMap<Spot, Ranges>,
     /// Blocks that were freed, by the pointer to them.
@@ -186,31 +195,76 @@ pub struct Path {
     /// Values a call would have freed had it ended differently: the call, the
     /// callee, and its name for them.
     pub spared: BTreeMap<Spot, (Point, FnIdx, Spot)>,
+    /// Ownership handed over on some of the ways merged here: two places
+    /// (smaller first) that may each point into a block, never both at once.
+    /// Freeing it through one leaves the pointer in the other alive.
+    apart: BTreeSet<(Spot, Spot, Spot)>,
+}
+
+/// What `apart` holds for two places and a block.
+fn pair(a: Spot, b: Spot, block: Spot) -> (Spot, Spot, Spot) {
+    (a.min(b), a.max(b), block)
+}
+
+/// A place, and what it holds on two ways if that is not the same.
+type Differ = (Spot, Option<Vals>, Option<Vals>);
+
+/// The blocks a place may point into on the first way but not the second.
+fn moved((k, mine, theirs): &Differ) -> impl Iterator<Item = (Spot, Spot)> {
+    let (k, theirs) = (*k, *theirs);
+    let holds = move |b: Spot| match theirs {
+        Some(vals) => vals.iter().any(|v| v.block() == Some(b)),
+        None => k == b && !unset(k),
+    };
+    let vals: &'static [Val] = mine.map_or(&[], Vals::all);
+    let blocks = vals.iter().filter_map(Val::block);
+    blocks.filter(move |b| !holds(*b)).map(move |b| (k, b))
+}
+
+/// A variable missing from a path was never assigned on it.
+fn unset(k: Spot) -> bool {
+    k.is_var() && matches!(k.kind(), Kind::Local | Kind::Temp)
+}
+
+fn tidied(mut vals: Vec<Val>) -> Vals {
+    tidy(&mut vals);
+    vals.into()
 }
 
 fn tidy(vals: &mut Vec<Val>) {
+    tidy_with(vals, |v| matches!(v.sym, Sym::Int(i) if i != 0));
+}
+
+/// Sorts values and limits their number. `nonzero` tells which cannot be zero.
+fn tidy_with(vals: &mut Vec<Val>, nonzero: impl Fn(&Val) -> bool) {
     vals.sort_unstable();
     vals.dedup();
     if vals.len() > MAX_VALUES {
+        let nonzero = |v: &Val| v.sym == Sym::NonZero || v.dead.is_some() || nonzero(v);
+        let rest = match vals.iter().all(nonzero) {
+            true => Sym::NonZero,
+            false => Sym::Other,
+        };
         let mut kept: Vec<Val> = vals.iter().filter(|v| v.dead.is_some()).cloned().collect();
         kept.truncate(MAX_VALUES - 1);
-        kept.push(Val::live(Sym::Other));
+        kept.push(Val::live(rest));
         kept.sort_unstable();
         *vals = kept;
     }
 }
 
 impl Path {
-    pub fn read(&self, l: Spot) -> Vec<Val> {
+    pub fn read(&self, l: Spot) -> Vals {
         if let Some(v) = self.env.get(&l) {
-            return v.clone();
+            return *v;
         }
         let unknown = l.is_var() && matches!(l.kind(), Kind::Local | Kind::Temp);
-        vec![Val::live(if unknown || !l.is_precise() {
+        Val::live(if unknown || !l.is_precise() {
             Sym::Other
         } else {
             Sym::At(l)
-        })]
+        })
+        .into()
     }
 
     /// Replaces the content of storage and forgets its parts.
@@ -221,16 +275,66 @@ impl Path {
         }
         tidy(&mut vals);
         if vals != [Val::live(Sym::At(l))] {
-            self.env.insert(l, vals);
+            self.env.insert(l, vals.into());
         }
     }
 
     pub fn erase(&mut self, l: Spot) {
         if l.may_overlap() {
             self.env.retain(|k, _| !within(*k, l));
+            self.apart
+                .retain(|(a, b, _)| !within(*a, l) && !within(*b, l));
         } else {
             self.env.remove(&l);
+            self.apart.retain(|(a, b, _)| *a != l && *b != l);
         }
+    }
+
+    /// Whether `k` may point into `block`.
+    fn holds(&self, k: Spot, block: Spot) -> bool {
+        match self.env.get(&k) {
+            Some(vals) => vals.iter().any(|v| v.block() == Some(block)),
+            None => k == block && !unset(k),
+        }
+    }
+
+    /// `to` was just given what `from` holds.
+    pub fn copied(&mut self, from: Spot, to: Spot) {
+        let theirs = self.apart.iter().filter_map(|(a, b, block)| {
+            let other = match from {
+                _ if from == *a => b,
+                _ if from == *b => a,
+                _ => return None,
+            };
+            (*other != to).then(|| pair(*other, to, *block))
+        });
+        let new: Vec<_> = theirs.collect();
+        self.apart.extend(new);
+    }
+
+    /// Fewer values of `l` are possible than was thought.
+    pub fn narrow(&mut self, l: Spot, vals: Vec<Val>) {
+        let block = vals.first().and_then(Val::block);
+        let sure = block.filter(|b| vals.iter().all(|v| v.block() == Some(*b)));
+        if let Some(block) = sure {
+            // So it was not handed over.
+            for (a, b, x) in &self.apart {
+                if *x != block || *a != l && *b != l {
+                    continue;
+                }
+                let other = if *a == l { b } else { a };
+                if let Some(theirs) = self.env.get_mut(other) {
+                    let left = |v: &Val| v.block() != Some(block);
+                    let vals: Vec<Val> = theirs.iter().filter(|v| left(v)).copied().collect();
+                    if !vals.is_empty() {
+                        *theirs = vals.into();
+                    }
+                }
+            }
+        }
+        let pairs = self.apart.clone();
+        self.write(l, vals);
+        self.apart = pairs;
     }
 
     pub fn range(&self, v: &Val) -> Ranges {
@@ -240,13 +344,30 @@ impl Path {
         match &v.sym {
             Sym::Int(i) => Ranges::single(*i),
             Sym::At(p) => self.ranges.get(p).cloned().unwrap_or_else(Ranges::all),
-            Sym::Addr(_) => Ranges::single(0).complement(),
+            Sym::Addr(_) | Sym::NonZero => Ranges::single(0).complement(),
             Sym::Other => Ranges::all(),
         }
     }
 
     pub fn is_null(&self, v: &Val) -> bool {
-        self.range(v) == Ranges::single(0)
+        self.is_zero(v) == Some(true)
+    }
+
+    /// `None` if it may or may not be.
+    fn is_zero(&self, v: &Val) -> Option<bool> {
+        match &v.sym {
+            _ if v.dead.is_some() => Some(false),
+            Sym::Int(i) => Some(*i == 0),
+            Sym::At(p) => {
+                let r = self.ranges.get(p)?;
+                match r.contains(0) {
+                    false => Some(false),
+                    true => (r.as_slice() == [(0, 0)]).then_some(true),
+                }
+            }
+            Sym::Addr(_) | Sym::NonZero => Some(false),
+            Sym::Other => None,
+        }
     }
 
     /// Records that the initial content of `p` is in `r`; false if impossible.
@@ -258,14 +379,12 @@ impl Path {
         }
         if new == Ranges::single(0) {
             let this = Sym::At(p);
-            for v in self.env.values_mut().flatten() {
-                if v.sym == this && v.dead.is_none() {
-                    v.sym = Sym::Int(0);
-                }
+            for vals in self.env.values_mut() {
+                vals.map(|v| (v.sym == this && v.dead.is_none()).then_some(Val::int(0)));
             }
             if p.made_by().is_none() || !p.is_var() {
                 let slot = self.env.entry(p);
-                slot.or_insert_with(|| vec![Val::int(0)]);
+                slot.or_insert_with(|| Val::int(0).into());
             }
         }
         if !new.is_all() {
@@ -279,18 +398,20 @@ impl Path {
         let id = Some((at.block, at.stmt));
         let old = |p: &Spot| p.made_by() == id;
         self.env.retain(|k, _| !old(k));
+        let nonzero = |p: &Spot| self.ranges.get(p).is_some_and(|r| !r.contains(0));
         for vals in self.env.values_mut() {
-            let mut changed = false;
-            for v in vals.iter_mut() {
-                if let Sym::At(p) | Sym::Addr(p) = &v.sym {
-                    if old(p) {
-                        v.sym = Sym::Other;
-                        changed = true;
-                    }
-                }
-            }
+            let changed = vals.map(|v| match &v.sym {
+                Sym::At(p) | Sym::Addr(p) if old(p) => Some(Val {
+                    sym: match nonzero(p) {
+                        true => Sym::NonZero,
+                        false => Sym::Other,
+                    },
+                    ..*v
+                }),
+                _ => None,
+            });
             if changed {
-                tidy(vals);
+                *vals = tidied(vals.to_vec());
             }
         }
         self.ranges.retain(|k, _| !old(k));
@@ -299,6 +420,8 @@ impl Path {
             .retain(|k, o| !old(k) && !o.as_ref().is_some_and(old));
         self.counted.retain(|o| !o.as_ref().is_some_and(old));
         self.spared.retain(|k, _| !old(k));
+        self.apart
+            .retain(|(a, b, block)| ![a, b, block].into_iter().any(old));
     }
 
     /// Whether freeing this block now is the end of a reference count.
@@ -310,8 +433,9 @@ impl Path {
     }
 
     /// Marks every copy of a pointer into `block` as pointing to freed
-    /// memory. `partial`: it may also still be alive.
-    pub fn kill_block(&mut self, block: Spot, mut dead: Dead, partial: bool) {
+    /// memory. `partial`: it may also still be alive. `through`: where the
+    /// pointer that was freed is kept, if known.
+    pub fn kill_block(&mut self, block: Spot, mut dead: Dead, partial: bool, through: &[Spot]) {
         dead.counted |= self.is_counted(block);
         if !partial {
             // What was in there no longer matters.
@@ -320,36 +444,43 @@ impl Path {
         }
         let kept_somewhere = block.is_precise() && !block.is_var() || from_caller(block);
         if kept_somewhere && !self.inside_freed(block) {
-            let start = vec![Val::live(Sym::At(block))];
-            self.env.entry(block).or_insert(start);
+            let start = Val::live(Sym::At(block));
+            self.env.entry(block).or_insert(start.into());
         }
-        for vals in self.env.values_mut() {
-            let mut more = vec![];
-            for v in vals.iter_mut().filter(|v| v.dead.is_none()) {
-                if v.block().as_ref() == Some(&block) {
-                    if partial {
-                        more.push(*v);
-                    }
-                    v.dead = Some(dead);
-                }
+        let mut handed_over = false;
+        for (k, vals) in self.env.iter_mut() {
+            let mut elsewhere = through.iter().map(|l| pair(*l, *k, block));
+            if !through.is_empty() && elsewhere.all(|p| self.apart.contains(&p)) {
+                handed_over = true;
+                continue;
             }
-            vals.extend(more);
-            tidy(vals);
+            let before = *vals;
+            let hit = |v: &Val| v.dead.is_none() && v.block() == Some(block);
+            let changed = vals.map(|v| {
+                let dead = Some(dead);
+                hit(v).then_some(Val { dead, ..*v })
+            });
+            if changed {
+                let alive = before.iter().filter(|v| partial && hit(v));
+                *vals = tidied(vals.iter().chain(alive).copied().collect());
+            }
         }
-        let new = Freed { dead, partial };
+        let new = Freed {
+            dead,
+            partial: partial || handed_over,
+        };
         self.freed.entry(block).or_insert(new);
         self.limit(block, &Ranges::single(0).complement());
     }
 
     /// Marks only what one place holds.
     pub fn kill_content(&mut self, l: Spot, dead: &Dead) {
-        let mut vals = self.read(l);
+        let mut vals = self.read(l).to_vec();
         for v in vals.iter_mut().filter(|v| !v.is_int()) {
             v.dead.get_or_insert(*dead);
         }
         if l.is_precise() {
-            tidy(&mut vals);
-            self.env.insert(l, vals);
+            self.env.insert(l, tidied(vals));
         }
     }
 
@@ -357,7 +488,7 @@ impl Path {
     /// whose initial value is still in use must not follow its fate.
     pub fn may_overwrite(&mut self, matches: impl Fn(Spot) -> bool) {
         let mut gone = BTreeSet::new();
-        for v in self.env.values().flatten() {
+        for v in self.env.values().flat_map(|v| v.iter()) {
             let mut check = |p: Spot| {
                 let shared = outlives(p) || !p.is_var();
                 if shared && matches(p) && !self.env.contains_key(&p) {
@@ -372,42 +503,50 @@ impl Path {
         }
         for (k, vals) in &self.env {
             let shared = outlives(*k) || !k.is_var();
-            if shared && vals.iter().any(|v| v.dead.is_some()) && matches(*k) {
+            // Still what it was at the start is the same as not mentioned.
+            let old = vals.any_dead() || vals.contains(&Val::live(Sym::At(*k)));
+            if shared && old && matches(*k) {
                 gone.insert(*k);
             }
         }
         for p in gone {
-            self.env.insert(p, vec![Val::live(Sym::Other)]);
+            self.env.insert(p, Val::live(Sym::Other).into());
         }
     }
 
     /// Whether anything was freed, or could have been by a call.
     pub fn sees_frees(&self) -> bool {
-        !self.freed.is_empty()
-            || !self.spared.is_empty()
-            || self.env.values().flatten().any(|v| v.dead.is_some())
+        !self.freed.is_empty() || !self.spared.is_empty() || self.env.values().any(|v| v.any_dead())
     }
 
     /// Drops what nothing refers to any more.
     pub fn collect(&mut self) {
         let mut used: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for v in self.env.values().flatten() {
+        for v in self.env.values().flat_map(|v| v.iter()) {
             if let Sym::At(p) | Sym::Addr(p) = &v.sym {
                 used.extend(p.made_by());
             }
         }
         let keep = |p: Spot| p.made_by().is_none_or(|m| used.contains(&m));
-        let has_dead = |v: &Vec<Val>| v.iter().any(|v| v.dead.is_some());
-        self.env.retain(|k, v| keep(*k) || has_dead(v));
-        for depth in (1..=12).rev() {
-            if self.env.len() <= MAX_PLACES {
-                break;
+        self.env.retain(|k, v| keep(*k) || v.any_dead());
+        if self.env.len() > MAX_PLACES {
+            // The remote ones first, and those that were freed last.
+            let mut all: Vec<Spot> = self.env.keys().copied().collect();
+            all.sort_by_key(|k| (!self.freed.contains_key(k), k.len(), *k));
+            for k in all.drain(MAX_PLACES..) {
+                self.env.remove(&k);
+                // Without its new content, it would look dangling.
+                self.freed.remove(&k);
             }
-            self.env.retain(|k, _| k.len() < depth);
         }
         self.ranges.retain(|k, _| keep(*k));
         self.counters.retain(|k, _| keep(*k));
         self.spared.retain(|k, _| keep(*k));
+        if !self.apart.is_empty() {
+            let mut apart = std::mem::take(&mut self.apart);
+            apart.retain(|(a, b, block)| self.holds(*a, *block) && self.holds(*b, *block));
+            self.apart = apart;
+        }
     }
 
     /// Whether `p` is only reachable through something else that was freed.
@@ -419,22 +558,34 @@ impl Path {
     /// Whether the storage is part of a freed block.
     pub fn in_freed_block(&self, p: Spot) -> bool {
         self.inside_freed(p)
-            || self.env.values().flatten().any(|v| {
-                let block = v.block().filter(|_| v.dead.is_some());
-                block.is_some_and(|b| p.derefs() > b.derefs() && p.starts_with(b))
+            || self.env.values().filter(|v| v.any_dead()).any(|v| {
+                v.iter().any(|v| {
+                    let block = v.block().filter(|_| v.dead.is_some());
+                    block.is_some_and(|b| p.derefs() > b.derefs() && p.starts_with(b))
+                })
             })
     }
 
     /// Whether `p` is NULL here, or only reachable through a NULL pointer.
     fn has_nothing(&self, p: Spot) -> bool {
-        let null = |p: Spot| self.ranges.get(&p) == Some(&Ranges::single(0));
+        self.null_at_start(p) || self.is_nowhere(p)
+    }
+
+    fn null_at_start(&self, p: Spot) -> bool {
+        self.ranges
+            .get(&p)
+            .is_some_and(|r| r.as_slice() == [(0, 0)])
+    }
+
+    /// Whether this storage does not exist here: a pointer to it is NULL.
+    fn is_nowhere(&self, p: Spot) -> bool {
         let mut through = p.prefixes().filter(|s| s.ends_in_deref());
-        null(p) || through.any(|s| s.parent().is_some_and(null))
+        through.any(|s| s.parent().is_some_and(|b| self.null_at_start(b)))
     }
 
     /// What `self` freed and `other` did not, except where there was nothing
     /// to free.
-    fn freed_beyond(&self, other: &Path) -> usize {
+    fn freed_beyond(&self, other: &Path, differ: &[Differ]) -> usize {
         let values = self
             .freed
             .keys()
@@ -443,79 +594,259 @@ impl Path {
                 !other.freed.contains_key(*p) && !other.has_nothing(**p) && !self.inside_freed(**p)
             })
             .count();
-        let places = self.env.iter().filter(|(k, vals)| {
-            let mut dead = vals.iter().filter(|v| v.dead.is_some()).peekable();
-            if dead.peek().is_none() {
+        let places = differ.iter().filter(|(_, vals, theirs)| {
+            let any_dead = |vals: &Option<Vals>| vals.is_some_and(|v| v.any_dead());
+            if !any_dead(vals) || any_dead(theirs) {
                 return false;
             }
-            let theirs = other.env.get(*k);
-            !theirs.is_some_and(|vals| vals.iter().any(|v| v.dead.is_some()))
-                && !dead.all(|v| v.block().is_some_and(|b| other.has_nothing(b)))
+            let mut dead = vals.iter().flat_map(|v| v.iter());
+            !dead
+                .by_ref()
+                .filter(|v| v.dead.is_some())
+                .all(|v| v.block().is_some_and(|b| other.has_nothing(b)))
         });
         values + places.count()
     }
 
     /// A variable holds a copy of a pointer on one path, and a new object on
     /// the other: freeing it means different things.
-    fn copies_differ(&self, other: &Path) -> usize {
+    fn copies_differ(differ: &[Differ]) -> usize {
         let new = |v: &Val| matches!(&v.sym, Sym::At(p) if p.is_var() && p.made_by().is_some());
         let old = |v: &Val| v.block().is_some_and(|b| from_caller(b) || !b.is_var());
-        let differ = |k: Spot| match (&self.env.get(&k)?[..], &other.env.get(&k)?[..]) {
-            ([a], [b]) => (new(a) && old(b) || old(a) && new(b)).then_some(()),
-            _ => None,
+        let vars = differ.iter().filter(|(k, ..)| k.is_var());
+        vars.filter(|(_, a, b)| match (a.as_deref(), b.as_deref()) {
+            (Some([a]), Some([b])) => new(a) && old(b) || old(a) && new(b),
+            _ => false,
+        })
+        .count()
+    }
+
+    /// Something was given away on one path only, and a variable tells which:
+    /// `*out = p; r = 0;`. What is freed later may depend on that variable.
+    fn told_apart(&self, other: &Path, mine: &[Differ], theirs: &[Differ]) -> usize {
+        // Given to the caller counts most.
+        let gave = |differ: &[Differ]| {
+            let new = |b: Spot| b.is_var() && b.made_by().is_some();
+            let moved = differ.iter().flat_map(moved).filter(|(_, b)| new(*b));
+            let moved = moved.map(|(k, _)| if outlives(k) { 8 } else { 1 });
+            // Or freed there and kept here.
+            let dead = |v: &Option<Vals>| v.is_some_and(|v| v.any_dead());
+            let killed = differ.iter().filter(|(_, a, b)| dead(a) != dead(b));
+            moved.chain(killed.map(|_| 2)).max()
         };
-        let vars = self.env.keys().filter(|k| k.is_var());
-        vars.filter(|k| differ(**k).is_some()).count()
+        let weight = gave(mine).max(gave(theirs)).unwrap_or(0);
+        let tells = weight > 0
+            && self
+                .env
+                .iter()
+                .filter(|(k, _)| k.is_var())
+                .any(|(k, mine)| {
+                    let theirs = other.env.get(k);
+                    theirs.is_some_and(|theirs| {
+                        let mut mine = mine.iter();
+                        !theirs.is_empty()
+                            && mine.all(|a| theirs.iter().all(|b| self.never_equal(a, other, b)))
+                    })
+                });
+        weight * usize::from(tells)
+    }
+
+    /// Whether a value here cannot be the number that `b` is on the other way.
+    fn never_equal(&self, a: &Val, other: &Path, b: &Val) -> bool {
+        let zero = |a: &Val| a.sym == Sym::Int(0);
+        let known = |p: &Path, v: &Val| match v.sym {
+            Sym::Other => v.dead.is_some(),
+            Sym::At(q) => v.dead.is_some() || p.ranges.contains_key(&q),
+            _ => true,
+        };
+        match (a.sym, b.sym) {
+            (Sym::Int(i), Sym::Int(j)) => i != j,
+            _ if !known(self, a) || !known(other, b) => false,
+            _ if zero(a) => other.is_zero(b) == Some(false),
+            _ if zero(b) => self.is_zero(a) == Some(false),
+            _ => self.range(a).intersect(&other.range(b)).is_empty(),
+        }
     }
 
     fn distance(&self, other: &Path) -> usize {
-        self.freed_beyond(other) + other.freed_beyond(self) + self.copies_differ(other)
+        let mine = self.differ(other);
+        let theirs: Vec<Differ> = mine.iter().map(|(k, a, b)| (*k, *b, *a)).collect();
+        self.freed_beyond(other, &mine)
+            + other.freed_beyond(self, &theirs)
+            + Path::copies_differ(&mine)
+            + self.told_apart(other, &mine, &theirs)
+            + usize::from(self.result_tells(other, &mine))
+    }
+
+    /// For ways a function ends: they left something else in some place of the
+    /// caller, and the result tells which.
+    fn result_tells(&self, other: &Path, differ: &[Differ]) -> bool {
+        let ret = |p: &Path| {
+            let all = p.env.get(&returned())?.iter().map(|v| p.range(v));
+            all.reduce(|a, b| a.union(&b))
+        };
+        let wrote = |(k, a, b): &Differ| outlives(*k) && a != b;
+        differ.iter().any(wrote)
+            && match (ret(self), ret(other)) {
+                (Some(a), Some(b)) => a.intersect(&b).is_empty(),
+                _ => false,
+            }
+    }
+
+    /// Places known to hold something else here than on the other way.
+    fn differ(&self, other: &Path) -> Vec<Differ> {
+        let mut out = vec![];
+        let (mut a, mut b) = (self.env.iter().peekable(), other.env.iter().peekable());
+        loop {
+            let order = match (a.peek(), b.peek()) {
+                (None, None) => return out,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((k, _)), Some((l, _))) => k.cmp(l),
+            };
+            let mine = order.is_le().then(|| a.next()).flatten();
+            let theirs = order.is_ge().then(|| b.next()).flatten();
+            let place = mine.or(theirs).expect("one is there").0;
+            let (mine, theirs) = (mine.map(|x| *x.1), theirs.map(|x| *x.1));
+            if mine != theirs {
+                out.push((*place, mine, theirs));
+            }
+        }
+    }
+
+    /// The made-up places for results that some place holds or leads to.
+    fn results_held(&self) -> BTreeSet<Spot> {
+        let vals = self.env.values().flat_map(|v| v.iter());
+        let made = vals.filter_map(|v| match v.sym {
+            Sym::At(p) | Sym::Addr(p) => p.made_by().map(|_| p.root()),
+            _ => None,
+        });
+        made.collect()
+    }
+
+    /// The pairs of places that never point into the same block at once, on
+    /// this way or the other.
+    fn apart_on_both(&self, other: &Path) -> BTreeSet<(Spot, Spot, Spot)> {
+        let apart = |p: &Path, (a, b, block): (Spot, Spot, Spot)| {
+            p.apart.contains(&(a, b, block)) || !(p.holds(a, block) && p.holds(b, block))
+        };
+        // Known pairs, and those where one way moved the pointer.
+        let mut all: BTreeSet<_> = self.apart.union(&other.apart).copied().collect();
+        let mine = self.differ(other);
+        let theirs: Vec<Differ> = mine.iter().map(|(k, a, b)| (*k, *b, *a)).collect();
+        for (differ, q) in [(&mine, other), (&theirs, self)] {
+            let moved: BTreeMap<Spot, Vec<Spot>> =
+                differ
+                    .iter()
+                    .flat_map(moved)
+                    .fold(BTreeMap::new(), |mut all, (k, block)| {
+                        all.entry(block).or_insert_with(Vec::new).push(k);
+                        all
+                    });
+            if moved.is_empty() {
+                continue;
+            }
+            let held = q.env.iter().flat_map(|(x, vals)| {
+                let blocks = vals.iter().filter_map(Val::block);
+                blocks.map(|b| (*x, b))
+            });
+            // A place not mentioned holds what it held at the start.
+            let start = moved.keys().filter(|b| q.holds(**b, **b));
+            for (x, block) in held.chain(start.map(|b| (*b, *b))) {
+                for k in moved.get(&block).into_iter().flatten() {
+                    if *k != x {
+                        all.insert(pair(*k, x, block));
+                    }
+                }
+            }
+        }
+        all.retain(|x| apart(self, *x) && apart(other, *x));
+        all
     }
 
     /// Merges another way into this one; returns whether this changed.
     fn merge(&mut self, other: &Path) -> bool {
         let mut changed = false;
-        // A variable missing on one side was never assigned on that path, so
-        // it is not read later either.
-        let unset = |k: Spot| k.is_var() && matches!(k.kind(), Kind::Local | Kind::Temp);
+        let apart = self.apart_on_both(other);
+        // What is known about a value says nothing about paths without it.
+        let same = self.ranges == other.ranges;
+        let (mine, theirs) = match same {
+            true => Default::default(),
+            false => (self.results_held(), other.results_held()),
+        };
+        let held = |k: &Spot, by: &BTreeSet<_>| k.made_by().is_none() || by.contains(&k.root());
+        let mut ranges = BTreeMap::new();
+        let both = self.ranges.keys().chain(other.ranges.keys());
+        for k in both.filter(|_| !same) {
+            let r = match (self.ranges.get(k), other.ranges.get(k)) {
+                (Some(a), Some(b)) if a == b => a.clone(),
+                // Where nothing holds the value, it was tested and dropped.
+                (Some(a), Some(_)) if held(k, &mine) && !held(k, &theirs) => a.clone(),
+                (Some(_), Some(b)) if held(k, &theirs) && !held(k, &mine) => b.clone(),
+                (Some(a), Some(b)) => a.union(b),
+                (Some(a), None) if !held(k, &theirs) => a.clone(),
+                (None, Some(b)) if !held(k, &mine) => b.clone(),
+                _ => continue,
+            };
+            if !r.is_all() {
+                ranges.insert(*k, r);
+            }
+        }
+        if same {
+            ranges.clone_from(&self.ranges);
+        }
+        let nonzero = |v: &Val| match v.sym {
+            Sym::Int(i) => i != 0,
+            Sym::At(p) => ranges.get(&p).is_some_and(|r| !r.contains(0)),
+            _ => false,
+        };
         let start = |k: Spot| Val::live(Sym::At(k));
+        // Found to be NULL, not made so: still what it was at the start.
+        let found_null = |p: &Path, k: Spot, vals: &Vals| {
+            vals[..] == [Val::int(0)] && !unset(k) && p.null_at_start(k)
+        };
         let mut dropped = vec![];
+        for k in self.env.keys().filter(|k| !other.env.contains_key(k)) {
+            if found_null(self, *k, &self.env[k]) {
+                dropped.push(*k);
+            }
+        }
+        changed |= !dropped.is_empty();
+        for k in dropped.drain(..) {
+            self.env.remove(&k);
+        }
         for (k, vals) in &mut self.env {
-            let before = vals.len();
+            let mut all = vec![];
             match other.env.get(k) {
                 Some(theirs) if theirs == vals => continue,
-                Some(theirs) => {
-                    let new = theirs.iter().filter(|v| !vals.contains(v));
-                    let new: Vec<Val> = new.cloned().collect();
-                    vals.extend(new);
-                }
-                None if unset(*k) => continue,
-                None => {
-                    let start = start(*k);
-                    if !vals.contains(&start) {
-                        vals.push(start);
-                    }
-                }
+                Some(theirs) => all.extend(theirs.iter().filter(|v| !vals.contains(v))),
+                None if unset(*k) || other.is_nowhere(*k) => continue,
+                None if vals.contains(&start(*k)) => {}
+                None => all.push(start(*k)),
             }
-            if vals.len() > before {
-                let old = (before > MAX_VALUES - 1).then(|| vals[..before].to_vec());
-                tidy(vals);
-                changed |= old.is_none_or(|old| old != *vals);
+            if !all.is_empty() {
+                all.extend(vals.iter());
+                tidy_with(&mut all, nonzero);
+                let all = Vals::from(all);
+                changed |= all != *vals;
+                *vals = all;
             }
-            if vals.len() == 1 && vals[0] == start(*k) {
+            if vals[..] == [start(*k)] {
                 dropped.push(*k);
             }
         }
         for (k, theirs) in &other.env {
-            if self.env.contains_key(k) {
+            if self.env.contains_key(k) || found_null(other, *k, theirs) {
                 continue;
             }
-            let mut vals = theirs.clone();
-            if !unset(*k) {
-                vals.push(start(*k));
-                tidy(&mut vals);
+            let mut vals = *theirs;
+            if !unset(*k) && !self.is_nowhere(*k) {
+                let mut all = vals.to_vec();
+                all.push(start(*k));
+                tidy_with(&mut all, nonzero);
+                vals = all.into();
             }
-            if vals.len() > 1 || vals[0] != start(*k) {
+            if vals[..] != [start(*k)] {
                 self.env.insert(*k, vals);
                 changed = true;
             }
@@ -550,12 +881,10 @@ impl Path {
                 changed = true;
             }
         }
-        self.ranges.retain(|k, r| {
-            let new = other.ranges.get(k).map(|o| r.union(o));
-            let new = new.filter(|n| !n.is_all());
-            changed |= new.as_ref() != Some(r);
-            new.map(|n| *r = n).is_some()
-        });
+        if ranges != self.ranges {
+            self.ranges = ranges;
+            changed = true;
+        }
         for (k, o) in &other.counters {
             if !self.counters.contains_key(k) {
                 self.counters.insert(*k, *o);
@@ -570,6 +899,10 @@ impl Path {
                 self.spared.insert(*k, *o);
                 changed = true;
             }
+        }
+        if apart != self.apart {
+            self.apart = apart;
+            changed = true;
         }
         changed
     }
@@ -586,19 +919,31 @@ impl State {
     /// changed.
     pub fn add(&mut self, p: Path, max: usize) -> bool {
         let max = max.min(MANY_PLACES / p.env.len().max(1)).max(1);
-        let nearest = self
-            .paths
-            .iter()
-            .enumerate()
-            .map(|(i, q)| (q.distance(&p), i))
-            .min();
-        match nearest {
-            Some((d, i)) if d == 0 || self.paths.len() >= max => self.paths[i].merge(&p),
-            _ => {
-                self.paths.push(p);
-                true
-            }
+        if self.paths.contains(&p) {
+            return false;
         }
+        let near = |p: &Path, all: &[Path]| {
+            let all = all.iter().enumerate();
+            all.map(|(i, q)| (q.distance(p), i)).min()
+        };
+        let nearest = near(&p, &self.paths);
+        match nearest {
+            Some((0, i)) => return self.paths[i].merge(&p),
+            Some((d, i)) if self.paths.len() >= max => {
+                // Two of the others may be more alike.
+                let pairs = (1..self.paths.len())
+                    .filter_map(|j| near(&self.paths[j], &self.paths[..j]).map(|(d, i)| (d, i, j)));
+                match pairs.min().filter(|(e, ..)| *e < d) {
+                    None => return self.paths[i].merge(&p),
+                    Some((_, i, j)) => {
+                        let q = std::mem::replace(&mut self.paths[j], p);
+                        self.paths[i].merge(&q);
+                    }
+                }
+            }
+            _ => self.paths.push(p),
+        }
+        true
     }
 
     pub fn shrink(&mut self) {
