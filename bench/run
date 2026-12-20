@@ -14,7 +14,7 @@ the assumption, not the one that relies on it. Neither counts as found. A flaw c
 such finding remains in the fixed release. Rank is by confidence among all findings;
 Group is the place in the report, where findings with one cause are one entry.
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile, time, tomllib, urllib.request
+import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile, time, tomllib, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "bench/work"
@@ -38,11 +38,25 @@ def openssh(tree):
     return None if (tree / ".fracture/compile_commands.json").exists() else "nothing captured"
 
 
+def is_program(text):
+    """Whether a file is a stand-alone test or generator: it has a `main` that no #if surrounds.
+    Library files often have one for a self-test, inside #ifdef."""
+    depth = 0
+    for line in text.splitlines():
+        if re.match(r"\s*#\s*if", line):
+            depth += 1
+        elif re.match(r"\s*#\s*endif", line):
+            depth -= 1
+        elif depth == 0 and re.match(r"\s*((int|void)\s+)?main\s*\(", line):
+            return True
+    return False
+
+
 def openssl(tree):
     """Old releases cannot be configured on arm64 macOS: write the database by hand."""
     database = []
     for source in sorted([*tree.glob("ssl/*.c"), *tree.glob("crypto/*.c"), *tree.glob("crypto/*/*.c")]):
-        if "int main(" in source.read_text(errors="replace"):
+        if re.search(r"(test|sha\d+t)\.c$", source.name) or is_program(source.read_text(errors="replace")):
             continue
         name = str(source.relative_to(tree))
         database.append({"directory": str(tree), "file": name,
@@ -230,4 +244,5 @@ def main():
             print(done.result(), flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()
