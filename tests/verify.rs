@@ -45,9 +45,14 @@ impl Project {
     }
 
     fn more(name: &str, sanitizer: &str) -> Project {
+        Project::of("more.c", name, sanitizer)
+    }
+
+    /// One file of `tests/verify`.
+    fn of(file: &str, name: &str, sanitizer: &str) -> Project {
         let p = Project::new(name);
-        let source = Path::new(REPO).join("tests/verify/more.c");
-        std::fs::copy(source, p.dir.join("src/more.c")).unwrap();
+        let source = Path::new(REPO).join("tests/verify").join(file);
+        std::fs::copy(source, p.dir.join("src").join(file)).unwrap();
         p.scan();
         p.build(sanitizer, &[]);
         p
@@ -142,6 +147,17 @@ fn a_matching_report_verifies_and_an_unrelated_one_does_not() {
     p.verifies(family, words, &["--", "./prog", "quota"]);
 
     p.verifies(Family::TrustBoundary, &["session_echo"], &["--", "./prog", "echo"]);
+}
+
+#[test]
+fn a_use_after_free_verifies_only_its_own_finding() {
+    let p = Project::of("freed.c", "freed", "address");
+    let words = &["`first`", "`finish`"];
+    for unrelated in ["second", "other"] {
+        let args = ["--", "./prog", unrelated];
+        p.refuses(Family::Lifetime, words, &args, "its stack does not contain `first`");
+    }
+    p.verifies(Family::Lifetime, words, &["--", "./prog", "first"]);
 }
 
 #[test]
