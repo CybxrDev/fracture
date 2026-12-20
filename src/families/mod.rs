@@ -120,6 +120,14 @@ impl Store {
                 .total_cmp(&a.confidence)
                 .then_with(|| a.id.cmp(&b.id))
         });
+        // A macro that evaluates its argument often repeats one mistake.
+        let (assumptions, index) = (&self.assumptions, &self.index);
+        let mut seen = std::collections::HashSet::new();
+        self.findings.retain(|f| {
+            let a = &assumptions[index[&f.assumption]];
+            let path: Vec<_> = f.path.iter().map(|e| (&e.func, &e.loc)).collect();
+            seen.insert(format!("{} {:?} {:?} {path:?}", f.title, a.subject, a.predicate))
+        });
         (self.assumptions, self.guarantees, self.findings)
     }
 

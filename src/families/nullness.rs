@@ -12,6 +12,8 @@
 //! ones ("not found"), because they matter much less. So are those for extreme
 //! input.
 
+mod known;
+
 use super::{FamilyAnalysis, Store};
 use crate::contract::*;
 use crate::ir::*;
@@ -1100,6 +1102,9 @@ impl<'a> Matcher<'a, '_> {
                 _ => "NULL on ordinary paths",
             };
             finding.factor(name, kind_factor(kind));
+            if known::content_was_tested(program, call, &t.func) {
+                finding.factor("the data it points into was tested before", 0.7);
+            }
             let certainty = t.confidence * way.map_or(1.0, |w| w.confidence);
             let need = need.zip(to_param).map(|(n, (t, ..))| (&**n, t));
             self.common_factors(&mut finding, certainty, need, mixed, hops);
