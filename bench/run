@@ -6,8 +6,10 @@
   bench/run score [ID...]     print the table; --markdown for docs/benchmarks.md
   -j N                        releases handled at the same time (default 2)
 
-A flaw counts as found when a finding of the expected family names one expected holder
-and, where providers are listed, one expected provider. It counts as told apart when no
+A flaw counts as found ("yes") when a finding of the expected family names one expected holder
+and, where providers are listed, one expected provider. "holder only" means that the best
+finding in the right function does not name a provider: it may be about something else, so
+read it before counting it. A flaw counts as told apart when no
 such finding remains in the fixed release. Rank is by confidence among all findings.
 """
 import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile, time, tomllib, urllib.request
@@ -145,8 +147,8 @@ def short(function):
     return function.rsplit("::", 1)[-1]
 
 
-def matches(result, target):
-    """Findings for the target's flaw as (rank, finding), best first."""
+def matches(result, target, whole=True):
+    """Findings for the target's flaw as (rank, finding), best first. Unless `whole`, naming a holder is enough."""
     holders = {h["function"] for h in target["expected"].get("holder", [])}
     providers = {p["function"] for p in target["expected"].get("provider", [])}
     assumptions = {a["id"]: a for a in result["assumptions"]}
@@ -158,7 +160,7 @@ def matches(result, target):
         on_path = {short(step["func"]) for step in f["path"]}
         held_by = {short(assumptions[f["assumption"]]["holder"])} | on_path
         provided_by = {short(f["violator"])} | on_path | {short(guarantees[g]["provider"]) for g in f["guarantees"]}
-        if held_by & holders and (not providers or provided_by & providers):
+        if held_by & holders and (not whole or not providers or provided_by & providers):
             yield rank, f
 
 
@@ -179,11 +181,13 @@ def score(targets, markdown):
             rows.append((t["cve"], t["family"], f"FAILED ({meta['exit']})" if meta else "NOT RUN", "", "", "", "", "", ""))
             continue
         hit = next(matches(result, t), None)
+        whole = hit is not None
+        hit = hit or next(matches(result, t, whole=False), None)
         fixed, _ = load(good)
-        left = next(matches(fixed, t), None) if fixed else None
+        left = next(matches(fixed, t, whole), None) if fixed else None
         after = "not run" if not fixed else f"still #{left[0]} ({left[1]['confidence']:.2f})" if left else "gone"
         strong = sum(f["classification"] != "potential_issue" for f in result["findings"])
-        rows.append((t["cve"], t["family"], "yes" if hit else "MISSED", f"{hit[0]}" if hit else "-",
+        rows.append((t["cve"], t["family"], "yes" if whole else "holder only" if hit else "MISSED", f"{hit[0]}" if hit else "-",
                      f"{hit[1]['confidence']:.2f}" if hit else "-", after if hit else "-",
                      str(len(result["findings"])), str(strong), f"{meta['seconds']:.0f} s"))
     if markdown:
