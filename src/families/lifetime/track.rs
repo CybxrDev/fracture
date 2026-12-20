@@ -674,6 +674,26 @@ impl<'a> Tracker<'a> {
         })
     }
 
+    /// Whether the callee frees an argument that is the address of a variable
+    /// or of a member. The first member does not count: its address is that of
+    /// the whole object.
+    fn frees_a_part(&self, args: &[Expr], g: FnIdx, o: &Outcome) -> bool {
+        args.iter().zip(&self.program.func(g).params).any(|(a, param)| {
+            let Expr::Addr { e } = strip_casts(a) else {
+                return false;
+            };
+            let part = match e.as_ref() {
+                Expr::Var { .. } => true,
+                Expr::Field { record, name, .. } => {
+                    let all = self.program.record(record).map(|r| &r.fields);
+                    all.and_then(|f| f.first()).is_some_and(|f| f.name != *name)
+                }
+                _ => false,
+            };
+            part && o.frees.contains_key(&Spot::var(Root::Param(param.name.as_str().into())))
+        })
+    }
+
     fn call_project(&self, at: Point, call: Call, g: FnIdx, before: &Path) -> Vec<Path> {
         let f = at.func;
         let summary = self.summaries.get(g);
@@ -688,6 +708,11 @@ impl<'a> Tracker<'a> {
             .iter()
             .filter(|o| self.possible(f, call.args, g, o, before))
             .collect();
+        // Part of a larger object cannot be freed by itself. If the callee
+        // does not always free it, some flag tells it not to.
+        let sound = |o: &&Outcome| !self.frees_a_part(call.args, g, o);
+        let sound: Vec<&Outcome> = possible.iter().copied().filter(sound).collect();
+        let possible = if sound.is_empty() { possible } else { sound };
         let mut out = vec![];
         for o in &possible {
             let mut p = before.clone();
