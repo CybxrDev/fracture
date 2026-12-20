@@ -1,10 +1,12 @@
 //! The command line.
 
+use crate::assist;
 use crate::capture;
 use crate::contract::{Classification, Family};
 use crate::frontend::{self, Inputs};
 use crate::graph::{self, Graph};
 use crate::program::Models;
+use crate::report::source::Sources;
 use crate::report::{self, Filter, Format, Report};
 use crate::scan::{self, ScanResult};
 use crate::verify;
@@ -32,6 +34,10 @@ enum Cmd {
     /// Export the assumption graph of the last scan in this directory, or
     /// follow one assumption through it.
     Graph(GraphArgs),
+    /// Ask an AI model, through a command of your choice, to explain findings,
+    /// suggest contracts and draft tests. This gives source code to that
+    /// command. Its answers are never findings.
+    Assist(AssistArgs),
     /// Run a build and record how it compiles each C file, for `scan`.
     Capture(CaptureArgs),
     /// Run a reproduction, and mark a finding verified if a sanitizer reports
@@ -60,6 +66,31 @@ struct GraphArgs {
 enum GraphFormat {
     Json,
     Dot,
+}
+
+#[derive(clap::Args)]
+struct AssistArgs {
+    /// Findings to ask about. Without any, the best of the first groups.
+    #[arg(value_name = "ID")]
+    findings: Vec<String>,
+    /// How many to ask about if none is named.
+    #[arg(long, value_name = "N", default_value = "3", value_parser = clap::value_parser!(u8).range(1..=20))]
+    top: u8,
+    /// What to ask for. Can be repeated; everything by default.
+    #[arg(long, value_enum)]
+    kind: Vec<assist::Kind>,
+    /// Shell command that gets the prompt as input and prints JSON. It runs in
+    /// an empty directory.
+    #[arg(long, value_name = "CMD", default_value = assist::DEFAULT_COMMAND)]
+    command: String,
+    /// Print the prompt and run nothing.
+    #[arg(long)]
+    show_prompt: bool,
+    /// Stop the command after this many seconds.
+    #[arg(long, value_name = "SECONDS", default_value = "300", value_parser = clap::value_parser!(u64).range(1..=86400))]
+    timeout: u64,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -183,6 +214,7 @@ pub fn main() -> ExitCode {
         Cmd::Scan(args) => run_scan(args),
         Cmd::Report(args) => run_report(args),
         Cmd::Graph(args) => run_graph(args),
+        Cmd::Assist(args) => run_assist(args),
         Cmd::Capture(args) => capture::run(&args.out, &args.build),
         Cmd::Verify(args) => run_verify(args),
     };
@@ -249,6 +281,59 @@ fn run_graph(args: GraphArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_assist(args: AssistArgs) -> Result<ExitCode, String> {
+    let dir = Path::new(".");
+    let result = ScanResult::load(dir)?;
+    let mut asked = vec![];
+    for id in &args.findings {
+        let f = result.findings.iter().find(|f| f.id == *id);
+        asked.push(f.ok_or_else(|| format!("the last scan has no finding `{id}`"))?);
+    }
+    if asked.is_empty() {
+        let everything = Report::new(&result, &Filter::default());
+        let best = everything.groups.iter().map(|g| g.members[0]);
+        asked = best.take(args.top.into()).collect();
+    }
+    if asked.is_empty() {
+        return Err("the last scan has no findings to ask about".into());
+    }
+    let kinds = match args.kind.is_empty() {
+        true => assist::Kind::value_variants(),
+        false => &args.kind[..],
+    };
+    let mut sources = Sources::new(saved_at(dir)?);
+    let prompt = assist::prompt(&result, &asked, kinds, &mut sources)
+        .map_err(|e| format!("cannot write the prompt: {e}"))?;
+    let mut out = std::io::stdout().lock();
+    if args.show_prompt {
+        finish_output(out.write_all(prompt.as_bytes()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprintln!(
+        "fracture: giving {} findings and the code around them to `{}`",
+        asked.len(),
+        args.command
+    );
+    let answer = assist::ask(&args.command, &prompt, Duration::from_secs(args.timeout))?;
+    let suggestions = assist::check(&result, &asked, &args.command, &answer, &mut sources)?;
+    let saved = suggestions.save(dir)?;
+    eprintln!("fracture: saved to {}", saved.display());
+    finish_output(match args.json {
+        true => serde_json::to_writer_pretty(&mut out, &suggestions)
+            .map_err(std::io::Error::from)
+            .and_then(|()| writeln!(out)),
+        false => suggestions.render(&asked, &mut out),
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// When the scan in `dir` was saved.
+fn saved_at(dir: &Path) -> Result<std::time::SystemTime, String> {
+    let saved = ScanResult::path(dir).metadata();
+    let time = saved.and_then(|m| m.modified());
+    time.map_err(|e| format!("cannot read the saved scan: {e}"))
+}
+
 /// The reader may close the pipe early, e.g. `| head`.
 fn finish_output(written: std::io::Result<()>) -> Result<(), String> {
     match written {
@@ -293,10 +378,7 @@ fn show(result: &ScanResult, view: &ViewArgs, finding: Option<&str>) -> Result<E
             .map_err(std::io::Error::from)
             .and_then(|()| writeln!(out))
     } else {
-        let scanned = ScanResult::path(Path::new("."))
-            .metadata()
-            .and_then(|m| m.modified())
-            .map_err(|e| format!("cannot read the saved scan: {e}"))?;
+        let scanned = saved_at(Path::new("."))?;
         let markdown = format == Format::Markdown;
         report::render(&mut out, &report, markdown, finding.is_some(), scanned)
     };

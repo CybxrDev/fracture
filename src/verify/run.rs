@@ -167,29 +167,10 @@ impl Runner {
     }
 
     fn wait(&self, mut command: Command) -> Result<String, String> {
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::os::unix::process::ExitStatusExt;
         let started = self.dir.join("started");
         let _ = std::fs::remove_file(&started);
-        // Its own process group, so that everything it starts can be stopped.
-        command.process_group(0);
-        stop_with_us();
-        let mut child = command.spawn().map_err(|e| format!("cannot run sh: {e}"))?;
-        let group = child.id() as i32;
-        GROUP.store(group, Ordering::SeqCst);
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => break None,
-            }
-        };
-        // SAFETY: plain system call. The group is ours: we made it above.
-        unsafe { kill(-group, SIGKILL) };
-        GROUP.store(0, Ordering::SeqCst);
-        let _ = child.wait();
+        let status = in_group(&mut command, self.timeout)?;
         if !started.exists() {
             return Err(match self.sandbox {
                 true => "the sandbox did not start, so nothing was run. To run the command \
@@ -318,6 +299,37 @@ fn atos_frame(line: &str) -> Frame {
         at,
         runtime: false,
     }
+}
+
+/// Runs a command in its own process group, so that everything it starts can
+/// be stopped. `None` if it was still running after `timeout`.
+pub(crate) fn in_group(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    stop_with_us();
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run sh: {e}"))?;
+    let group = child.id() as i32;
+    GROUP.store(group, Ordering::SeqCst);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    // SAFETY: plain system call. The group is ours: we made it above.
+    unsafe { kill(-group, SIGKILL) };
+    GROUP.store(0, Ordering::SeqCst);
+    let _ = child.wait();
+    Ok(status)
 }
 
 const SIGKILL: i32 = 9;

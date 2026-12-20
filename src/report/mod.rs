@@ -3,7 +3,7 @@
 
 mod focus;
 mod group;
-mod source;
+pub(crate) mod source;
 mod text;
 
 pub use text::{render, Format};

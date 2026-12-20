@@ -2,7 +2,7 @@
 //! verified if a report of it matches. See `docs/verify.md`.
 
 mod matching;
-mod run;
+pub(crate) mod run;
 mod sanitizer;
 
 use crate::contract::*;

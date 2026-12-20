@@ -85,7 +85,7 @@ fn component(name: &str) -> String {
     format!("component:{name}")
 }
 
-fn relative<'a>(file: &'a str, root: &str) -> &'a str {
+pub(crate) fn relative<'a>(file: &'a str, root: &str) -> &'a str {
     let root = root.trim_end_matches('/');
     let inside = file.strip_prefix(root).and_then(|f| f.strip_prefix('/'));
     inside.unwrap_or(file)

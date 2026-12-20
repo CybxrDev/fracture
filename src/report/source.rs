@@ -22,15 +22,24 @@ impl Sources {
         }
     }
 
+    /// One line as excerpts show it. `None` if there is no such line, or the
+    /// file cannot be quoted.
+    pub fn line(&mut self, file: &str, line: u32) -> Option<&str> {
+        let n = (line as usize).checked_sub(1)?;
+        self.lines(file).ok()?.get(n).map(String::as_str)
+    }
+
+    fn lines(&mut self, file: &str) -> Result<&[String], &'static str> {
+        let scanned = self.scanned;
+        let lines = self.files.entry(file.into());
+        let lines = lines.or_insert_with(|| read(file, scanned));
+        lines.as_deref().map_err(|why| *why)
+    }
+
     /// The line at `loc`, marked, with `around` lines on each side; or one
     /// line saying why there is none.
     pub fn excerpt(&mut self, loc: &Loc, around: usize) -> Vec<String> {
-        let scanned = self.scanned;
-        let file = self
-            .files
-            .entry(loc.file.clone())
-            .or_insert_with(|| read(&loc.file, scanned));
-        let lines = match file {
+        let lines = match self.lines(&loc.file) {
             Ok(lines) => lines,
             Err(why) => return vec![format!("({why})")],
         };
@@ -64,7 +73,7 @@ fn read(file: &str, scanned: SystemTime) -> Result<Vec<String>, &'static str> {
 
 /// Analysed code is not trusted: its control characters must not reach the
 /// reader's terminal.
-fn clean(line: &str) -> String {
+pub fn clean(line: &str) -> String {
     let mut out: String = line
         .replace('\t', "    ")
         .chars()
