@@ -130,6 +130,12 @@ fn normalise(mut atoms: Vec<Atom>) -> Vec<Atom> {
     atoms
 }
 
+/// Everything a value may be.
+fn all_values(atoms: &[Atom]) -> Ranges {
+    let all = atoms.iter().map(Atom::converted);
+    all.fold(Ranges::empty(), |all, r| all.union(&r))
+}
+
 fn is_unknown(atoms: &[Atom]) -> bool {
     atoms
         .iter()
@@ -201,6 +207,28 @@ struct Item {
     confidence: f64,
     steps: u32,
     programs: ProgramSet,
+    /// Only returned if these parameters, by index, have one of these values.
+    given: Given,
+}
+
+type Given = BTreeMap<usize, Ranges>;
+
+impl Item {
+    /// Whether a call with these arguments can return it. Arguments that are
+    /// missing may be anything.
+    fn possible(&self, args: &[Ranges]) -> bool {
+        let mut given = self.given.iter();
+        given.all(|(i, r)| args.get(*i).is_none_or(|a| a.is_empty() || overlap(a, r)))
+    }
+
+    /// Also returned under other conditions: only what both need remains.
+    fn also_given(&mut self, other: &Given) {
+        self.given.retain(|i, r| {
+            let both = other.get(i).map(|o| r.union(o));
+            *r = both.unwrap_or_else(Ranges::all);
+            !r.is_all()
+        });
+    }
 }
 
 /// What a function returns and what it means.
@@ -234,9 +262,10 @@ impl Domain {
             .any(|(lo, hi)| hi.abs_diff(*lo) > 4096)
     }
 
-    /// The most certain way to return `v` in one of these programs.
-    fn item(&self, v: i64, programs: &ProgramSet) -> Option<&Item> {
-        let with = self.items.iter();
+    /// The most certain way to return `v` in one of these programs, if called
+    /// with these arguments.
+    fn item(&self, v: i64, programs: &ProgramSet, args: &[Ranges]) -> Option<&Item> {
+        let with = self.items.iter().filter(|i| i.possible(args));
         let with = with.filter(|i| i.vals.contains(v) && i.programs.meets(programs));
         with.reduce(|a, b| {
             let better = (b.error, b.confidence, a.steps)
@@ -250,13 +279,15 @@ impl Domain {
         })
     }
 
-    /// Failure values that can come back in one of these programs.
-    fn failures_in(&self, programs: &ProgramSet) -> Ranges {
+    /// Failure values that can come back in one of these programs from a call
+    /// with these arguments.
+    fn failures_in(&self, programs: &ProgramSet, args: &[Ranges]) -> Ranges {
         let bad = self.fail.union(&self.odd);
         if self.items.is_empty() {
             return bad;
         }
-        let here = self.items.iter().filter(|i| i.programs.meets(programs));
+        let here = self.items.iter();
+        let here = here.filter(|i| i.programs.meets(programs) && i.possible(args));
         let all = here.fold(Ranges::empty(), |all, i| all.union(&i.vals));
         bad.intersect(&all)
     }
@@ -447,9 +478,15 @@ impl<'a> Values<'a> {
         let mut unknown_at: Option<Point> = None;
         let mut orders = false;
         let own = self.program.programs(f);
+        let params = self.kept_params(f);
         let flow = Flow::run(self.program, f, self);
         flow.replay(self.program, f, self, |at, step, st| {
             let Some(e) = returned(step) else { return };
+            let known = params.iter().filter_map(|(i, p)| {
+                let r = all_values(st.vals.get(p)?);
+                (!r.is_all()).then_some((*i, r))
+            });
+            let given: Given = known.collect();
             for a in self.eval(at, e, st) {
                 if let Origin::Call(c) = a.from {
                     let targets = self.targets(f, c);
@@ -477,12 +514,39 @@ impl<'a> Values<'a> {
                         confidence: 1.0,
                         steps: 0,
                         programs: self.program.programs(f).clone(),
+                        given: given.clone(),
                     });
                 }
             }
         });
         self.interpret(f, &mut d, orders, unknown_at);
         d
+    }
+
+    /// Parameters that keep their value: never assigned, address never taken.
+    fn kept_params(&self, f: FnIdx) -> Vec<(usize, Place)> {
+        let func = self.program.func(f);
+        let mut changed: BTreeSet<Place> = BTreeSet::new();
+        for s in func.blocks.iter().flat_map(|b| &b.stmts) {
+            match &s.kind {
+                StmtKind::Assign { dst, .. } | StmtKind::Call { dst: Some(dst), .. } => {
+                    changed.extend(Place::of(dst));
+                }
+                _ => {}
+            }
+        }
+        let terms = func.blocks.iter().filter_map(|b| term_expr(&b.term));
+        let stmts = func.blocks.iter().flat_map(|b| &b.stmts);
+        for e in stmts.flat_map(stmt_exprs).chain(terms) {
+            walk(e, &mut |e| {
+                if let Expr::Addr { e } = e {
+                    changed.extend(Place::of(e));
+                }
+            });
+        }
+        let params = func.params.iter().enumerate();
+        let places = params.map(|(i, p)| (i, Place::var(Root::Param(p.name.as_str().into()))));
+        places.filter(|(_, p)| !changed.contains(p)).collect()
     }
 
     /// Adds what `f` returns when it returns the result `a` of calling `t`.
@@ -513,6 +577,7 @@ impl<'a> Values<'a> {
                     confidence: t.confidence * confidence,
                     steps: steps + 1,
                     programs: t.programs.intersect(programs),
+                    given: Given::new(),
                 });
             }
         };
@@ -714,10 +779,12 @@ impl Domain {
                 && old.steps <= new.steps
                 && new.programs.is_subset(&old.programs);
             if covers && new.vals.is_subset(&old.vals) {
+                old.also_given(&new.given);
                 return;
             }
             // Equally good apart from the length of the way.
             if (old.confidence, &old.programs) == (new.confidence, &new.programs) {
+                old.also_given(&new.given);
                 old.vals = old.vals.union(&new.vals);
                 old.steps = old.steps.min(new.steps);
                 return;
@@ -749,6 +816,7 @@ impl Domain {
                 confidence: 1.0,
                 steps: 0,
                 programs: programs.clone(),
+                given: Given::new(),
             });
         }
     }
@@ -897,6 +965,8 @@ struct Use {
     read: bool,
     /// The call is made while handling an earlier failure.
     failing: bool,
+    /// What each argument may be.
+    args: Vec<Ranges>,
 }
 
 impl Use {
@@ -1054,7 +1124,10 @@ impl Collector<'_> {
                             }
                         }
                     }
+                    let given = args.iter().map(|a| all_values(&self.values.eval(at, a, st)));
+                    let given = given.collect();
                     let u = self.uses.entry((at.block, at.stmt)).or_default();
+                    u.args = given;
                     u.failing = st.failing;
                     u.read |= dst.as_ref().is_some_and(|d| !private(d));
                 }
@@ -1376,7 +1449,7 @@ impl<'a> Matcher<'a, '_> {
             test: test.clone(),
             kind,
         };
-        for part in u.parts(&d.failures_in(&t.programs)) {
+        for part in u.parts(&d.failures_in(&t.programs, &u.args)) {
             let lost = part.minus(&handed_on);
             if lost.is_empty() || !u.cell(sample(&lost)).contains(ANYTHING) {
                 continue;
@@ -1536,7 +1609,7 @@ impl<'a> Matcher<'a, '_> {
             }
         }
 
-        let item = d.item(v, &s.target.programs);
+        let item = d.item(v, &s.target.programs, &u.args);
         if s.kind != Kind::Boolean {
             if item.is_none_or(|i| i.error) {
                 factor("returned after a failure".into(), 0.95);
@@ -1597,7 +1670,7 @@ impl<'a> Matcher<'a, '_> {
         a.evidence.push(Evidence::new(loc, holder, note));
         a.confidence = 0.9 * s.target.confidence;
 
-        let mut path = self.origin(s.target, v);
+        let mut path = self.origin(s.target, v, &self.uses[&at].args);
         path.push(Evidence::new(
             program.loc(at),
             holder,
@@ -1769,7 +1842,7 @@ impl<'a> Matcher<'a, '_> {
             ),
         );
         finding.cwe = Some(252);
-        finding.path = self.origin(t, sample(&fail));
+        finding.path = self.origin(t, sample(&fail), &[]);
         finding.path.extend(evidence);
         finding.factor("ignored on purpose or by mistake", 0.5);
         finding.factor(
@@ -1816,18 +1889,20 @@ impl<'a> Matcher<'a, '_> {
     }
 
     /// The statements that hand `v` up to the caller of `t`, origin first.
-    fn origin(&self, t: &Target, v: i64) -> Vec<Evidence> {
+    fn origin(&self, t: &Target, v: i64, args: &[Ranges]) -> Vec<Evidence> {
         let program = self.program();
         let mut out = vec![];
         let mut seen = vec![];
         let mut cur = t.func.def();
         let mut programs = t.programs.clone();
+        let mut args = args;
         while let Some(g) = cur.filter(|g| !seen.contains(g)) {
             seen.push(g);
-            let Some(item) = self.values.domains.get(g).item(v, &programs) else {
+            let Some(item) = self.values.domains.get(g).item(v, &programs, args) else {
                 break;
             };
             programs = programs.intersect(&item.programs);
+            args = &[];
             let id = &program.func(g).id;
             let value = match Domain::is_vague(&item.vals) {
                 true => describe(&item.vals),
