@@ -10,8 +10,11 @@ fn scan(fixture: &str) -> ScanResult {
     let case = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/trust-boundary")
         .join(fixture);
+    // Tests run at the same time, some on the same fixture.
+    let test = std::thread::current().name().unwrap().to_string();
     let work = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("trust-boundary")
+        .join(test)
         .join(fixture);
     std::fs::create_dir_all(&work).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_fracture"))
