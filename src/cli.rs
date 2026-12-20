@@ -6,11 +6,13 @@ use crate::frontend::{self, Inputs};
 use crate::program::Models;
 use crate::report::{self, Filter, Format, Report};
 use crate::scan::{self, ScanResult};
+use crate::verify;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -28,6 +30,32 @@ enum Cmd {
     Report(ReportArgs),
     /// Run a build and record how it compiles each C file, for `scan`.
     Capture(CaptureArgs),
+    /// Run a reproduction, and mark a finding verified if a sanitizer reports
+    /// the same problem in the same place.
+    Verify(VerifyArgs),
+}
+
+#[derive(clap::Args)]
+struct VerifyArgs {
+    /// The finding, as `scan` and `report` print it.
+    #[arg(value_name = "ID")]
+    finding: String,
+    /// Run the command again and again, each time with another of the
+    /// program's allocations failing. macOS only.
+    #[arg(long)]
+    fail_alloc: bool,
+    /// Run the command with your own rights: it can then change your files,
+    /// use the network and stop your programs.
+    #[arg(long)]
+    no_sandbox: bool,
+    /// Stop a run after this many seconds.
+    #[arg(long, value_name = "SECONDS", default_value = "60", value_parser = clap::value_parser!(u64).range(1..=86400))]
+    timeout: u64,
+    /// The command to run, such as `./prog input`. Build the program with -g
+    /// and a sanitizer first. In the sandbox it can only write to
+    /// .fracture/verify; TMPDIR is in there.
+    #[arg(last = true, required = true, value_name = "CMD")]
+    command: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -115,7 +143,7 @@ fn confidence(s: &str) -> Result<f64, String> {
 }
 
 /// Parses the command line and runs it. Exit codes: 0 when the command
-/// worked, 1 when `--fail-on` applies, 2 when the command failed.
+/// worked, 1 when `--fail-on` applies or `verify` did not verify, 2 when the command failed.
 pub fn main() -> ExitCode {
     if let Some(code) = capture::shim() {
         return code;
@@ -124,6 +152,7 @@ pub fn main() -> ExitCode {
         Cmd::Scan(args) => run_scan(args),
         Cmd::Report(args) => run_report(args),
         Cmd::Capture(args) => capture::run(&args.out, &args.build),
+        Cmd::Verify(args) => run_verify(args),
     };
     match result {
         Ok(code) => code,
@@ -151,14 +180,27 @@ fn run_scan(args: ScanArgs) -> Result<ExitCode, String> {
     let loaded = frontend::load(&inputs, Path::new(".fracture/fir"), models)?;
     let mut result = scan::analyze(&loaded.program, &args.view.family);
     result.failed = loaded.failed;
+    verify::apply(&mut result, Path::new("."))?;
     let saved = result.save(Path::new("."))?;
     eprintln!("fracture: saved to {}", saved.display());
     show(&result, &args.view, None)
 }
 
 fn run_report(args: ReportArgs) -> Result<ExitCode, String> {
-    let result = ScanResult::load(Path::new("."))?;
+    let mut result = ScanResult::load(Path::new("."))?;
+    verify::apply(&mut result, Path::new("."))?;
     show(&result, &args.view, args.finding.as_deref())
+}
+
+/// Exit code 1 means that the finding was not verified.
+fn run_verify(args: VerifyArgs) -> Result<ExitCode, String> {
+    let options = verify::Options {
+        fail_alloc: args.fail_alloc,
+        sandbox: !args.no_sandbox,
+        timeout: Duration::from_secs(args.timeout),
+    };
+    let verified = verify::verify(&args.finding, &args.command, &options)?;
+    Ok(ExitCode::from(u8::from(!verified)))
 }
 
 /// Prints a saved result and decides the exit code.

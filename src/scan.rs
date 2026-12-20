@@ -3,6 +3,7 @@
 use crate::contract::*;
 use crate::families::{self, Store};
 use crate::program::Program;
+use crate::verify;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -51,7 +52,8 @@ pub fn analyze(program: &Program, only: &[Family]) -> ScanResult {
             ran.push(f.family());
         }
     }
-    let (assumptions, guarantees, findings) = store.finish();
+    let (assumptions, guarantees, mut findings) = store.finish();
+    verify::mark_code(program, &assumptions, &guarantees, &mut findings);
     ScanResult {
         version: RESULT_VERSION,
         root: program.root.clone(),

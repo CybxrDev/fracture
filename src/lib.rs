@@ -15,3 +15,4 @@ pub mod report;
 pub mod scan;
 #[doc(hidden)]
 pub mod testkit;
+pub mod verify;

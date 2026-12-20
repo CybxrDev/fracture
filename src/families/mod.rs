@@ -163,7 +163,7 @@ fn predicate_kind(p: &Predicate) -> &'static str {
 
 /// FNV-1a, because ids must not change between versions of the standard
 /// library.
-fn hash(parts: &[&str]) -> u64 {
+pub(crate) fn hash(parts: &[&str]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for part in parts {
         for b in part.bytes().chain([0]) {

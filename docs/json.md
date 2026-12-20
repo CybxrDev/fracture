@@ -37,7 +37,8 @@ A group has `about`, what its findings have in common, and `members`, their ids 
 | `factors` | Named multipliers, `name` and `value`, whose product is the confidence |
 | `confidence` | 0 to 1 |
 | `classification` | `potential_issue`, `strong_candidate` (confidence 0.7 or more) or `verified_vulnerability` |
-| `verification` | Null, or the run that supports it: `tool`, `command`, `report` (the tool's summary line) and `matched` |
+| `code` | Hash of the code of the functions involved. A verification holds as long as it is the same |
+| `verification` | Null, or the run that supports it (`docs/verify.md`): `tool`, `command`, `report` (the tool's summary line) and `matched` (what agrees with the finding) |
 
 ## Assumption and guarantee
 
@@ -88,7 +89,7 @@ A predicate says what `is` the case:
 | Code | Meaning |
 | --- | --- |
 | 0 | The command worked, with or without findings |
-| 1 | `--fail-on potential`, `strong` or `verified` was given and a selected finding is at least that strong, also if `--limit` hides it |
+| 1 | `--fail-on potential`, `strong` or `verified` was given and a selected finding is at least that strong, also if `--limit` hides it. For `verify`: the finding was not verified |
 | 2 | The command failed, or its arguments are wrong |
 
 Files that could not be analysed do not change the exit code. They are in `failed`.

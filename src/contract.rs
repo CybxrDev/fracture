@@ -150,6 +150,10 @@ pub struct Finding {
     pub factors: Vec<Factor>,
     pub confidence: f64,
     pub classification: Classification,
+    /// Hash of the functions involved. A verification holds while it is the
+    /// same.
+    #[serde(default)]
+    pub code: String,
     #[serde(default)]
     pub verification: Option<Verification>,
 }
@@ -300,6 +304,7 @@ impl Finding {
             factors: vec![],
             confidence: 1.0,
             classification: Classification::of(1.0),
+            code: String::new(),
             verification: None,
         }
     }
