@@ -233,10 +233,21 @@ impl Path {
         }
     }
 
-    fn open(&mut self, p: &Place) {
-        for n in self.aliases.names(p) {
+    fn open(&mut self, names: &Names, p: &Place) {
+        let mut opened = self.aliases.names(p);
+        // `pipe(p)` with a pointer opens `p[0]` and `p[1]`.
+        for n in opened.clone() {
+            if n.path.last() == Some(&Proj::Deref) {
+                let mut all = n;
+                all.path.pop();
+                opened.push(all.then(Proj::Index(None)));
+            }
+        }
+        for n in opened {
             self.handles.kill(&n);
             self.set(&n);
+            // Closing it later is not closing what the caller had.
+            self.changed.assign(names, &n);
         }
     }
 
@@ -256,8 +267,9 @@ impl Path {
             .handles
             .iter()
             .any(|(q, s)| *s == Status::Raw && contains(q, &p));
+        // An element with an unknown index may be this one.
         let mut set = self.handles.iter().filter(|(_, s)| **s == Status::Set);
-        raw && !set.any(|(q, _)| contains(&p, q) || contains(q, &p))
+        raw && !set.any(|(q, _)| p.is_within(q) || q.is_within(&p))
     }
 
     /// The caller's name for a value that has not changed since the start.
@@ -390,13 +402,27 @@ impl<'a> Tracker<'a> {
     }
 
     /// A place of the callee `g` as the caller names it.
-    fn translate(&self, g: FnIdx, p: &Place, args: &[Expr]) -> Option<Place> {
+    fn translate(&self, f: FnIdx, g: FnIdx, p: &Place, args: &[Expr]) -> Option<Place> {
         let Root::Param(n) = &p.root else {
             return Some(p.clone());
         };
         let arg = strip_casts(args.get(self.program.param_index(g, n)? as usize)?);
         let (mut out, rest) = match (arg, p.path.first()) {
-            (Expr::Addr { e }, Some(Proj::Deref)) => (Place::of(e)?, &p.path[1..]),
+            (Expr::Addr { e }, Some(Proj::Deref)) => {
+                // `void *` leads to different things in different calls: what
+                // the callee does with a structure is not done to a number.
+                if let Some(Proj::Field { record, .. }) = p.path.get(1) {
+                    let other = self.program.type_of(f, e).is_some_and(|t| match t.kind {
+                        TyKind::Ptr | TyKind::Int | TyKind::Float => true,
+                        TyKind::Record => t.record.as_deref().is_some_and(|r| *r != **record),
+                        _ => false,
+                    });
+                    if other {
+                        return None;
+                    }
+                }
+                (Place::of(e)?, &p.path[1..])
+            }
             (e, _) => (Place::of(e)?, &p.path[..]),
         };
         out.path.extend_from_slice(rest);
@@ -431,12 +457,13 @@ impl<'a> Tracker<'a> {
             }
             let Some(g) = t.func.def() else { continue };
             for ((p, closes), e) in &self.done.get(g).effects {
-                let Some(place) = self.translate(g, p, call.args) else {
+                let Some(place) = self.translate(at.func, g, p, call.args) else {
                     continue;
                 };
                 let guards = e.guards.iter();
-                let guards =
-                    guards.filter_map(|(p, r)| Some((self.translate(g, p, call.args)?, r.clone())));
+                let guards = guards.filter_map(|(p, r)| {
+                    Some((self.translate(at.func, g, p, call.args)?, r.clone()))
+                });
                 out.push(Need {
                     place,
                     kind: e.kind.clone(),
@@ -632,7 +659,7 @@ impl<'a> Tracker<'a> {
             }
             path.aliases.call(stmt, true);
         } else if !defs.is_empty() {
-            self.clobbered(&defs, call.args, &mut path);
+            self.clobbered(at.func, &defs, call.args, &mut path);
         } else {
             // Its effect on handles is in the model, but a library may fill
             // in what it is given.
@@ -668,7 +695,7 @@ impl<'a> Tracker<'a> {
                     continue;
                 };
                 match op {
-                    HandleAction::Open => path.open(&p),
+                    HandleAction::Open => path.open(self.names, &p),
                     HandleAction::Close => {
                         path.close(
                             &p,
@@ -692,7 +719,7 @@ impl<'a> Tracker<'a> {
             .filter(|g| !self.done.get(**g).outcomes.is_empty());
         for g in known {
             for o in &self.done.get(*g).outcomes {
-                let translate = |p: &Place| self.translate(*g, p, call.args);
+                let translate = |p: &Place| self.translate(at.func, *g, p, call.args);
                 let possible = o
                     .vals
                     .iter()
@@ -742,7 +769,7 @@ impl<'a> Tracker<'a> {
     }
 
     /// Forgets the fields and globals project functions may write.
-    fn clobbered(&self, defs: &[FnIdx], args: &[Expr], path: &mut Path) {
+    fn clobbered(&self, f: FnIdx, defs: &[FnIdx], args: &[Expr], path: &mut Path) {
         for g in defs {
             let traits = self.traits.get(*g);
             let written: Vec<Place> = {
@@ -764,7 +791,13 @@ impl<'a> Tracker<'a> {
             for (a, i) in args.iter().zip(0..) {
                 let (object, whole) = match strip_casts(a) {
                     Expr::Addr { e } => (Place::of(e), true),
-                    e => (Place::of(e).map(|p| p.then(Proj::Deref)), false),
+                    e => {
+                        let ty = self.program.type_of(f, e).map(|t| t.kind);
+                        let array = ty == Some(TyKind::Array);
+                        let p = Place::of(e);
+                        let object = p.map(|p| if array { p } else { p.then(Proj::Deref) });
+                        (object, array)
+                    }
                 };
                 let Some(object) = object else { continue };
                 let empty = vec![];

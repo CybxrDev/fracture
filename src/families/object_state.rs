@@ -421,6 +421,8 @@ enum About {
 
 struct Candidate {
     key: Key,
+    /// The function with the use, if its callers are blamed.
+    helper: Option<FnIdx>,
     finding: Finding,
     extra: Vec<Evidence>,
 }
@@ -639,10 +641,14 @@ impl<'a> HabitMatcher<'a, '_> {
             );
             out.factor(r.relevance.0, r.relevance.1);
             out.factor("a rule read off other code, not a documented one", 0.9);
+            let done = matches!(r.want, Want::Called(..) | Want::Is(Topic::Result(..), _));
+            if m.open && done {
+                out.factor("its callers are not here, and may have done it", 0.8);
+            }
             if m.certainty < 1.0 {
                 out.factor("certainty of the call targets", m.certainty);
             }
-            self.keep(f, about, r.key, out);
+            self.keep(f, about, r.key, m.helper(), out);
         }
     }
 
@@ -718,18 +724,18 @@ impl<'a> HabitMatcher<'a, '_> {
         if i.miss.certainty < 1.0 {
             out.factor("certainty of the call targets", i.miss.certainty);
         }
-        self.keep(f, About::Field(i.state), key, out);
+        self.keep(f, About::Field(i.state), key, i.miss.helper(), out);
     }
 
     /// Forgetting one thing is one mistake, whatever is done afterwards.
-    fn keep(&mut self, f: FnIdx, about: About, key: Key, finding: Finding) {
+    fn keep(&mut self, f: FnIdx, about: About, key: Key, helper: Option<FnIdx>, finding: Finding) {
         match self.found.get_mut(&(f, about)) {
             Some(old) if old.finding.confidence >= finding.confidence => {
                 old.extra.extend(finding.path.last().cloned());
             }
             Some(old) => {
                 old.extra.extend(old.finding.path.last().cloned());
-                (old.finding, old.key) = (finding, key);
+                (old.finding, old.key, old.helper) = (finding, key, helper);
             }
             None => {
                 let extra = vec![];
@@ -737,6 +743,7 @@ impl<'a> HabitMatcher<'a, '_> {
                     (f, about),
                     Candidate {
                         key,
+                        helper,
                         finding,
                         extra,
                     },
@@ -747,14 +754,37 @@ impl<'a> HabitMatcher<'a, '_> {
 
     fn report(self) {
         // Several tests missing before one use: the most common one will do.
-        let mut best: BTreeMap<(FnIdx, Key), Candidate> = BTreeMap::new();
-        for ((f, _), c) in self.found {
+        let mut best: BTreeMap<(FnIdx, Key), (About, Candidate)> = BTreeMap::new();
+        for ((f, about), c) in self.found {
             let old = best.get(&(f, c.key));
-            if old.is_none_or(|o| o.finding.confidence < c.finding.confidence) {
-                best.insert((f, c.key), c);
+            if old.is_none_or(|(_, o)| o.finding.confidence < c.finding.confidence) {
+                best.insert((f, c.key), (about, c));
             }
         }
-        for mut c in best.into_values() {
+        // Several callers of one function that all forget the same thing are
+        // one mistake: that function could look itself.
+        let mut shared: BTreeMap<(FnIdx, About), usize> = BTreeMap::new();
+        let mut kept: Vec<Candidate> = vec![];
+        for (about, c) in best.into_values() {
+            let Some(helper) = c.helper else {
+                kept.push(c);
+                continue;
+            };
+            let Some(&n) = shared.get(&(helper, about)) else {
+                shared.insert((helper, about), kept.len());
+                kept.push(c);
+                continue;
+            };
+            // The examples come first, then the calls.
+            let old = &mut kept[n];
+            let (gone, stays) = match c.finding.confidence > old.finding.confidence {
+                true => (std::mem::replace(old, c), old),
+                false => (c, old),
+            };
+            stays.extra.extend(gone.finding.path.get(1).cloned());
+            stays.extra.extend(gone.extra);
+        }
+        for mut c in kept {
             c.extra.sort_by(|a, b| a.loc.cmp(&b.loc));
             c.extra.dedup();
             c.extra.truncate(5);

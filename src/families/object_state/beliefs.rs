@@ -4,7 +4,7 @@
 use super::facts::*;
 use crate::ir::*;
 use crate::program::*;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -47,6 +47,9 @@ enum Local {
     No,
     /// Something was done that may amount to it.
     Unclear,
+    /// The state was looked at, but only to refuse one that is entered from
+    /// anywhere.
+    Passed,
 }
 
 /// Who established something at a use, and who did not.
@@ -59,6 +62,10 @@ pub struct Answer {
     pub no: Vec<(Vec<Point>, f64)>,
 }
 
+/// Fields that work as state machines, with the states that are entered from
+/// anywhere, such as an error.
+pub type States = BTreeMap<FieldId, BTreeSet<i64>>;
+
 type Asked = (Place, FnIdx, Want);
 
 /// Decides whether something was established before a use.
@@ -70,6 +77,8 @@ pub struct Judge<'a> {
     /// Calls by target: (caller, number of the call, certainty).
     callers: HashMap<FnIdx, Vec<(FnIdx, usize, f64)>>,
     answers: RefCell<HashMap<Asked, Option<Rc<Answer>>>>,
+    /// Known once somebody has looked for them.
+    pub states: OnceCell<States>,
 }
 
 impl<'a> Judge<'a> {
@@ -97,6 +106,7 @@ impl<'a> Judge<'a> {
             facts,
             callers,
             answers: RefCell::default(),
+            states: OnceCell::new(),
         }
     }
 
@@ -114,7 +124,7 @@ impl<'a> Judge<'a> {
     fn local(&self, f: FnIdx, u: &Use, want: &Want) -> Local {
         let facts = &self.facts(f).facts;
         let mut now = Ranges::all();
-        let mut near = false;
+        let (mut near, mut passed) = (false, false);
         // A value from a field is tested as that field.
         let whose = u.value.and_then(|v| self.names.split(v));
         for &(i, must) in u.known {
@@ -174,15 +184,26 @@ impl<'a> Judge<'a> {
                 (Want::Called(h, i), Known::Called(g, j)) if (h, i) == (g, j) && must && about => {
                     return Local::Yes;
                 }
-                (Want::Looked(x), Known::Is(Topic::Field(y, _), _))
-                | (Want::Looked(x), Known::Looked(Topic::Field(y, _)))
-                    if x == y =>
+                (Want::Looked(x), Known::Is(Topic::Field(y, m), r)) if x == y => {
+                    let required = must && single(r).is_some();
+                    if m.is_some() || required || !self.only_excludes_exits(*x, r) {
+                        return Local::Yes;
+                    }
+                    passed = true;
+                }
+                // Asked through a function, and the answer was heeded.
+                (Want::Looked(x), Known::Is(Topic::Result(g, i), _))
+                    if self.traits(*g, *i).is_some_and(|t| has(&t.tests, *x)) =>
                 {
                     return Local::Yes;
                 }
-                (Want::Looked(x), Known::Called(g, i))
-                    if self.traits(*g, *i).is_some_and(|t| has(&t.tests, *x)) =>
+                // Another state of the same object may imply this one.
+                (Want::Looked(_), Known::Is(Topic::Field(y, None), _))
+                    if must && about && self.states.get().is_some_and(|s| s.contains_key(y)) =>
                 {
+                    near = true;
+                }
+                (Want::Looked(x), Known::Looked(Topic::Field(y, _))) if x == y => {
                     return Local::Yes;
                 }
                 _ => near |= self.resembles(want, what),
@@ -190,9 +211,18 @@ impl<'a> Judge<'a> {
         }
         match want {
             Want::Is(_, r) if !now.is_all() && now.is_subset(r) => Local::Yes,
+            _ if passed => Local::Passed,
             _ if near => Local::Unclear,
             _ => Local::No,
         }
+    }
+
+    /// Whether a test only tells a state that is entered from anywhere from
+    /// all others. "No error so far" does not say which step comes next.
+    fn only_excludes_exits(&self, x: FieldId, r: &Ranges) -> bool {
+        let exits = self.states.get().and_then(|s| s.get(&x));
+        let one = single(r).or_else(|| single(&r.complement()));
+        one.is_some_and(|v| exits.is_some_and(|e| e.contains(&v)))
     }
 
     /// Whether something done to the object, on any path, may amount to what
@@ -247,6 +277,20 @@ impl<'a> Judge<'a> {
             || facts.freed.iter().any(|x| p.is_within(x) || contains(p, x))
     }
 
+    /// Whether the object comes from outside of the program: `f` is not
+    /// called here, and hands on what it was given.
+    fn given(&self, f: FnIdx, u: &Use, chain: &[Point]) -> bool {
+        let own = |p: &Place| matches!(p.root, Root::Param(_));
+        let from_caller = match chain.first() {
+            None => u.base.or(u.value).is_some_and(own),
+            Some(at) => {
+                let call = self.facts(f).calls.iter().find(|c| c.at == *at);
+                call.is_some_and(|c| c.args.iter().any(|a| a.object.as_ref().is_some_and(own)))
+            }
+        };
+        from_caller && !self.program.func(f).internal && !self.callers.contains_key(&f)
+    }
+
     /// Who did what is wanted before this use: the function itself, or those
     /// that call it. `None` if nothing can be said.
     pub fn ask(&self, u: &Use, want: &Want) -> Option<Rc<Answer>> {
@@ -263,12 +307,39 @@ impl<'a> Judge<'a> {
                 }))
             }
             Local::Unclear => return None,
+            // Whoever passes the object on in all other states leaves it to
+            // the code behind to know the right one.
+            Local::Passed => {
+                return Some(Rc::new(Answer {
+                    yes: BTreeMap::new(),
+                    no: vec![(vec![], 1.0)],
+                }))
+            }
             Local::No => {}
         }
         let subject = match want {
             Want::Is(Topic::Value, _) => u.value?,
             _ => u.base?,
         };
+        // Whatever runs earlier may have prepared what outlives the call:
+        // a global, or an object that another one keeps.
+        let by_code = matches!(
+            want,
+            Want::Called(..) | Want::Is(Topic::Value | Topic::Result(..), _)
+        );
+        // Whether a call here can fail with this value is for the family that
+        // looks at results.
+        let sentinel = |r: &Ranges| single(&r.complement()).is_some();
+        let made_here = matches!(subject.root, Root::Local(_) | Root::Temp(_));
+        if made_here
+            && subject.path.is_empty()
+            && matches!(want, Want::Is(Topic::Value, r) if sentinel(r))
+        {
+            return None;
+        }
+        if by_code && subject.is_global() || matches!(want, Want::Called(..)) && is_kept(subject) {
+            return None;
+        }
         if self.private(f, subject) {
             return None;
         }
@@ -359,17 +430,31 @@ impl<'a> Judge<'a> {
     }
 }
 
+/// Whether an object is reached through a pointer in another one.
+fn is_kept(p: &Place) -> bool {
+    let field = p.path.iter().position(|x| matches!(x, Proj::Field { .. }));
+    field.is_some_and(|n| p.path[n..].contains(&Proj::Deref))
+}
+
 /// A use without what the others establish.
 pub struct Miss {
     pub at: Point,
     /// Calls from the function to blame to the use, outermost first.
     pub chain: Vec<Point>,
     pub certainty: f64,
+    /// Nothing here calls the function, and it was given the object: its
+    /// callers are elsewhere, and may have done it.
+    pub open: bool,
 }
 
 impl Miss {
     pub fn blamed(&self) -> FnIdx {
         self.chain.first().map_or(self.at.func, |c| c.func)
+    }
+
+    /// The function with the use, if one that calls it is blamed.
+    pub fn helper(&self) -> Option<FnIdx> {
+        (!self.chain.is_empty()).then_some(self.at.func)
     }
 }
 
@@ -393,6 +478,7 @@ impl Rule {
 /// Puts one rule to every use.
 pub fn poll<'u>(
     judge: &Judge,
+    key: Key,
     uses: impl Iterator<Item = &'u Use<'u>>,
     want: &Want,
 ) -> (BTreeMap<FnIdx, Point>, BTreeMap<FnIdx, Miss>) {
@@ -402,6 +488,13 @@ pub fn poll<'u>(
         // Whether a pointer can be NULL is the nullness family's question,
         // unless it was kept in a field: then only habits can tell.
         let by_value = matches!(want, Want::Is(Topic::Value, _));
+        // Code that computes with a length, say, takes it into account.
+        if let (Key::Follow(x), Want::Is(Topic::Field(y, _), _)) = (key, want) {
+            let events = &judge.facts(u.at.func).events;
+            if x != *y && events.iter().any(|e| e.key == Key::Read(*y)) {
+                continue;
+            }
+        }
         if by_value && u.base.is_some() && !u.value.is_some_and(|v| judge.names.split(v).is_some())
         {
             continue;
@@ -417,6 +510,7 @@ pub fn poll<'u>(
                 at: u.at,
                 chain: chain.clone(),
                 certainty: *certainty,
+                open: judge.given(chain.first().map_or(u.at.func, |c| c.func), u, chain),
             };
             let slot = misses.entry(m.blamed());
             slot.or_insert(m);
@@ -495,7 +589,7 @@ pub fn rules(judge: &Judge, all: &BTreeMap<Key, Vec<Use>>) -> Vec<Rule> {
             let Some(relevance) = relevance(judge, *key, &want) else {
                 continue;
             };
-            let (held, misses) = poll(judge, uses.iter(), &want);
+            let (held, misses) = poll(judge, *key, uses.iter(), &want);
             let rule = Rule {
                 key: *key,
                 want,
@@ -622,6 +716,12 @@ fn relevance(judge: &Judge, key: Key, want: &Want) -> Option<(&'static str, f64)
         },
         Key::Call(g, i) => {
             let Some(t) = judge.traits(g, i) else {
+                // One of a varying number of arguments, such as a string to
+                // print: the function is known, but not what it is for.
+                let varying = |f: FnId| judge.names.func_ref(f).def().is_some();
+                if varying(g) || matches!(want, Want::Called(h, _) if varying(*h)) {
+                    return None;
+                }
                 // Two functions nobody described: only their order is known.
                 return match want {
                     Want::Called(h, j) if judge.traits(*h, *j).is_none() => {
@@ -635,7 +735,15 @@ fn relevance(judge: &Judge, key: Key, want: &Want) -> Option<(&'static str, f64)
                 };
             };
             match want {
-                Want::Is(Topic::Value, _) => (!t.tested).then_some(("the argument is tested", 1.0)),
+                Want::Is(Topic::Value, r) => {
+                    // A pointer that is only passed on, to be copied or freed:
+                    // whether it may be NULL is not a habit.
+                    let pointer = param_kind(judge, g, i) == Some(TyKind::Ptr);
+                    let used = !t.reads.is_empty() || !t.writes.is_empty();
+                    let null = single(&r.complement()) == Some(0);
+                    (!t.tested && !(pointer && null && !used))
+                        .then_some(("the argument is tested", 1.0))
+                }
                 Want::Is(Topic::Field(x, _), _) if has(&t.tests, *x) => None,
                 Want::Is(Topic::Field(x, _), _) if has(&t.reads, *x) => {
                     connected("the function called uses the tested field")
@@ -650,7 +758,10 @@ fn relevance(judge: &Judge, key: Key, want: &Want) -> Option<(&'static str, f64)
                         return None;
                     }
                     let tests = &judge.traits(*h, *j)?.tests;
-                    (!meet(tests, &t.tests) && !tests.is_empty())
+                    // Finding something by way of the object says that the
+                    // thing exists, not what state the object is in.
+                    let looks_up = returns_pointer(judge, *h) && !meet(tests, &t.reads);
+                    (!meet(tests, &t.tests) && !tests.is_empty() && !looks_up)
                         .then_some(("the test is made by a function", 0.9))
                 }
                 Want::Called(h, j) => {
@@ -658,18 +769,31 @@ fn relevance(judge: &Judge, key: Key, want: &Want) -> Option<(&'static str, f64)
                         return None;
                     }
                     let sets = &judge.traits(*h, *j)?.writes;
-                    let used: Vec<u32> = sets
-                        .iter()
-                        .filter(|x| has(&t.reads, **x))
-                        .copied()
-                        .collect();
-                    (!used.is_empty() && !used.iter().all(|x| has(&t.tests, *x)))
-                        .then_some(("one function sets what the other uses", 1.0))
+                    // A number is always there to be read, so a function that
+                    // reads one needs nobody to set it first. A pointer that is
+                    // followed must have been set.
+                    let untested = |x: &&u32| has(&t.follows, **x) && !has(&t.tests, **x);
+                    sets.iter().find(untested)?;
+                    // A test of a length may well cover the pointer.
+                    Some(match meet(sets, &t.tests) {
+                        false => ("one function sets what the other follows", 1.0),
+                        true => ("the function called tests other things that are set", 0.8),
+                    })
                 }
                 Want::Looked(_) => None,
             }
         }
     }
+}
+
+fn param_kind(judge: &Judge, f: FnId, i: u32) -> Option<TyKind> {
+    let f = judge.names.func_ref(f).def()?;
+    Some(judge.program.func(f).params.get(i as usize)?.ty.kind)
+}
+
+fn returns_pointer(judge: &Judge, f: FnId) -> bool {
+    let f = judge.names.func_ref(f).def();
+    f.is_some_and(|f| judge.program.func(f).ret.kind == TyKind::Ptr)
 }
 
 /// The one value in a range.

@@ -195,6 +195,8 @@ pub struct Traits {
     pub tests: Set,
     pub writes: Set,
     pub reads: Set,
+    /// Pointers in fields that are followed: `p->data[0]`.
+    pub follows: Set,
     /// Functions the object itself is passed to.
     pub calls: Set,
     /// The value of the parameter itself is tested.
@@ -934,6 +936,10 @@ impl<'a> Collector<'a> {
                         match mode {
                             Mode::Test => t.tests.push(x),
                             Mode::Read if written => t.writes.push(x),
+                            Mode::Follow => {
+                                t.reads.push(x);
+                                t.follows.push(x);
+                            }
                             _ => t.reads.push(x),
                         }
                     });
@@ -990,6 +996,7 @@ impl<'a> Collector<'a> {
                         }
                         add_all(&mut t.writes, &inner.writes);
                         add_all(&mut t.reads, &inner.reads);
+                        add_all(&mut t.follows, &inner.follows);
                         if whole {
                             add_all(&mut t.calls, &inner.calls);
                         }
@@ -1012,6 +1019,14 @@ impl<'a> Collector<'a> {
                         _ => {}
                     }
                 }
+            }
+            if let Some(e) = term_expr(&b.term) {
+                self.uses(f, &o, e, Mode::Read, &mut |base, x, mode| {
+                    if let (Some(i), Mode::Follow) = (param(&base), mode) {
+                        new[i as usize].reads.push(x);
+                        new[i as usize].follows.push(x);
+                    }
+                });
             }
             if let TermKind::Return { value: Some(e) } = &b.term.kind {
                 self.uses(f, &o, e, Mode::Read, &mut |base, x, mode| {
@@ -1050,6 +1065,7 @@ impl<'a> Collector<'a> {
             add_all(&mut t.tests, &more.tests);
             add_all(&mut t.writes, &more.writes);
             add_all(&mut t.reads, &more.reads);
+            add_all(&mut t.follows, &more.follows);
             add_all(&mut t.calls, &more.calls);
         }
         out.params = new;
@@ -1083,6 +1099,7 @@ impl Traits {
             &mut self.tests,
             &mut self.writes,
             &mut self.reads,
+            &mut self.follows,
             &mut self.calls,
         ] {
             s.sort_unstable();

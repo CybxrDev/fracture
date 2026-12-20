@@ -116,7 +116,7 @@ fn documented_rules_rank_above_habits() {
     let handles = scan("handles.c");
     let least = handles.findings.iter().map(|f| f.confidence);
     let least = least.fold(1.0, f64::min);
-    for case in ["beliefs.c", "fields.c", "machine.c", "table"] {
+    for case in ["beliefs.c", "fields.c", "machine.c", "passed.c", "table"] {
         for f in &scan(case).findings {
             assert!(f.confidence < least, "{}", f.title);
         }
@@ -134,6 +134,23 @@ fn handlers_are_compared_within_their_table() {
     );
     let f = by(&r, "on_exec_early");
     assert!(f.factors[1].name.starts_with("2 of 3 functions"));
+}
+
+#[test]
+fn callers_that_forget_the_same_thing_are_one_finding() {
+    let r = scan("queries.c");
+    let about = |f: &&Finding| f.path.iter().any(|e| short(&e.func) == "tail");
+    let all: Vec<_> = r.findings.iter().filter(about).collect();
+    assert_eq!(all.len(), 1);
+    let named = |name: &str| all[0].path.iter().any(|e| short(&e.func) == name);
+    assert!(named("t2") && named("t3") && !named("t1"));
+}
+
+#[test]
+fn a_handler_is_blamed_if_its_dispatcher_refuses_errors_only() {
+    let f = scan("passed.c");
+    assert_eq!(by(&f, "on_welcome").cwe, Some(841));
+    assert!(scan("filtered.c").findings.is_empty());
 }
 
 #[test]

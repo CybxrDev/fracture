@@ -18,6 +18,8 @@ const MIN_SHARE: f64 = 0.7;
 const MIN_HABIT: f64 = 0.6;
 /// Functions that do the same thing after a look at the state.
 const MIN_GUARDED: usize = 2;
+/// Functions that enter a state from anywhere, before it counts as one that is.
+const MIN_EXITS: usize = 3;
 /// Larger tables hold unrelated functions.
 const MAX_TABLE: usize = 400;
 
@@ -33,7 +35,8 @@ struct Machine {
     /// States new and cleared objects have.
     initial: BTreeSet<i64>,
     /// Values some code requires before it does something.
-    required: Vec<Ranges>,
+    /// With the state it then moves on to, if that is what it does.
+    required: Vec<(Ranges, Option<i64>)>,
 }
 
 impl Machine {
@@ -50,10 +53,13 @@ impl Machine {
     fn is_progress(&self, v: i64) -> bool {
         v != 0
             && !self.initial.contains(&v)
-            && self.required.iter().any(|r| {
+            && self.required.iter().any(|(r, next)| {
                 // A range that new objects are in as well asks for nothing.
                 let mut initial = self.initial.iter();
-                r.contains(v) && !r.contains(0) && !initial.any(|i| r.contains(*i))
+                *next != Some(v)
+                    && r.contains(v)
+                    && !r.contains(0)
+                    && !initial.any(|i| r.contains(*i))
             })
     }
 }
@@ -89,6 +95,13 @@ pub fn find(judge: &Judge, all: &BTreeMap<Key, Vec<Use>>) -> Vec<Ignored> {
     if fields.is_empty() {
         return vec![];
     }
+    let exits = |x: &FieldId| {
+        let mut found = exits(judge, all, *x);
+        found.retain(|v| !machines[x].is_progress(*v));
+        found
+    };
+    let states = fields.iter().map(|x| (*x, exits(x)));
+    let states = judge.states.get_or_init(|| states.collect());
     let tables = tables(judge.program);
     let mut out = vec![];
     for x in fields {
@@ -102,7 +115,7 @@ pub fn find(judge: &Judge, all: &BTreeMap<Key, Vec<Use>>) -> Vec<Ignored> {
         let through = setters.get(&x).into_iter().flatten();
         let mut moves: BTreeMap<i64, Vec<Use>> = BTreeMap::new();
         for (v, uses) in own.chain(through.map(|(v, u)| (*v, &u[..]))) {
-            if m.is_progress(v) {
+            if m.is_progress(v) && !states[&x].contains(&v) {
                 moves.entry(v).or_default().extend(uses);
             }
         }
@@ -110,9 +123,14 @@ pub fn find(judge: &Judge, all: &BTreeMap<Key, Vec<Use>>) -> Vec<Ignored> {
         let mut held: BTreeMap<FnIdx, Point> = BTreeMap::new();
         let mut misses: BTreeMap<FnIdx, (i64, Miss)> = BTreeMap::new();
         for (v, uses) in &moves {
-            let (yes, no) = poll(judge, uses.iter(), &want);
+            let (yes, no) = poll(judge, Key::Write(x, Some(*v)), uses.iter(), &want);
             // A state most code enters at any time, such as an error.
             if no.len() >= 2 && no.len() > yes.len() {
+                continue;
+            }
+            // Nobody looks before entering this one: what is done for other
+            // states says nothing about it. It may be where all begins.
+            if yes.is_empty() {
                 continue;
             }
             held.extend(yes);
@@ -205,6 +223,52 @@ pub fn find(judge: &Judge, all: &BTreeMap<Key, Vec<Use>>) -> Vec<Ignored> {
     out
 }
 
+/// States that several functions enter without a condition on the state, and
+/// more than have one.
+fn exits(judge: &Judge, all: &BTreeMap<Key, Vec<Use>>, x: FieldId) -> BTreeSet<i64> {
+    let writes = all.range(Key::Write(x, Some(i64::MIN))..=Key::Write(x, Some(i64::MAX)));
+    let mut out = BTreeSet::new();
+    for (key, uses) in writes {
+        let Key::Write(_, Some(v)) = key else {
+            continue;
+        };
+        let mut looked: BTreeMap<FnIdx, bool> = BTreeMap::new();
+        for u in uses {
+            let facts = judge.facts(u.at.func);
+            if u.base
+                .is_some_and(|b| facts.fresh.iter().any(|p| b.is_within(p)))
+            {
+                continue;
+            }
+            let here = |i: &u32| &facts.facts[*i as usize].what;
+            // What the function has set before, it knows.
+            if u.known.iter().any(|(i, _)| *here(i) == Known::Set(x)) {
+                continue;
+            }
+            let look = u.known.iter().any(|(i, must)| {
+                *must
+                    && match here(i) {
+                        // Not being there yet is no condition for going there.
+                        Known::Is(Topic::Field(y, _), r) => {
+                            *y == x && single(&r.complement()) != Some(*v)
+                        }
+                        // A question asked through a function.
+                        Known::Is(Topic::Result(g, i), _) => {
+                            judge.traits(*g, *i).is_some_and(|t| has(&t.tests, x))
+                        }
+                        _ => false,
+                    }
+            });
+            *looked.entry(u.at.func).or_default() |= look;
+        }
+        let without = looked.values().filter(|l| !**l).count();
+        if without >= MIN_EXITS && without * 2 > looked.len() {
+            out.insert(*v);
+        }
+    }
+    out
+}
+
 type Moves<'a> = HashMap<FieldId, BTreeMap<i64, Vec<Use<'a>>>>;
 
 /// Collects how every integer field is assigned and compared, and the calls
@@ -254,8 +318,46 @@ fn machines<'a>(
                 m.tested.insert(v);
                 m.testers.insert(f);
             }
-            if !r.contains(0) && !m.required.contains(r) && m.required.len() < 64 {
-                m.required.push(r.clone());
+        }
+        // Leaving again when a state is found asks for nothing: something must
+        // be done to the object where it holds.
+        let mut require = |known: &KnownFacts, next: &dyn Fn(FieldId) -> Option<Option<i64>>| {
+            for (i, _) in known.iter().filter(|k| k.1) {
+                let Known::Is(Topic::Field(y, None), r) = &facts.facts[*i as usize].what else {
+                    continue;
+                };
+                let (Some(m), Some(next)) = (out.get_mut(y), next(*y)) else {
+                    continue;
+                };
+                let new = (r.clone(), next);
+                if !r.contains(0) && !m.required.contains(&new) && m.required.len() < 64 {
+                    m.required.push(new);
+                }
+            }
+        };
+        for e in &facts.events {
+            if let Key::Write(x, v) = e.key {
+                require(&e.known, &|y| Some(v.filter(|_| x == y)));
+            }
+        }
+        for c in &facts.calls {
+            let site = judge.program.calls().site(c.at);
+            for t in site.into_iter().flat_map(|s| s.callees()) {
+                let g = judge.names.func(&t.func);
+                let args = 0..c.args.len() as u32;
+                let written = args.filter_map(|i| Some(&judge.traits(g, i)?.writes));
+                if !written.clone().any(|w| !w.is_empty()) {
+                    continue;
+                }
+                let setters = t.func.def().map(|g| &judge.summaries.get(g).setters);
+                require(&c.known, &|y| {
+                    if !written.clone().any(|w| has(w, y)) {
+                        return Some(None);
+                    }
+                    // It moves on itself; to where is only known of setters.
+                    let (_, _, j) = setters?.iter().find(|s| s.1 == y)?;
+                    Some(Some(c.args.get(*j as usize)?.constant?))
+                });
             }
         }
         for c in &facts.calls {
@@ -364,14 +466,14 @@ fn unguarded(
     for key in keys {
         let Some(uses) = all.get(&key) else { continue };
         // Guarded means that the state was found to be one that allows it.
-        let (held, mut misses) = poll(judge, uses.iter(), &want);
+        let (held, mut misses) = poll(judge, key, uses.iter(), &want);
         let real = held.keys().filter(|g| {
             let mut here = uses.iter().filter(|u| u.at.func == **g);
             here.any(|u| {
                 u.known.iter().any(|(i, _)| {
                     let what = &judge.facts(u.at.func).facts[*i as usize].what;
                     matches!(what, Known::Is(Topic::Field(y, _), r)
-                        if *y == x && m.required.contains(r))
+                        if *y == x && m.required.iter().any(|q| q.0 == *r))
                 })
             })
         });
