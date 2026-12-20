@@ -49,3 +49,29 @@ int first_member(struct pair *p)
     unref(&p->b);
     return p->x.flags; // EXPECT: lifetime
 }
+
+struct pool { struct pool *next; struct num vals[16]; };
+
+void through_a_pointer(struct pool *p)
+{
+    struct num *n = p->vals;
+    for (int i = 0; i < 16; i++) {
+        if (n->digits)
+            num_free(n);
+        n++;
+    }
+}
+
+int pointer_to_a_member(struct pair *p)
+{
+    struct num *n = &p->y;
+    num_free(n);
+    return n->flags;
+}
+
+int member_or_not(struct pair *p, struct num *other)
+{
+    struct num *n = other ? other : &p->y;
+    num_free(n);
+    return n->flags; // EXPECT: lifetime
+}
