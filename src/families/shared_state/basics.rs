@@ -38,6 +38,8 @@ pub fn basics(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Summary
     let mut touches = vec![Touch::Never; func.params.len()];
     let of = |root: &Root| origins.get(root).cloned().unwrap_or_default();
     let mut stored_away = false;
+    // Parameters `p` with `*p = object`, and whether each such object is new.
+    let mut handed: BTreeMap<u32, bool> = BTreeMap::new();
     let mut frees: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut touch = |i: u32, t: Touch| {
         if let Some(old) = touches.get_mut(i as usize) {
@@ -52,6 +54,19 @@ pub fn basics(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Summary
                 StmtKind::Assign { dst, src } => {
                     exprs.extend([(src, false), (dst, true)]);
                     let held = carried(&origins, src);
+                    if let Some(i) = through_param(program, f, dst) {
+                        let null = strip_casts(src) == &Expr::Null;
+                        let new = !held.is_empty()
+                            && held
+                                .iter()
+                                .all(|o| matches!(o, Origin::Allocated | Origin::Null));
+                        if !null {
+                            *handed.entry(i).or_insert(true) &= new;
+                        }
+                        if new {
+                            continue;
+                        }
+                    }
                     if held.is_empty() {
                         continue;
                     }
@@ -98,6 +113,16 @@ pub fn basics(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Summary
                                 }
                             }
                         };
+                        if let FnRef::Def(g) = &t.func {
+                            for i in &done.get(*g).gives_new {
+                                let a = args.get(*i as usize).filter(|a| is_variable(Some(a)));
+                                for o in a.map(|a| carried(&origins, a)).unwrap_or_default() {
+                                    if let Origin::Param(p) = o {
+                                        handed.entry(p).or_insert(true);
+                                    }
+                                }
+                            }
+                        }
                         match &t.func {
                             FnRef::Lib(n) => {
                                 let Some(m) = program.models.get(n) else {
@@ -187,7 +212,11 @@ pub fn basics(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Summary
             out.frees.insert(i);
         }
     }
-    if func.ret.kind == TyKind::Ptr && !stored_away {
+    if !stored_away {
+        let new = handed.iter().filter(|(_, new)| **new);
+        out.gives_new = new.map(|(i, _)| *i).collect();
+    }
+    if func.ret.kind == TyKind::Ptr && !stored_away && handed.is_empty() {
         let mut returned = BTreeSet::new();
         for b in &func.blocks {
             if let TermKind::Return { value: Some(e) } = &b.term.kind {
@@ -271,6 +300,40 @@ pub fn library_touches(m: &models::FnModel) -> Vec<(u32, Touch)> {
     out
 }
 
+/// The parameter `p` if `e` is `*p`.
+fn through_param(program: &Program, f: FnIdx, e: &Expr) -> Option<u32> {
+    let p = Place::of(e)?;
+    match (&p.root, &p.path[..]) {
+        (Root::Param(n), [Proj::Deref]) => program.param_index(f, n),
+        _ => None,
+    }
+}
+
+/// Own variables that a call sets to an object nobody else knows yet.
+pub fn given_new(program: &Program, at: Point, done: &Summaries<Summary>) -> Vec<Place> {
+    let (Some(site), Some(call)) = (program.calls().site(at), program.call(at)) else {
+        return vec![];
+    };
+    let mut callees = site.callees();
+    let (
+        Some(Target {
+            func: FnRef::Def(g),
+            ..
+        }),
+        None,
+    ) = (callees.next(), callees.next())
+    else {
+        return vec![];
+    };
+    let given = done.get(*g).gives_new.iter();
+    let args = given.filter_map(|i| call.args.get(*i as usize));
+    args.filter_map(|a| match strip_casts(a) {
+        Expr::Addr { e } => Place::of(e).filter(|p| !p.is_global() && p.path.is_empty()),
+        _ => None,
+    })
+    .collect()
+}
+
 fn is_variable(e: Option<&Expr>) -> bool {
     e.is_some_and(|e| matches!(strip_casts(e), Expr::Var { .. }))
 }
@@ -336,6 +399,16 @@ fn origins(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Origins {
     let mut copies: Vec<(Root, &Expr)> = vec![];
     for b in &func.blocks {
         for (s, stmt) in b.stmts.iter().zip(0..) {
+            if let StmtKind::Call { .. } = &s.kind {
+                let at = Point {
+                    func: f,
+                    block: b.id,
+                    stmt,
+                };
+                for x in given_new(program, at, done) {
+                    out.entry(x.root).or_default().insert(Origin::Allocated);
+                }
+            }
             let (dst, src) = match &s.kind {
                 StmtKind::Assign { dst, src } => (dst, Some(src)),
                 StmtKind::Call { dst: Some(dst), .. } => (dst, None),
@@ -442,10 +515,15 @@ fn asks_for_its_size(program: &Program, at: Point) -> bool {
     let sized = args.iter().any(|a| match strip_casts(a) {
         Expr::Sizeof { text, .. } => {
             let of = text.trim_start_matches("sizeof").trim();
-            let of = of.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
-            let of = of.unwrap_or(text.trim_start_matches("sizeof")).trim();
+            let inner = of.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+            let of = inner.unwrap_or(of).trim();
             of == object.s || of.strip_prefix('*').is_some_and(|v| v.trim() == name)
         }
+        // A constructor for objects of any size was told the size.
+        e @ Expr::Var {
+            scope: Scope::Param,
+            ..
+        } => program.type_of(at.func, e).is_some_and(|t| t.s == "size_t"),
         _ => false,
     });
     // A search or a copy takes the size of its elements too, and the elements.

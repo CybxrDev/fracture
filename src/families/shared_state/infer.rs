@@ -42,6 +42,11 @@ impl fmt::Display for Shape {
     }
 }
 
+/// Part of the object itself, not of another it leads to.
+fn direct(steps: &[Proj]) -> bool {
+    steps.iter().all(|s| matches!(s, Proj::Field { .. }))
+}
+
 /// How an access lacks the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
@@ -288,6 +293,11 @@ impl<'a> Rules<'a> {
         if all.iter().any(|a| a.mode == Mode::Atomic) {
             return None;
         }
+        // A lock is used without holding another: that is its purpose.
+        let lock = self.names.lock(&all[0].place);
+        if lock.is_some_and(|n| self.paired.contains(&n)) {
+            return None;
+        }
         if self.names.ty(&all[0].place).is_some_and(|t| t.atomic) {
             return None;
         }
@@ -404,12 +414,16 @@ impl<'a> Rules<'a> {
         if matches!(rule.lock, Shape::Named(_)) && users.len() < MIN_FUNCTIONS {
             return None;
         }
-        if matches!(rule.lock, Shape::Named(_)) {
-            // Reading a field while busy with something else that has a lock
-            // does not make it the field's lock.
-            if !changed_by_holder || self.has_other_lock(key, &rule) {
-                return None;
-            }
+        // Reading a field while busy with something else that has a lock does
+        // not make it the field's lock.
+        let elsewhere = match &rule.lock {
+            Shape::Named(_) if !changed_by_holder => return None,
+            Shape::Named(_) => true,
+            Shape::Own(down, _) => !direct(down),
+            Shape::Global(_) => false,
+        };
+        if elsewhere && self.has_other_lock(key, &rule) {
+            return None;
         }
         (written
             && rule.count >= MIN_HELD
@@ -444,7 +458,8 @@ impl<'a> Rules<'a> {
         let other = |a: &Access| {
             let mut locks = held(&a.locks).into_keys();
             locks.any(|l| {
-                let own = l.path.len() > a.object && l.is_within(&a.object());
+                let within = l.strip_prefix(&a.object());
+                let own = within.is_some_and(|d| !d.is_empty() && direct(d));
                 let n = self.names.lock(l);
                 (own || links(a))
                     && n.is_some_and(|n| self.paired.contains(&n) && *n != *rule.lock.to_string())
@@ -753,6 +768,16 @@ impl<'a> Rules<'a> {
                 );
                 if vague && !above.holders.is_empty() {
                     return unclear();
+                }
+                // Nobody above holds it, whichever way they come: the caller
+                // here is the one that forgot, once.
+                if above.holders.is_empty() && above.missing.len() > 1 {
+                    let p = above.missing.iter().map(|(_, p)| *p).fold(0.0, f64::max);
+                    return Answer {
+                        unclear: above.unclear,
+                        exempt: above.exempt,
+                        ..missing(p * c.certainty)
+                    };
                 }
                 let missing = above.missing.iter().map(|(chain, p)| {
                     let chain = chain.iter().copied().chain([h.at]).collect();

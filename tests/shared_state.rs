@@ -101,6 +101,11 @@ fn the_caller_that_forgot_the_lock_is_blamed() {
     );
     assert!(factors(f).contains(&"other callers hold the lock"));
 
+    // Not every way into the function that forgot it.
+    let r = scan("wrappers.c");
+    assert_eq!(r.findings.len(), 1);
+    by(&r, "req_start_with");
+
     // Through a thread started by the program, two calls away.
     let r = scan("threads.c");
     let f = by(&r, "timer");

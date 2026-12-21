@@ -52,6 +52,38 @@ struct job *job_named(struct pool *p, int state)
     return j;
 }
 
+/* Handed back through a parameter. */
+int job_make(struct pool *p, struct job **out)
+{
+    struct job *j = pool_get(p, sizeof(*j));
+    if (j == NULL)
+        return -1;
+    *out = j;
+    return 0;
+}
+
+int job_get(int i, struct job **out)
+{
+    *out = jobs[i];
+    return *out ? 0 : -1;
+}
+
+struct job *job_start(struct pool *p)
+{
+    struct job *j = NULL;
+    if (job_make(p, &j) != 0)
+        return NULL;
+    j->state = 1;
+    return j;
+}
+
+void job_restart(int i)
+{
+    struct job *j = NULL;
+    if (job_get(i, &j) == 0)
+        j->state = 1; // EXPECT: shared-state
+}
+
 /* Others can find it by the time it is changed. */
 struct job *job_late(struct pool *p, int i)
 {

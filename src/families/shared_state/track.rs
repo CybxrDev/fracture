@@ -1,7 +1,7 @@
 //! Follows the locks one function holds, and which objects nobody else can
 //! see, and collects its accesses to shared objects.
 
-use super::basics::{basics, library_touches, returns_new, Touch};
+use super::basics::{basics, given_new, library_touches, returns_new, Touch};
 use super::locks::*;
 use crate::ir::*;
 use crate::program::expr::{const_int, strip_casts};
@@ -28,6 +28,8 @@ pub struct Summary {
     pub frees: BTreeSet<u32>,
     pub touches: Vec<Touch>,
     pub returns_new: bool,
+    /// Parameters through which it hands back an object nobody else knows.
+    pub gives_new: BTreeSet<u32>,
     pub starts_threads: bool,
     pub joins_threads: bool,
 }
@@ -1020,7 +1022,9 @@ impl Analysis for Tracker<'_> {
         match &stmt.kind {
             StmtKind::Assign { dst, src } => {
                 let Some(to) = Place::of(dst) else { return };
-                let cases = self.cases_of(src, st).or_else(|| self.standing_for(&to, src, st));
+                let cases = self
+                    .cases_of(src, st)
+                    .or_else(|| self.standing_for(&to, src, st));
                 let owner = Owner::pointed_to(src);
                 // A pointer to an own variable is resolved by the aliases.
                 let private = matches!(&owner, Some(o @ Owner::Pointer(_)) if st.is_private(o));
@@ -1093,6 +1097,10 @@ impl Analysis for Tracker<'_> {
                     if returns_new(self.program, at, self.done) {
                         st.private.insert(to.clone());
                     }
+                }
+                for x in given_new(self.program, at, self.done) {
+                    st.renew(&x);
+                    st.private.insert(x);
                 }
                 self.apply(outcomes, &call, st);
             }
