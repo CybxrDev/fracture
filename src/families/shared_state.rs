@@ -286,7 +286,9 @@ impl Matcher<'_, '_> {
         let ty = self.rules.names.ty(&a.place);
         let factor = if ty.is_some_and(|t| t.volatile) {
             ("only read, and declared volatile", 0.5)
-        } else if a.key.contents || ty.is_some_and(|t| t.kind == crate::ir::TyKind::Ptr) {
+        } else if a.key.contents
+            || a.mode != Mode::Tested && ty.is_some_and(|t| t.kind == crate::ir::TyKind::Ptr)
+        {
             ("what a shared pointer leads to is used", 0.95)
         } else if a.mode == Mode::Tested {
             ("only read, to decide something", 0.8)

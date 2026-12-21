@@ -375,9 +375,11 @@ impl<'a> Rules<'a> {
             let Some((holders, misses)) = self.check(a, &rule.lock) else {
                 continue;
             };
-            if holders.is_empty() && self.only_asserted(a, uses) {
-                continue;
-            }
+            let misses = match !misses.is_empty() && self.only_asserted(a, uses) {
+                true if holders.is_empty() => continue,
+                true => vec![],
+                false => misses,
+            };
             written |= a.mode == Mode::Write;
             changed_by_holder |= a.mode == Mode::Write && holders.contains(&a.at.func);
             if !holders.is_empty() {
@@ -405,7 +407,7 @@ impl<'a> Rules<'a> {
         if matches!(rule.lock, Shape::Named(_)) {
             // Reading a field while busy with something else that has a lock
             // does not make it the field's lock.
-            if !changed_by_holder || self.in_other_lists(key, &rule) {
+            if !changed_by_holder || self.has_other_lock(key, &rule) {
                 return None;
             }
         }
@@ -430,9 +432,10 @@ impl<'a> Rules<'a> {
             })
     }
 
-    /// The field links objects into lists, and some of the lists have another
-    /// lock: which one is needed depends on the list the object is in.
-    fn in_other_lists(&self, key: &Key, rule: &Rule) -> bool {
+    /// Some change without this lock holds another that explains it: one in
+    /// the object itself, or, if the field links objects into lists, the lock
+    /// of another list.
+    fn has_other_lock(&self, key: &Key, rule: &Rule) -> bool {
         let links = |a: &Access| {
             let ty = self.names.ty(&a.place);
             let to = ty.and_then(|t| t.elem.as_ref()?.record.as_ref());
@@ -441,17 +444,14 @@ impl<'a> Rules<'a> {
         let other = |a: &Access| {
             let mut locks = held(&a.locks).into_keys();
             locks.any(|l| {
-                self.names
-                    .lock(l)
-                    .is_some_and(|n| self.paired.contains(&n) && n != self.lock_of(rule))
+                let own = l.path.len() > a.object && l.is_within(&a.object());
+                let n = self.names.lock(l);
+                (own || links(a))
+                    && n.is_some_and(|n| self.paired.contains(&n) && *n != *rule.lock.to_string())
             })
         };
         let mut misses = rule.misses.iter().map(|m| m.access);
-        misses.any(|a| a.mode == Mode::Write && links(a) && other(a))
-    }
-
-    fn lock_of(&self, rule: &Rule) -> Arc<str> {
-        rule.lock.to_string().into()
+        misses.any(|a| a.mode == Mode::Write && other(a))
     }
 
     /// Who holds the lock at one use, and who does not. `None` if the use

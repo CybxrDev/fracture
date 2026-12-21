@@ -89,9 +89,9 @@ impl Domain for State {
         changed |= self.locks.join_with(&other.locks, |a, b| {
             Some(a.unwrap_or(&Hold::NONE).or(b.unwrap_or(&Hold::NONE)))
         });
-        changed |= self.results.join_with(&other.results, |a, b| {
-            (a == b).then(|| a.cloned()).flatten()
-        });
+        changed |= self
+            .results
+            .join_with(&other.results, |a, b| either(a?, b?));
         let sizes = |s: &Self| (s.private.len(), s.shown.len(), s.published.len(), s.phase);
         let before = sizes(self);
         self.private.retain(|p| other.private.contains(p));
@@ -112,6 +112,25 @@ impl Domain for State {
         self.renew(var);
         self.aliases.kill(var);
     }
+}
+
+/// What a variable tells if it was set in one of two ways. Nothing if the same
+/// value may mean both.
+fn either(a: &Rc<Vec<Outcome>>, b: &Rc<Vec<Outcome>>) -> Option<Rc<Vec<Outcome>>> {
+    const MAX: usize = 6;
+    if a == b {
+        return Some(a.clone());
+    }
+    let mut out = a.to_vec();
+    for c in b.iter().filter(|c| !a.contains(c)) {
+        if a.iter().any(|o| !o.when.intersect(&c.when).is_empty()) {
+            return None;
+        }
+        out.push(c.clone());
+    }
+    // The order must not depend on which side came first.
+    out.sort_by(|x, y| x.when.cmp(&y.when));
+    (out.len() <= MAX).then(|| Rc::new(out))
 }
 
 impl State {
@@ -465,6 +484,21 @@ impl<'a> Tracker<'a> {
                 Some(cases.to_vec())
             }
         }
+    }
+
+    /// A constant given to a variable stands for the locks held at that time:
+    /// `ok = trylock(m) == 0 ? OK : BUSY`.
+    fn standing_for(&self, to: &Place, src: &Expr, st: &State) -> Option<Vec<Outcome>> {
+        if st.locks.is_empty() || to.is_global() || !to.path.is_empty() {
+            return None;
+        }
+        let k = const_int(src)?;
+        let locks = st.locks.iter();
+        Some(vec![Outcome {
+            when: Ranges::single(k),
+            effects: locks.map(|(l, h)| (l.clone(), h.clone())).collect(),
+            unexpected: st.unexpected,
+        }])
     }
 
     /// A lock or object as callers would name it.
@@ -986,7 +1020,7 @@ impl Analysis for Tracker<'_> {
         match &stmt.kind {
             StmtKind::Assign { dst, src } => {
                 let Some(to) = Place::of(dst) else { return };
-                let cases = self.cases_of(src, st);
+                let cases = self.cases_of(src, st).or_else(|| self.standing_for(&to, src, st));
                 let owner = Owner::pointed_to(src);
                 // A pointer to an own variable is resolved by the aliases.
                 let private = matches!(&owner, Some(o @ Owner::Pointer(_)) if st.is_private(o));

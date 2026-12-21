@@ -35,6 +35,19 @@ void fetch_check(struct fetch *f)
     REQUIRE(f->pending == 0);
 }
 
+void fetch_finish(struct fetch *f)
+{
+    pthread_mutex_lock(&f->mu);
+    fetch_check(f);
+    pthread_mutex_unlock(&f->mu);
+}
+
+void fetch_drop(struct fetch *f)
+{
+    fetch_check(f);
+    f->refs--;
+}
+
 int fetch_idle(struct fetch *f)
 {
     if (f->pending == 0) // EXPECT: shared-state
