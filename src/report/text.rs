@@ -114,7 +114,10 @@ impl<W: Write> Page<'_, '_, W> {
             return Ok(());
         }
         let about = self.report.about(group);
-        self.field("Same cause", &format!("{} more about {about}", others.len()))?;
+        self.field(
+            "Same cause",
+            &format!("{} more about {about}", others.len()),
+        )?;
         let listed = if all { others.len() } else { LISTED };
         let mut lines = vec![];
         for f in others.iter().take(listed) {
@@ -146,7 +149,9 @@ impl<W: Write> Page<'_, '_, W> {
         if self.markdown {
             writeln!(self.out, "\n```text\n{}\n```\n", lines.join("\n"))
         } else {
-            lines.iter().try_for_each(|l| writeln!(self.out, "      {l}"))
+            lines
+                .iter()
+                .try_for_each(|l| writeln!(self.out, "      {l}"))
         }
     }
 

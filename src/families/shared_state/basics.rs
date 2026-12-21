@@ -398,6 +398,9 @@ pub fn returns_new(program: &Program, at: Point, done: &Summaries<Summary>) -> b
     let Some(site) = program.calls().site(at) else {
         return false;
     };
+    if asks_for_its_size(program, at) {
+        return true;
+    }
     let mut callees = site.callees().peekable();
     callees.peek().is_some()
         && callees.all(|t| match &t.func {
@@ -409,6 +412,105 @@ pub fn returns_new(program: &Program, at: Point, done: &Summaries<Summary>) -> b
                         .any(|a| a.kind == "heap" && a.out.is_none())
             }),
         })
+}
+
+/// `T *p = get(pool, sizeof(*p))`, where `get` returns some other pointer: an
+/// allocator, whatever it does inside. Its free lists and tables of functions
+/// often hide that the memory is new.
+fn asks_for_its_size(program: &Program, at: Point) -> bool {
+    let Some(Stmt {
+        kind:
+            StmtKind::Call {
+                dst: Some(dst),
+                args,
+                ..
+            },
+        ..
+    }) = program.stmt(at)
+    else {
+        return false;
+    };
+    let ty = program.type_of(at.func, dst);
+    let object = ty.filter(|t| t.kind == TyKind::Ptr);
+    let object = object.and_then(|t| t.elem.as_ref());
+    let (Expr::Var { name, .. }, Some(object)) = (dst, object) else {
+        return false;
+    };
+    if object.record.is_none() {
+        return false;
+    }
+    let sized = args.iter().any(|a| match strip_casts(a) {
+        Expr::Sizeof { text, .. } => {
+            let of = text.trim_start_matches("sizeof").trim();
+            let of = of.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+            let of = of.unwrap_or(text.trim_start_matches("sizeof")).trim();
+            of == object.s || of.strip_prefix('*').is_some_and(|v| v.trim() == name)
+        }
+        _ => false,
+    });
+    // A search or a copy takes the size of its elements too, and the elements.
+    let given = || {
+        args.iter()
+            .filter_map(|a| program.type_of(at.func, strip_casts(a)))
+            .filter_map(|t| t.elem.as_ref())
+            .any(|t| t.record == object.record)
+    };
+    let Some(site) = program.calls().site(at) else {
+        return false;
+    };
+    let other = |t: &Target| {
+        let ret = program.return_type(&t.func);
+        let modelled = program.model(&t.func).is_some();
+        !modelled
+            && ret.is_some_and(|r| {
+                r.kind == TyKind::Ptr && r.elem.as_ref().is_some_and(|e| e.record != object.record)
+            })
+    };
+    sized && site.callees().next().is_some() && site.callees().all(other) && !given()
+}
+
+/// The branch at the end of a block only decides whether to give up, as
+/// `assert(a || b)` does.
+pub fn asserts(program: &Program, f: FnIdx, block: u32) -> bool {
+    let func = program.func(f);
+    let next = |b: u32| match &func.blocks[b as usize].term.kind {
+        t @ TermKind::Branch { .. } => successors(t),
+        _ => vec![],
+    };
+    let gives_up = |b: u32| {
+        let mut seen = HashSet::from([b]);
+        let mut todo = vec![b];
+        while let Some(b) = todo.pop() {
+            if matches!(func.blocks[b as usize].term.kind, TermKind::Return { .. }) {
+                return false;
+            }
+            let on = successors(&func.blocks[b as usize].term.kind);
+            todo.extend(on.into_iter().filter(|s| seen.insert(*s)));
+            // Long code is not a call to abort.
+            if seen.len() > 8 {
+                return false;
+            }
+        }
+        true
+    };
+    let mut b = block;
+    for _ in 0..8 {
+        let [x, y] = next(b)[..] else { return false };
+        if gives_up(x) != gives_up(y) {
+            return true;
+        }
+        // `a || b`: if `a` fails, `b` decides between the same outcomes.
+        let bare = |b: u32| func.blocks[b as usize].stmts.is_empty();
+        b = match (
+            bare(x) && next(x).contains(&y),
+            bare(y) && next(y).contains(&x),
+        ) {
+            (true, false) => x,
+            (false, true) => y,
+            _ => return false,
+        };
+    }
+    false
 }
 
 /// Reports variables whose pointee `e` reads or writes, without following a

@@ -211,7 +211,9 @@ pub fn mark_code(
         let parts: Vec<String> = names
             .into_iter()
             .map(|name| {
-                let text = texts.entry(name.into()).or_insert_with(|| code(program, name));
+                let text = texts
+                    .entry(name.into())
+                    .or_insert_with(|| code(program, name));
                 text.clone()
             })
             .collect();
@@ -237,5 +239,8 @@ fn code(program: &Program, name: &str) -> String {
     };
     let mut body = serde_json::to_value(program.func(f)).expect("FIR serialises");
     without_places(&mut body);
-    format!("{name} {:016x}", crate::families::hash(&[&body.to_string()]))
+    format!(
+        "{name} {:016x}",
+        crate::families::hash(&[&body.to_string()])
+    )
 }

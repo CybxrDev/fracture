@@ -6,7 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 fn scan(name: &str, source: &str) -> Vec<Finding> {
-    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nullness").join(name);
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("nullness")
+        .join(name);
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("a.c"), source).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_fracture"))
@@ -14,7 +16,11 @@ fn scan(name: &str, source: &str) -> Vec<Finding> {
         .args(["scan", "--json", "--family", "nullness", "a.c"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let r: ScanResult = serde_json::from_slice(&out.stdout).unwrap();
     r.findings
 }
@@ -48,7 +54,8 @@ fn a_search_in_a_string_just_tested_is_not_strong() {
     check("search_tested", tested, false);
     let untested = "int port(char *s) { return atoi(strrchr(s, ':') + 1); }";
     check("search_untested", untested, true);
-    let only_the_pointer = "int port(char *s) { if (!s) return 0; return atoi(strrchr(s, ':') + 1); }";
+    let only_the_pointer =
+        "int port(char *s) { if (!s) return 0; return atoi(strrchr(s, ':') + 1); }";
     check("search_pointer", only_the_pointer, true);
     let one_way = "int port(char *s, int v) { if (v && *s == 'x') v++; return v + atoi(strrchr(s, ':') + 1); }";
     check("search_one_way", one_way, true);
@@ -64,7 +71,8 @@ fn a_pointer_into_an_object_just_tested_is_not_strong() {
 
 #[test]
 fn testing_a_key_says_nothing_about_the_table() {
-    let lookup = "int value(const char *name) { if (strlen(name) > 7) return 0; return find(name)->value; }";
+    let lookup =
+        "int value(const char *name) { if (strlen(name) > 7) return 0; return find(name)->value; }";
     check("lookup", lookup, true);
 }
 

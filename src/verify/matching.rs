@@ -242,7 +242,10 @@ impl<'a> Expected<'a> {
         if !self.known.contains(&at) {
             return Err(format!("the finding does not mention {at}"));
         }
-        Ok([format!("signal handler `{handler}`"), format!("`{bad}` called by {at}")])
+        Ok([
+            format!("signal handler `{handler}`"),
+            format!("`{bad}` called by {at}"),
+        ])
     }
 }
 
@@ -307,7 +310,9 @@ mod tests {
             &loc("/src/a.c", 9),
         );
         let a = store.assume(a);
-        let by = Predicate::Freed { by: "drop_it".into() };
+        let by = Predicate::Freed {
+            by: "drop_it".into(),
+        };
         let g = store.guarantee(Guarantee::new(family, "drop_it", subject, by, ""));
         let mut f = Finding::new(family, &a, vec![g], "caller", "", "");
         f.cwe = Some(cwe);
@@ -354,7 +359,10 @@ freed by thread T0 here:
         refused("in drop_it", "in other", "not freed by `drop_it`");
         refused("b.c:4", "b.c:5", "does not mention `drop_it` at b.c:5");
         refused("freed by", "allocated by", "where the memory was freed");
-        assert!(check(Family::Lifetime, 415, USED).is_err(), "not a double free");
+        assert!(
+            check(Family::Lifetime, 415, USED).is_err(),
+            "not a double free"
+        );
         assert!(check(Family::Nullness, 476, USED).is_err());
     }
 
@@ -369,17 +377,21 @@ freed by thread T0 here:
 
     #[test]
     fn kinds_for_the_other_families() {
-        let report = |header: &str| format!("{header}\n    #0 0x1 in use_it a.c:9\n    #1 0x1 in caller a.c:20\n");
+        let report = |header: &str| {
+            format!("{header}\n    #0 0x1 in use_it a.c:9\n    #1 0x1 in caller a.c:20\n")
+        };
         let index = report("a.c:9:3: runtime error: index 9 out of bounds for type 'int[4]'");
         check(Family::TrustBoundary, 125, &index).unwrap();
         let size = report("==7==ERROR: AddressSanitizer: negative-size-param: (size=-1)");
         check(Family::TrustBoundary, 195, &size).unwrap();
         let size = report("==7==ERROR: AddressSanitizer: requested allocation size 0xffff exceeds");
         check(Family::TrustBoundary, 789, &size).unwrap();
-        let null = report("==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc");
+        let null =
+            report("==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc");
         check(Family::Nullness, 476, &null).unwrap();
         assert!(check(Family::TrustBoundary, 125, &null).is_err());
-        let wild = report("==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000041414141 (pc");
+        let wild =
+            report("==7==ERROR: AddressSanitizer: SEGV on unknown address 0x000041414141 (pc");
         assert!(check(Family::Nullness, 476, &wild).is_err());
         // A caller's line does not count if the crash is in an unnamed function.
         let below = null.replacen("    #0", "    #0 0x1 in helper a.c:3\n    #1", 1);

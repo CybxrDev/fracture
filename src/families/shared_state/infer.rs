@@ -1,6 +1,6 @@
 //! Which lock protects which field, judged from how it is used.
 
-use super::basics::{certain, leads_to};
+use super::basics::{asserts, certain, leads_to};
 use super::locks::*;
 use super::track::*;
 use crate::program::*;
@@ -370,11 +370,16 @@ impl<'a> Rules<'a> {
         let mut held: BTreeSet<(FnIdx, FnIdx, u32)> = BTreeSet::new();
         let mut missed: BTreeSet<(FnIdx, FnIdx, u32)> = BTreeSet::new();
         let mut written = false;
+        let mut changed_by_holder = false;
         for a in uses {
             let Some((holders, misses)) = self.check(a, &rule.lock) else {
                 continue;
             };
+            if holders.is_empty() && self.only_asserted(a, uses) {
+                continue;
+            }
             written |= a.mode == Mode::Write;
+            changed_by_holder |= a.mode == Mode::Write && holders.contains(&a.at.func);
             if !holders.is_empty() {
                 rule.held.push(a);
             }
@@ -397,11 +402,56 @@ impl<'a> Rules<'a> {
         if matches!(rule.lock, Shape::Named(_)) && users.len() < MIN_FUNCTIONS {
             return None;
         }
+        if matches!(rule.lock, Shape::Named(_)) {
+            // Reading a field while busy with something else that has a lock
+            // does not make it the field's lock.
+            if !changed_by_holder || self.in_other_lists(key, &rule) {
+                return None;
+            }
+        }
         (written
             && rule.count >= MIN_HELD
             && functions.len() >= MIN_FUNCTIONS
             && share >= MIN_SHARE)
             .then_some(rule)
+    }
+
+    /// The value read only decides whether to abort, and nothing is done on the
+    /// strength of it.
+    fn only_asserted(&self, a: &Access, uses: &[&Access]) -> bool {
+        let block = &self.program.func(a.at.func).blocks[a.at.block as usize];
+        a.mode == Mode::Tested
+            && a.at.stmt as usize >= block.stmts.len()
+            && asserts(self.program, a.at.func, a.at.block)
+            && !uses.iter().any(|w| {
+                w.mode == Mode::Write
+                    && w.at.func == a.at.func
+                    && leads_to(self.program, a.at, w.at)
+            })
+    }
+
+    /// The field links objects into lists, and some of the lists have another
+    /// lock: which one is needed depends on the list the object is in.
+    fn in_other_lists(&self, key: &Key, rule: &Rule) -> bool {
+        let links = |a: &Access| {
+            let ty = self.names.ty(&a.place);
+            let to = ty.and_then(|t| t.elem.as_ref()?.record.as_ref());
+            to.is_some_and(|r| **r == *key.owner)
+        };
+        let other = |a: &Access| {
+            let mut locks = held(&a.locks).into_keys();
+            locks.any(|l| {
+                self.names
+                    .lock(l)
+                    .is_some_and(|n| self.paired.contains(&n) && n != self.lock_of(rule))
+            })
+        };
+        let mut misses = rule.misses.iter().map(|m| m.access);
+        misses.any(|a| a.mode == Mode::Write && links(a) && other(a))
+    }
+
+    fn lock_of(&self, rule: &Rule) -> Arc<str> {
+        rule.lock.to_string().into()
     }
 
     /// Who holds the lock at one use, and who does not. `None` if the use

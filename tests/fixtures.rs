@@ -77,7 +77,11 @@ fn fixtures() {
     for dir in sorted(&root) {
         let family: Family = dir.file_name().unwrap().to_str().unwrap().parse().unwrap();
         for case in sorted(&dir) {
-            let label = format!("{}/{}", family.name(), case.file_stem().unwrap().to_string_lossy());
+            let label = format!(
+                "{}/{}",
+                family.name(),
+                case.file_stem().unwrap().to_string_lossy()
+            );
             if label.starts_with(&only) {
                 cases.push((label, case, family));
             }
@@ -91,7 +95,9 @@ fn fixtures() {
     std::thread::scope(|s| {
         for _ in 0..3 {
             s.spawn(|| {
-                while let Some((label, case, family)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some((label, case, family)) =
+                    cases.get(next.fetch_add(1, Ordering::Relaxed))
+                {
                     let found = check(label, case, *family);
                     problems.lock().unwrap().extend(found);
                 }

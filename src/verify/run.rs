@@ -99,7 +99,10 @@ impl Runner {
         let mut line = self.sanitizer_options();
         if let Some(shim) = &shim {
             line.push(format!("FRACTURE_SHIM_DIR={}", self.reports.display()));
-            line.push(format!("DYLD_INSERT_LIBRARIES={}", self.build(shim)?.display()));
+            line.push(format!(
+                "DYLD_INSERT_LIBRARIES={}",
+                self.build(shim)?.display()
+            ));
             if let Shim::FailAllocation(n) = shim {
                 line.push(format!("FRACTURE_FAIL_ALLOC={n}"));
             }
@@ -159,10 +162,14 @@ impl Runner {
         let mut c = Command::new("/bin/sh");
         if self.sandbox {
             // The script takes the directory above its own as the project.
-            c.args(["-c", SANDBOX]).arg(self.cwd.join(".fracture/sandboxed"));
+            c.args(["-c", SANDBOX])
+                .arg(self.cwd.join(".fracture/sandboxed"));
             c.arg(&self.dir).arg("/bin/sh");
         }
-        c.args(["-c", inner]).arg(&self.dir).arg(&self.cwd).args(line);
+        c.args(["-c", inner])
+            .arg(&self.dir)
+            .arg(&self.cwd)
+            .args(line);
         c
     }
 
@@ -232,8 +239,13 @@ impl Runner {
         let out = match shim {
             Shim::FailAllocation(_) => compile(&["-DFAIL_ALLOC".into()])?,
             Shim::SignalCalls(function) => {
-                if !function.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    return Err(format!("`{function}` is not the name of a library function"));
+                if !function
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Err(format!(
+                        "`{function}` is not the name of a library function"
+                    ));
                 }
                 let symbol = format!("-DUNSAFE_CALL=\"_{function}\"");
                 let alias = format!("-DUNSAFE_CALL_ALIAS=\"_{function}$DARWIN_EXTSN\"");
@@ -270,7 +282,10 @@ impl Runner {
                 return Err("the record of a signal handler's calls is damaged".into());
             };
             let atos = ["_=", "/usr/bin/atos", "-o", image, "-l", load, address];
-            let out = self.command(&atos.map(String::from)).stdin(Stdio::null()).output();
+            let out = self
+                .command(&atos.map(String::from))
+                .stdin(Stdio::null())
+                .output();
             let out = out.map_err(|e| format!("cannot run sh: {e}"))?;
             frames.push(atos_frame(String::from_utf8_lossy(&out.stdout).trim()));
         }
@@ -310,9 +325,7 @@ pub(crate) fn in_group(
     use std::os::unix::process::CommandExt;
     command.process_group(0);
     stop_with_us();
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("cannot run sh: {e}"))?;
+    let mut child = command.spawn().map_err(|e| format!("cannot run sh: {e}"))?;
     let group = child.id() as i32;
     GROUP.store(group, Ordering::SeqCst);
     let deadline = Instant::now() + timeout;

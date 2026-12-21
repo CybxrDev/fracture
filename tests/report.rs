@@ -126,7 +126,11 @@ fn result_of(func: &str) -> Kind {
 
 fn object(func: &str, path: &str) -> Kind {
     let (func, path) = (func.into(), path.into());
-    (Family::Lifetime, Subject::Object { func, path }, Predicate::Live)
+    (
+        Family::Lifetime,
+        Subject::Object { func, path },
+        Predicate::Live,
+    )
 }
 
 fn field(path: &str, lock: &str) -> Kind {
@@ -310,7 +314,10 @@ fn text_shows_twenty_groups_unless_told_otherwise() {
     p.save();
     let (text, _) = p.report(&[]);
     assert!(text.contains("20 findings in 20 groups"), "{text}");
-    assert!(text.contains("2 findings in 2 lower ranked groups"), "{text}");
+    assert!(
+        text.contains("2 findings in 2 lower ranked groups"),
+        "{text}"
+    );
     let (text, _) = p.report(&["--limit", "0"]);
     assert!(text.contains("22 findings in 22 groups"), "{text}");
     assert_eq!(p.groups(&[]).len(), 22);
@@ -333,7 +340,10 @@ fn verified_findings_come_first() {
     });
     let (text, code) = p.report(&["--limit", "1", "--fail-on", "verified"]);
     assert!(text.contains("verified vulnerability"), "{text}");
-    assert!(text.contains("confirmed by a sanitizer: crashed in f2"), "{text}");
+    assert!(
+        text.contains("confirmed by a sanitizer: crashed in f2"),
+        "{text}"
+    );
     assert_eq!(code, 1);
 }
 
@@ -391,9 +401,13 @@ fn the_json_document_names_every_field() {
         Predicate::AsyncSignalSafe,
         Predicate::Freed { by: "f".into() },
         Predicate::Bounded { by: None },
-        Predicate::Untrusted { source: "file".into() },
+        Predicate::Untrusted {
+            source: "file".into(),
+        },
         Predicate::NoLock,
-        Predicate::InState { state: "open".into() },
+        Predicate::InState {
+            state: "open".into(),
+        },
     ];
     let subject = || Subject::Return { func: "g".into() };
     let others = others.map(|predicate| (Family::TrustBoundary, subject(), predicate));

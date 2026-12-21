@@ -193,8 +193,12 @@ pub enum StmtKind {
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Callee {
     /// `func` is a `Function::id` when defined in the unit, else the plain name.
-    Direct { func: String },
-    Indirect { expr: Expr },
+    Direct {
+        func: String,
+    },
+    Indirect {
+        expr: Expr,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,11 +211,21 @@ pub struct Term {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TermKind {
-    Goto { to: u32 },
+    Goto {
+        to: u32,
+    },
     /// Short-circuit operators are separate branches, so `cond` never contains
     /// `&&` or `||`.
-    Branch { cond: Expr, then: u32, els: u32 },
-    Switch { value: Expr, cases: Vec<Case>, default: u32 },
+    Branch {
+        cond: Expr,
+        then: u32,
+        els: u32,
+    },
+    Switch {
+        value: Expr,
+        cases: Vec<Case>,
+        default: u32,
+    },
     Return {
         #[serde(default)]
         value: Option<Expr>,
@@ -242,26 +256,63 @@ pub enum Scope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Expr {
-    Int { v: i64 },
-    Float { v: f64 },
-    Str { v: String },
+    Int {
+        v: i64,
+    },
+    Float {
+        v: f64,
+    },
+    Str {
+        v: String,
+    },
     /// A null pointer constant.
     Null,
     /// For `Scope::Global`, `name` is `Global::id`.
-    Var { scope: Scope, name: String },
+    Var {
+        scope: Scope,
+        name: String,
+    },
     /// A function used as a value.
-    Func { id: String },
-    Deref { e: Box<Expr> },
+    Func {
+        id: String,
+    },
+    Deref {
+        e: Box<Expr>,
+    },
     /// `p->f` is `Field { base: Deref(p) }`; `s.f` is `Field { base: s }`.
-    Field { base: Box<Expr>, record: String, name: String },
-    Index { base: Box<Expr>, idx: Box<Expr> },
-    Addr { e: Box<Expr> },
+    Field {
+        base: Box<Expr>,
+        record: String,
+        name: String,
+    },
+    Index {
+        base: Box<Expr>,
+        idx: Box<Expr>,
+    },
+    Addr {
+        e: Box<Expr>,
+    },
     /// `op` is one of `-`, `~`, `!`.
-    Un { op: String, e: Box<Expr> },
+    Un {
+        op: String,
+        e: Box<Expr>,
+    },
     /// `op` is the C spelling, never an assignment, `&&`, `||` or `,`.
-    Bin { op: String, l: Box<Expr>, r: Box<Expr> },
+    Bin {
+        op: String,
+        l: Box<Expr>,
+        r: Box<Expr>,
+    },
     /// Only casts that change width, signedness or kind.
-    Cast { ty: Ty, e: Box<Expr> },
-    Sizeof { v: u64, text: String },
-    Opaque { text: String },
+    Cast {
+        ty: Ty,
+        e: Box<Expr>,
+    },
+    Sizeof {
+        v: u64,
+        text: String,
+    },
+    Opaque {
+        text: String,
+    },
 }

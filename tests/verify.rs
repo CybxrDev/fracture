@@ -16,7 +16,9 @@ struct Project {
 
 impl Project {
     fn new(name: &str) -> Project {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify").join(name);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("verify")
+            .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         Project { dir }
@@ -70,7 +72,11 @@ impl Project {
             .args(more)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn fracture(&self, args: &[&str]) -> Output {
@@ -83,7 +89,11 @@ impl Project {
 
     fn scan(&self) -> ScanResult {
         let out = self.fracture(&["scan", "--json", "src"]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
@@ -92,13 +102,19 @@ impl Project {
         let out = self.fracture(&["report", "--json"]);
         let r: ScanResult = serde_json::from_slice(&out.stdout).unwrap();
         let wanted = |f: &Finding| f.family == family && words.iter().all(|w| f.title.contains(w));
-        r.findings.into_iter().find(wanted).expect("the finding exists")
+        r.findings
+            .into_iter()
+            .find(wanted)
+            .expect("the finding exists")
     }
 
     fn verify(&self, f: &Finding, args: &[&str]) -> (Option<i32>, String) {
         let out = self.fracture(&[&["verify", &f.id], args].concat());
         let text = [out.stdout, out.stderr].concat();
-        (out.status.code(), String::from_utf8_lossy(&text).into_owned())
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
     }
 
     #[track_caller]
@@ -129,24 +145,57 @@ const HANDLER: (Family, &[&str]) = (Family::SignalContext, &["session_expired", 
 fn a_matching_report_verifies_and_an_unrelated_one_does_not() {
     let p = Project::noted("noted", "address");
     let (family, words) = STORE;
-    p.refuses(family, words, &["--", "./prog", "other-double-free"], "other_double_free");
-    p.refuses(family, words, &["--", "./prog", "quota"], "this kind of error");
+    p.refuses(
+        family,
+        words,
+        &["--", "./prog", "other-double-free"],
+        "other_double_free",
+    );
+    p.refuses(
+        family,
+        words,
+        &["--", "./prog", "quota"],
+        "this kind of error",
+    );
     let f = p.verifies(family, words, &["--", "./prog", "store"]);
     let v = f.verification.unwrap();
     assert_eq!(v.command, ["./prog", "store"]);
     assert!(v.report.contains("double-free"), "{}", v.report);
-    assert!(v.matched[2].contains("`queue_push` at queue.c:14"), "{:?}", v.matched);
+    assert!(
+        v.matched[2].contains("`queue_push` at queue.c:14"),
+        "{:?}",
+        v.matched
+    );
 
     let (family, words) = QUOTA;
-    p.refuses(family, words, &["--", "./prog", "other-quota"], "other_quota");
-    p.refuses(family, words, &["--", "./prog", "store"], "this kind of error");
+    p.refuses(
+        family,
+        words,
+        &["--", "./prog", "other-quota"],
+        "other_quota",
+    );
+    p.refuses(
+        family,
+        words,
+        &["--", "./prog", "store"],
+        "this kind of error",
+    );
     p.refuses(family, words, &["--", "./prog", "exit"], "no report");
     // The text of a perfect report, on both outputs.
     p.refuses(family, words, &["--", "./prog", "print"], "no report");
-    p.refuses(family, words, &["--timeout", "1", "--", "./prog", "wait"], "stopped after 1 s");
+    p.refuses(
+        family,
+        words,
+        &["--timeout", "1", "--", "./prog", "wait"],
+        "stopped after 1 s",
+    );
     p.verifies(family, words, &["--", "./prog", "quota"]);
 
-    p.verifies(Family::TrustBoundary, &["session_echo"], &["--", "./prog", "echo"]);
+    p.verifies(
+        Family::TrustBoundary,
+        &["session_echo"],
+        &["--", "./prog", "echo"],
+    );
 }
 
 #[test]
@@ -155,7 +204,12 @@ fn a_use_after_free_verifies_only_its_own_finding() {
     let words = &["`first`", "`finish`"];
     for unrelated in ["second", "other"] {
         let args = ["--", "./prog", unrelated];
-        p.refuses(Family::Lifetime, words, &args, "its stack does not contain `first`");
+        p.refuses(
+            Family::Lifetime,
+            words,
+            &args,
+            "its stack does not contain `first`",
+        );
     }
     p.verifies(Family::Lifetime, words, &["--", "./prog", "first"]);
 }
@@ -164,7 +218,12 @@ fn a_use_after_free_verifies_only_its_own_finding() {
 fn undefined_behavior_reports_verify_too() {
     let p = Project::noted("undefined", "undefined");
     let (family, words) = QUOTA;
-    p.refuses(family, words, &["--", "./prog", "other-quota"], "other_quota");
+    p.refuses(
+        family,
+        words,
+        &["--", "./prog", "other-quota"],
+        "other_quota",
+    );
     let f = p.verifies(family, words, &["--", "./prog", "quota"]);
     assert!(f.verification.unwrap().report.contains("null pointer"));
 }
@@ -177,7 +236,12 @@ fn an_unsafe_call_counts_only_in_the_handler() {
     for (name, sanitizer) in [("handler", ""), ("handler-asan", "address")] {
         let p = Project::noted(name, sanitizer);
         let (family, words) = HANDLER;
-        p.refuses(family, words, &["--", "./prog", "no-handler"], "handler did not run");
+        p.refuses(
+            family,
+            words,
+            &["--", "./prog", "no-handler"],
+            "handler did not run",
+        );
         // The check does not get past a system program.
         let f = p.finding(family, words);
         let (code, text) = p.verify(&f, &["--", "/bin/sh", "-c", "./prog handler"]);
@@ -205,7 +269,12 @@ fn a_failing_allocation_is_found_by_trying_each() {
         assert!(tool.ends_with("with allocation 3 failing"), "{tool}");
         // The same function crashes, but one line further down.
         let other: &[&str] = &["both", "lookup"];
-        p.refuses(Family::Nullness, other, run, "`both` at more.c:38, the finding in");
+        p.refuses(
+            Family::Nullness,
+            other,
+            run,
+            "`both` at more.c:38, the finding in",
+        );
         p.verifies(Family::Nullness, other, &["--", "./prog", "both"]);
     }
 }
@@ -214,7 +283,12 @@ fn a_failing_allocation_is_found_by_trying_each() {
 fn a_race_verifies_a_missing_lock() {
     let p = Project::more("race", "thread");
     let words: &[&str] = &["total_double", "lock"];
-    p.refuses(Family::SharedState, words, &["--", "./prog", "x"], "no report");
+    p.refuses(
+        Family::SharedState,
+        words,
+        &["--", "./prog", "x"],
+        "no report",
+    );
     p.verifies(Family::SharedState, words, &["--", "./prog", "race"]);
 }
 
@@ -232,14 +306,21 @@ fn a_verification_lasts_until_the_code_changes() {
     let verified = || {
         let r = p.scan();
         let f = r.findings.into_iter().find(|f| f.family == family).unwrap();
-        assert_eq!(p.finding(family, words).verification.is_some(), f.verification.is_some());
+        assert_eq!(
+            p.finding(family, words).verification.is_some(),
+            f.verification.is_some()
+        );
         f.verification.is_some()
     };
     assert!(verified());
     // Other lines, comments, and code of another function.
     edit("queue.c", "#define SLOTS", "/* moved */\n\n\n#define SLOTS");
     edit("queue.c", "free(n);", "free( n ); /* full */");
-    edit("session.c", "return user_find(name)->quota;", "return user_find(name)->quota + 1;");
+    edit(
+        "session.c",
+        "return user_find(name)->quota;",
+        "return user_find(name)->quota + 1;",
+    );
     assert!(verified());
     // The function that frees.
     edit("queue.c", "used == SLOTS", "used >= SLOTS");
@@ -270,7 +351,10 @@ fn nothing_runs_unless_it_can_and_may() {
     // A sandbox cannot start inside another one, which stands in here for a
     // system that has none.
     let out = Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", "(version 1)(allow default)(deny file-write* (literal \"/nowhere\"))"])
+        .args([
+            "-p",
+            "(version 1)(allow default)(deny file-write* (literal \"/nowhere\"))",
+        ])
         .arg(env!("CARGO_BIN_EXE_fracture"))
         .current_dir(&p.dir)
         .args(["verify", &quota.id, "--", "./prog", "quota"])
@@ -278,7 +362,10 @@ fn nothing_runs_unless_it_can_and_may() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{text}");
-    assert!(text.contains("nothing was run") && text.contains("--no-sandbox"), "{text}");
+    assert!(
+        text.contains("nothing was run") && text.contains("--no-sandbox"),
+        "{text}"
+    );
     assert!(!started.exists());
 
     // The program tries to create this file.

@@ -60,7 +60,12 @@ pub fn parse(text: &str, pid: u32) -> Vec<Report> {
                 });
             }
             in_stack = true;
-            report.stacks.last_mut().expect("just added").frames.push(frame);
+            report
+                .stacks
+                .last_mut()
+                .expect("just added")
+                .frames
+                .push(frame);
             continue;
         }
         in_stack = false;
