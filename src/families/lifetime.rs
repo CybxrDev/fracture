@@ -14,6 +14,7 @@
 
 mod memory;
 mod spot;
+mod table;
 mod track;
 mod vals;
 
@@ -40,20 +41,28 @@ impl FamilyAnalysis for Lifetime {
 
     fn run(&self, program: &Program, store: &mut Store) {
         let mut rounds = vec![0; program.len()];
-        // What is not recursive is final after one round, so its flow can be
-        // looked at again below.
-        let mut flows: HashMap<FnIdx, Flow<State>> = HashMap::new();
+        // How often each summary changed, and what was found when a function
+        // was last looked at, with the counts of its callees then. If they
+        // are still the same in the end, looking again would find the same.
+        let mut changes: Vec<u32> = vec![0; program.len()];
+        let mut found: HashMap<FnIdx, Found> = HashMap::new();
         let summaries = summarize(program, |f, done: &Summaries<Summary>| {
             let round = &mut rounds[f.0 as usize];
             *round += 1;
             if *round > MAX_ROUNDS {
                 return done.get(f).clone();
             }
-            let (summary, flow) = Tracker::new(program, done).summarize(f);
-            match *round == 1 && summary.sees_frees {
-                true => flows.insert(f, flow),
-                false => flows.remove(&f),
+            let (summary, events) = Tracker::new(program, done).summarize(f);
+            match summary.sees_frees {
+                true => {
+                    let callees = counts(program, f, &changes);
+                    found.insert(f, Found { callees, events })
+                }
+                false => found.remove(&f),
             };
+            if summary != *done.last(f) {
+                changes[f.0 as usize] += 1;
+            }
             summary
         });
         let tracker = Tracker::new(program, &summaries);
@@ -71,16 +80,32 @@ impl FamilyAnalysis for Lifetime {
             if !summaries.get(f).sees_frees {
                 continue;
             }
-            let flow = flows.remove(&f);
-            let flow = flow.unwrap_or_else(|| Flow::run(program, f, &tracker));
-            flow.replay(program, f, &tracker, |at, step, st| m.visit(at, step, st));
+            let known = found.remove(&f);
+            let known = known.filter(|x| x.callees == counts(program, f, &changes));
+            let events = match known {
+                Some(x) => x.events,
+                None => Tracker::new(program, &summaries).summarize(f).1,
+            };
+            for (at, e) in events {
+                m.visit(at, e);
+            }
         }
         m.report();
     }
 }
 
-/// What one expression may hold on each path, with the number of the path.
-type ByPath = Vec<(usize, Vec<Val>)>;
+/// What was found in one function.
+struct Found<'a> {
+    callees: Vec<u32>,
+    events: Vec<(Point, Event<'a>)>,
+}
+
+/// How often the summaries of what `f` calls have changed.
+fn counts(program: &Program, f: FnIdx, changes: &[u32]) -> Vec<u32> {
+    let targets = program.calls().sites_in(f).iter().flat_map(|s| &s.targets);
+    let callees = targets.filter_map(|t| t.func.def());
+    callees.map(|g| changes[g.0 as usize]).collect()
+}
 
 /// A use of freed memory.
 struct UseCase<'a> {
@@ -106,7 +131,7 @@ struct Leftover {
 
 /// Compares assumptions with guarantees.
 struct Matcher<'a, 'b> {
-    t: &'a Tracker<'a>,
+    t: &'b Tracker<'a, 'b>,
     store: &'b mut Store,
     /// Fields and globals whose content some function follows.
     followed: BTreeSet<String>,
@@ -338,67 +363,26 @@ impl<'a> Matcher<'a, '_> {
         site.is_some_and(|s| s.callees().any(|t| t.func.def() == Some(g)))
     }
 
-    fn visit(&mut self, at: Point, step: Step, st: &State) {
-        let t = self.t;
-        let step: Step<'a> = match step {
-            Step::Stmt(_) => Step::Stmt(t.program.stmt(at).expect("a statement")),
-            Step::Term(_) => Step::Term(&t.program.block(at).term),
-        };
-        // The same need on every path, in order.
-        let mut needs: Vec<(What<'a>, ByPath)> = vec![];
-        for (i, p) in st.paths.iter().enumerate() {
-            for n in t.needs(at, step, p) {
-                match needs.iter_mut().find(|(w, _)| same(w, &n.what)) {
-                    Some((_, all)) => all.push((i, n.vals)),
-                    None => needs.push((n.what, vec![(i, n.vals)])),
-                }
-            }
-        }
-        for (what, by_path) in needs {
-            let mut deads: BTreeMap<Dead, bool> = BTreeMap::new();
-            let mut alive = false;
-            for (i, vals) in &by_path {
-                let p = &st.paths[*i];
-                let live = |v: &&Val| v.dead.is_none() && !p.is_null(v);
-                // The same pointer, not freed on some of the paths merged here,
-                // is not another source.
-                let freed = |v: &Val| vals.iter().any(|d| d.dead.is_some() && d.sym == v.sym);
-                let spared = vals.iter().filter(live).any(freed);
-                let live = vals.iter().filter(live).any(|v| !freed(v));
-                let mut any = false;
-                for d in vals.iter().filter_map(|v| v.dead.as_ref()) {
-                    any = true;
-                    *deads.entry(*d).or_insert(true) &= live;
-                }
-                alive |= live && !any || spared;
-            }
-            if deads.is_empty() {
-                self.still_alive(at, &what, &by_path, st);
-            }
-            for (dead, mixed) in deads {
-                self.used(at, what.clone(), dead, mixed, alive);
-            }
-        }
-        if let Step::Term(Term {
-            kind: TermKind::Return { .. },
-            ..
-        }) = step
-        {
-            for p in &st.paths {
-                self.returns(at, p);
-            }
+    fn visit(&mut self, at: Point, event: Event<'a>) {
+        match event {
+            Event::Uses {
+                what,
+                dead,
+                mixed,
+                alive,
+            } => self.used(at, what, dead, mixed, alive),
+            Event::Spared {
+                expr,
+                call,
+                by,
+                place,
+            } => self.still_alive(at, expr, (call, by, place)),
+            Event::Leaves(places) => self.returns(at.func, places),
         }
     }
 
     /// A use of what a call could have freed, but did not on this path.
-    fn still_alive(&mut self, at: Point, what: &What, vals: &ByPath, st: &State) {
-        let What::Follows(e) = what else { return };
-        let found = vals.iter().find_map(|(i, vals)| {
-            let blocks = vals.iter().filter_map(|v| v.block());
-            let mut spared = blocks.filter_map(|b| st.paths[*i].spared.get(&b));
-            spared.next().cloned()
-        });
-        let Some((call, g, q)) = found else { return };
+    fn still_alive(&mut self, at: Point, e: &Expr, (call, g, q): (Point, FnIdx, Spot)) {
         if !self.kept.insert((at, call)) {
             return;
         }
@@ -492,19 +476,12 @@ impl<'a> Matcher<'a, '_> {
     }
 
     /// Looks at what stays reachable when a function returns.
-    fn returns(&mut self, at: Point, p: &Path) {
-        let f = at.func;
+    fn returns(&mut self, f: FnIdx, places: Vec<(Spot, Dead)>) {
         let program = self.program();
         let func = program.func(f);
-        for (place, vals) in &p.env {
-            let Some(dead) = vals.iter().find_map(|v| v.dead.as_ref()) else {
-                continue;
-            };
-            if dead.counted || p.in_freed_block(*place) {
-                continue;
-            }
+        for (place, dead) in places {
             let is_param = place.kind() == Kind::Param;
-            if outlives(*place) {
+            if outlives(place) {
                 // Callers may still repair it; each is looked at itself. The
                 // end of `main` is the end of everything.
                 let callers = program.calls().callers(&FnRef::Def(f));
@@ -513,20 +490,16 @@ impl<'a> Matcher<'a, '_> {
                 }
                 // Freeing the fields of an argument is normal before freeing
                 // the argument. Doing it only on failure is not.
-                if is_param && !self.only_for_some_results(f, *place) {
+                if is_param && !self.only_for_some_results(f, place) {
                     continue;
                 }
-            } else if !(place.derefs() > 0) || !self.found_elsewhere(f, *place) {
+            } else if !(place.derefs() > 0) || !self.found_elsewhere(f, place) {
                 continue;
             }
-            let mut left = Leftover {
-                at: f,
-                place: *place,
-                dead: *dead,
-            };
+            let mut left = Leftover { at: f, place, dead };
             // Blame the innermost function that has the storage. Functions that call
             // each other can each name the other as the one that frees.
-            let mut seen = BTreeSet::from([(f, *place)]);
+            let mut seen = BTreeSet::from([(f, place)]);
             while let Some((g, q)) = left.dead.via.filter(|n| seen.insert(*n)) {
                 let summary = self.t.summaries.get(g);
                 let mut all = summary.outcomes.iter().filter_map(|o| o.stores.get(&q));
@@ -732,29 +705,5 @@ impl<'a> Matcher<'a, '_> {
             finding.factor("callers may know the object is unusable", 0.8);
         }
         self.store.report(finding);
-    }
-}
-
-fn same(a: &What, b: &What) -> bool {
-    match (a, b) {
-        (What::Follows(a), What::Follows(b)) => std::ptr::eq(*a, *b),
-        (What::Given(a, f), What::Given(b, g)) | (What::Freed(a, f), What::Freed(b, g)) => {
-            std::ptr::eq(*a, *b) && f == g
-        }
-        (
-            What::Inside {
-                def: a,
-                place: p,
-                frees: x,
-                ..
-            },
-            What::Inside {
-                def: b,
-                place: q,
-                frees: y,
-                ..
-            },
-        ) => a == b && p == q && x == y,
-        _ => false,
     }
 }

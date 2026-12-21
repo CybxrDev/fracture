@@ -1,7 +1,9 @@
 //! Interned lists of values. States are copied and compared all the time and
 //! mostly hold the same few lists, so each distinct list is stored once.
 
-use super::memory::Val;
+use super::memory::{Sym, Val};
+use super::spot::Spot;
+use crate::program::Ranges;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -16,7 +18,14 @@ pub struct Vals(&'static List);
 struct List {
     vals: Box<[Val]>,
     dead: bool,
+    /// The blocks they point into, without duplicates.
+    blocks: Box<[Spot]>,
+    /// The results of statements they start from, without duplicates.
+    results: Box<[Spot]>,
 }
+
+/// Hashing with [`Mix`].
+pub type Fast = BuildHasherDefault<Mix>;
 
 impl Hash for List {
     fn hash<H: Hasher>(&self, h: &mut H) {
@@ -32,7 +41,7 @@ impl std::borrow::Borrow<[Val]> for &'static List {
 
 /// Fast, and good enough for small keys that nobody chooses on purpose.
 #[derive(Default)]
-struct Mix(u64);
+pub struct Mix(u64);
 
 impl Hasher for Mix {
     fn write(&mut self, bytes: &[u8]) {
@@ -68,7 +77,8 @@ impl Hasher for Mix {
 }
 
 thread_local! {
-    static ALL: RefCell<HashSet<&'static List, BuildHasherDefault<Mix>>> = RefCell::default();
+    static ALL: RefCell<HashSet<&'static List, Fast>> = RefCell::default();
+    static RANGES: RefCell<HashSet<&'static Ranges, Fast>> = RefCell::default();
 }
 
 impl From<&[Val]> for Vals {
@@ -77,7 +87,23 @@ impl From<&[Val]> for Vals {
             if let Some(known) = all.get(vals) {
                 return Vals(known);
             }
+            let mut blocks: Vec<Spot> = vec![];
+            for b in vals.iter().filter_map(Val::block) {
+                if !blocks.contains(&b) {
+                    blocks.push(b);
+                }
+            }
+            let mut results: Vec<Spot> = vec![];
+            for v in vals {
+                if let Sym::At(p) | Sym::Addr(p) = v.sym {
+                    if p.is_made() && !results.contains(&p.root()) {
+                        results.push(p.root());
+                    }
+                }
+            }
             let new: &'static List = Box::leak(Box::new(List {
+                results: results.into(),
+                blocks: blocks.into(),
                 vals: vals.into(),
                 dead: vals.iter().any(|v| v.dead.is_some()),
             }));
@@ -105,8 +131,14 @@ impl Vals {
         self.0.dead
     }
 
-    pub fn all(self) -> &'static [Val] {
-        &self.0.vals
+    /// The blocks they may point into.
+    pub fn blocks(self) -> &'static [Spot] {
+        &self.0.blocks
+    }
+
+    /// The results of statements they are or lead on from.
+    pub fn results(self) -> &'static [Spot] {
+        &self.0.results
     }
 
     /// Changes the values for which `change` returns another one.
@@ -135,3 +167,36 @@ impl PartialEq for Vals {
 }
 
 impl Eq for Vals {}
+
+/// Interned [`Ranges`], for the same reason.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits(&'static Ranges);
+
+impl From<Ranges> for Limits {
+    fn from(r: Ranges) -> Limits {
+        RANGES.with_borrow_mut(|all| {
+            if let Some(known) = all.get(&r) {
+                return Limits(known);
+            }
+            let new: &'static Ranges = Box::leak(Box::new(r));
+            all.insert(new);
+            Limits(new)
+        })
+    }
+}
+
+impl Deref for Limits {
+    type Target = Ranges;
+
+    fn deref(&self) -> &Ranges {
+        self.0
+    }
+}
+
+impl PartialEq for Limits {
+    fn eq(&self, other: &Limits) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Limits {}

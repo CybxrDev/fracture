@@ -21,6 +21,12 @@ impl<S> Summaries<S> {
         &self.all[f.0 as usize]
     }
 
+    /// Like [`get`](Self::get), for a function that asks for its own last
+    /// summary only to compare it: this does not make it depend on it.
+    pub fn last(&self, f: FnIdx) -> &S {
+        &self.all[f.0 as usize]
+    }
+
     /// The summary of a call target; `None` for library functions, which are
     /// described by [`Program::model`].
     pub fn of(&self, f: &FnRef) -> Option<&S> {
@@ -131,6 +137,18 @@ mod tests {
         assert!(p.functions().all(|(f, _)| *s.get(f) == 7));
         // Everyone in every round, the last one to see no change, would be 9.
         assert!(computed.len() < 9, "{computed:?}");
+    }
+
+    #[test]
+    fn comparing_with_the_last_summary_is_not_a_dependency() {
+        let u = unit("/p/a.c").with(func("a", void()).body(vec![call(None, "a", vec![])]));
+        let p = Program::new([u], Models::default());
+        let mut computed = 0;
+        summarize::<u32>(&p, |f, all| {
+            computed += 1;
+            all.last(f) + 1
+        });
+        assert_eq!(computed, 1);
     }
 
     #[test]

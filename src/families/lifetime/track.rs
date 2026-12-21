@@ -2,8 +2,9 @@
 //! caller's memory.
 
 use super::memory::*;
-use super::spot::Spot;
-use super::vals::Vals;
+use super::spot::{Spot, Step as To};
+use super::table::Table;
+use super::vals::{Fast, Vals};
 use crate::ir::*;
 use crate::program::expr::{const_int, dereferenced, stmt_exprs, strip_casts, term_expr};
 use crate::program::flow::EdgeKind;
@@ -127,11 +128,49 @@ pub enum What<'a> {
     },
 }
 
-pub struct Tracker<'a> {
+/// Follows one function after the other; make a new one for each, as it keeps
+/// what calls did.
+pub struct Tracker<'a, 's> {
     pub program: &'a Program,
-    pub summaries: &'a Summaries<Summary>,
+    pub summaries: &'s Summaries<Summary>,
     facts: RefCell<HashMap<FnIdx, Rc<Facts>>>,
+    /// Types of places in the function looked at last.
+    types: RefCell<(Option<FnIdx>, HashMap<Spot, Option<&'a Ty>, Fast>)>,
+    /// Fields by record and name.
+    fields: RefCell<HashMap<Box<str>, HashMap<Box<str>, To, Fast>, Fast>>,
+    calls: RefCell<Calls>,
 }
+
+/// What each call did when its block was last visited. Most of the ways that
+/// reach it are the same the next time.
+#[derive(Default)]
+struct Calls {
+    last: HashMap<Point, Seen>,
+    /// Places in `last`, which limits the memory it takes.
+    size: usize,
+}
+
+struct Seen {
+    before: Vec<Path>,
+    /// Per way before.
+    after: Vec<Vec<Path>>,
+    /// All of `after`, merged as needed.
+    merged: State,
+}
+
+impl Seen {
+    fn size(&self) -> usize {
+        let after = self.after.iter().flatten().chain(&self.merged.paths);
+        self.before
+            .iter()
+            .chain(after)
+            .map(|p| 8 + p.env.len())
+            .sum()
+    }
+}
+
+/// Places kept in [`Calls`], of 16 bytes each.
+const MAX_SEEN: usize = 2_000_000;
 
 /// Syntactic facts about one function.
 #[derive(Default)]
@@ -169,12 +208,15 @@ fn owner(count: Spot) -> Option<Spot> {
     Val::live(Sym::Addr(count)).block()
 }
 
-impl<'a> Tracker<'a> {
-    pub fn new(program: &'a Program, summaries: &'a Summaries<Summary>) -> Self {
+impl<'a, 's> Tracker<'a, 's> {
+    pub fn new(program: &'a Program, summaries: &'s Summaries<Summary>) -> Self {
         Tracker {
             program,
             summaries,
             facts: RefCell::default(),
+            types: RefCell::default(),
+            fields: RefCell::default(),
+            calls: RefCell::default(),
         }
     }
 
@@ -201,6 +243,21 @@ impl<'a> Tracker<'a> {
         out
     }
 
+    /// The step to a field.
+    fn field(&self, record: &str, name: &str) -> To {
+        let mut all = self.fields.borrow_mut();
+        if let Some(step) = all.get(record).and_then(|r| r.get(name)) {
+            return *step;
+        }
+        let step = To::of(Proj::Field {
+            record: record.into(),
+            name: name.into(),
+        });
+        let fields = all.entry(record.into()).or_default();
+        fields.insert(name.into(), step);
+        step
+    }
+
     fn variable(&self, f: FnIdx, e: &Expr) -> Option<Spot> {
         let p = Place::of(e)?;
         match &p.root {
@@ -225,11 +282,9 @@ impl<'a> Tracker<'a> {
             Expr::Var { .. } => self.variable(f, e).map(|p| (p, None)).into_iter().collect(),
             Expr::Field { base, record, name } => {
                 let mut out = self.locs(f, base, p);
+                let field = self.field(record, name);
                 for (l, _) in &mut out {
-                    *l = l.then(Proj::Field {
-                        record: record.as_str().into(),
-                        name: name.as_str().into(),
-                    });
+                    *l = l.step(field);
                 }
                 out
             }
@@ -305,6 +360,14 @@ impl<'a> Tracker<'a> {
 
     /// Declared type of a place, where its path tells it.
     fn type_of(&self, f: FnIdx, p: Spot) -> Option<&'a Ty> {
+        let mut known = self.types.borrow_mut();
+        if known.0 != Some(f) {
+            *known = (Some(f), HashMap::default());
+        }
+        *known.1.entry(p).or_insert_with(|| self.find_type(f, p))
+    }
+
+    fn find_type(&self, f: FnIdx, p: Spot) -> Option<&'a Ty> {
         let func = self.program.func(f);
         let p = p.place();
         let mut ty = match &p.root {
@@ -335,11 +398,8 @@ impl<'a> Tracker<'a> {
     fn stray_write(&self, f: FnIdx, p: &mut Path, dst: &Expr) {
         match strip_casts(dst) {
             Expr::Field { record, name, .. } => {
-                let field = Some(Proj::Field {
-                    record: record.as_str().into(),
-                    name: name.as_str().into(),
-                });
-                p.may_overwrite(|q| q.last() == field);
+                let field = Some(self.field(record, name));
+                p.may_overwrite(|q| q.last_step() == field);
             }
             Expr::Deref { .. } | Expr::Index { .. } => {
                 if let Some(ty) = self.program.type_of(f, dst) {
@@ -357,11 +417,11 @@ impl<'a> Tracker<'a> {
             let derefs = l.derefs();
             match l.last() {
                 // `*link = next` may be any pointer of that type.
-                Some(Proj::Deref) if l.made_by().is_some() || l.len() > 1 => {
+                Some(Proj::Deref) if l.is_made() || l.len() > 1 => {
                     types.push(self.type_of(f, *l));
                 }
-                Some(last @ Proj::Field { .. }) if l.made_by().is_some() || derefs > 1 => {
-                    fields.insert(last);
+                Some(Proj::Field { .. }) if l.is_made() || derefs > 1 => {
+                    fields.extend(l.last_step());
                 }
                 _ => {}
             }
@@ -371,7 +431,8 @@ impl<'a> Tracker<'a> {
             return;
         }
         p.may_overwrite(|q| {
-            let same_field = !fields.is_empty() && q.last().is_some_and(|x| fields.contains(&x));
+            let same_field =
+                !fields.is_empty() && q.last_step().is_some_and(|x| fields.contains(&x));
             (same_field
                 || !types.is_empty() && {
                     let mine = self.type_of(f, q);
@@ -448,6 +509,44 @@ impl<'a> Tracker<'a> {
             if from != to {
                 p.copied(*from, *to);
             }
+        }
+    }
+
+    /// The effect of a call on all ways that lead there.
+    fn call_all(&self, at: Point, stmt: &Stmt, st: &mut State) {
+        let calls = &mut *self.calls.borrow_mut();
+        let mut old = calls.last.remove(&at);
+        if let Some(seen) = &old {
+            if seen.before == st.paths {
+                st.clone_from(&seen.merged);
+                calls.last.extend(old.map(|seen| (at, seen)));
+                return;
+            }
+            calls.size -= seen.size();
+        }
+        let before = std::mem::take(&mut st.paths);
+        let mut after = vec![];
+        for p in &before {
+            let known = old.as_mut().and_then(|seen| {
+                let i = seen.before.iter().position(|q| q == p)?;
+                Some(std::mem::take(&mut seen.after[i]))
+            });
+            // A way that was taken above is computed again; every call has at
+            // least one outcome.
+            let known = known.filter(|all| !all.is_empty());
+            after.push(known.unwrap_or_else(|| self.call(at, stmt, p.clone())));
+        }
+        st.paths = after.iter().flatten().cloned().collect();
+        st.shrink();
+        let seen = Seen {
+            before,
+            after,
+            merged: st.clone(),
+        };
+        let size = seen.size();
+        if calls.size + size <= MAX_SEEN {
+            calls.size += size;
+            calls.last.insert(at, seen);
         }
     }
 
@@ -666,14 +765,6 @@ impl<'a> Tracker<'a> {
         (locs, vals)
     }
 
-    /// Whether the callee can end this way, given what the caller knows.
-    fn possible(&self, f: FnIdx, args: &[Expr], g: FnIdx, o: &Outcome, p: &Path) -> bool {
-        o.given.iter().all(|(q, r)| {
-            let (_, vals) = self.translate(f, args, g, *q, p);
-            vals.iter().any(|v| !p.range(v).intersect(r).is_empty())
-        })
-    }
-
     /// Whether the callee frees an argument that can only point to a variable,
     /// a member or an array element. The first member does not count: its
     /// address is that of the whole object.
@@ -702,7 +793,16 @@ impl<'a> Tracker<'a> {
     fn call_project(&self, at: Point, call: Call, g: FnIdx, before: &Path) -> Vec<Path> {
         let f = at.func;
         let summary = self.summaries.get(g);
-        let translate = |q: Spot| self.translate(f, call.args, g, q, before);
+        // Outcomes mostly speak of the same places.
+        let known: RefCell<HashMap<Spot, Rc<Known>, Fast>> = RefCell::default();
+        let translate = |q: Spot| -> Rc<Known> {
+            if let Some(x) = known.borrow().get(&q) {
+                return x.clone();
+            }
+            let new = Rc::new(self.translate(f, call.args, g, q, before));
+            known.borrow_mut().insert(q, new.clone());
+            new
+        };
         let dead = |place: Spot| Dead {
             at,
             via: Some((g, place)),
@@ -711,7 +811,7 @@ impl<'a> Tracker<'a> {
         let possible: Vec<&Outcome> = summary
             .outcomes
             .iter()
-            .filter(|o| self.possible(f, call.args, g, o, before))
+            .filter(|o| possible(o, before, &translate))
             .collect();
         // Part of a larger object cannot be freed by itself. If the callee
         // does not always free it, some flag tells it not to.
@@ -741,7 +841,8 @@ impl<'a> Tracker<'a> {
             }
             let mut paths = vec![p];
             for (q, freed) in &o.frees {
-                let (held, vals) = translate(*q);
+                let known = translate(*q);
+                let (held, vals) = &*known;
                 let mut kept = &held[..];
                 let within = |x: &Spot| q.derefs() > x.derefs() && q.starts_with(*x);
                 if o.frees.keys().any(within) {
@@ -751,11 +852,11 @@ impl<'a> Tracker<'a> {
                     }
                     kept = &[];
                 }
-                paths = free(paths, &vals, kept, &held, &dead(*q), freed.partial);
+                paths = free(paths, vals, kept, held, &dead(*q), freed.partial);
             }
             let mut stores = vec![];
             for (n, (q, vals)) in o.stores.iter().enumerate() {
-                let to = translate(*q).0;
+                let to = translate(*q).0.clone();
                 let part = (call.args.len() + 1 + n) as u32;
                 let vals = vals
                     .iter()
@@ -826,14 +927,14 @@ impl<'a> Tracker<'a> {
         v: &Val,
         new: Spot,
         dead: &Dead,
-        translate: &dyn Fn(Spot) -> (Vec<Spot>, Vec<Val>),
+        translate: &dyn Fn(Spot) -> Rc<Known>,
     ) -> Vec<Val> {
         let mut out = match &v.sym {
             Sym::Int(_) => return vec![*v],
-            Sym::At(q) if from_caller(*q) => translate(*q).1,
+            Sym::At(q) if from_caller(*q) => translate(*q).1.clone(),
             Sym::Addr(l) if from_caller(*l) => {
-                let to = translate(*l).0;
-                to.into_iter().map(|l| Val::live(address(l))).collect()
+                let to = &translate(*l).0;
+                to.iter().map(|l| Val::live(address(*l))).collect()
             }
             _ => vec![Val::live(Sym::At(new))],
         };
@@ -846,7 +947,7 @@ impl<'a> Tracker<'a> {
     }
 
     /// Everything a statement or terminator needs to be alive.
-    pub fn needs(&self, at: Point, step: Step<'a>, p: &Path) -> Vec<Need<'a>> {
+    fn needs(&self, at: Point, step: Step<'a>, p: &Path) -> Vec<Need<'a>> {
         let f = at.func;
         let mut followed: Vec<&'a Expr> = vec![];
         let mut note = |e: &'a Expr| followed.push(e);
@@ -907,9 +1008,18 @@ impl<'a> Tracker<'a> {
                 }
                 FnRef::Def(g) => {
                     let summary = self.summaries.get(*g);
+                    let known: RefCell<HashMap<Spot, Rc<Known>, Fast>> = RefCell::default();
+                    let translate = |q: Spot| -> Rc<Known> {
+                        if let Some(x) = known.borrow().get(&q) {
+                            return x.clone();
+                        }
+                        let new = Rc::new(self.translate(f, call.args, *g, q, p));
+                        known.borrow_mut().insert(q, new.clone());
+                        new
+                    };
                     let mut inside = |q: Spot, frees, certain| {
                         out.push(Need {
-                            vals: self.translate(f, call.args, *g, q, p).1,
+                            vals: translate(q).1.clone(),
                             what: What::Inside {
                                 target: t,
                                 def: *g,
@@ -921,7 +1031,7 @@ impl<'a> Tracker<'a> {
                     };
                     let mut frees: BTreeMap<Spot, bool> = BTreeMap::new();
                     let all = &summary.outcomes;
-                    for o in all.iter().filter(|o| self.possible(f, call.args, *g, o, p)) {
+                    for o in all.iter().filter(|o| possible(o, p, &translate)) {
                         for (q, x) in &o.frees {
                             let always = !x.partial && all.iter().all(|o| o.frees.contains_key(q));
                             frees.insert(*q, always);
@@ -942,25 +1052,33 @@ impl<'a> Tracker<'a> {
         out
     }
 
-    /// What `f` does, and how that was found out.
-    pub fn summarize(&self, f: FnIdx) -> (Summary, Flow<State>) {
+    /// What `f` does, and what there is to report about it if the summaries it
+    /// relies on are final.
+    pub fn summarize(&self, f: FnIdx) -> (Summary, Vec<(Point, Event<'a>)>) {
         let func = self.program.func(f);
         let flow = Flow::run(self.program, f, self);
         let mut uses: BTreeMap<Spot, Use> = BTreeMap::new();
         let mut avoidable: HashMap<u32, bool> = HashMap::new();
         let mut exits = State::default();
         let mut sees_frees = false;
+        let mut events = vec![];
         flow.replay(self.program, f, self, |at, step, st| {
             // The step borrows from the program, but its type does not say so.
             let step = match step {
                 Step::Stmt(_) => Step::Stmt(self.program.stmt(at).expect("a statement")),
                 Step::Term(_) => Step::Term(&self.program.block(at).term),
             };
-            for p in &st.paths {
+            // The same need on every path, in order.
+            let mut all: Vec<(What<'a>, ByPath)> = vec![];
+            for (i, p) in st.paths.iter().enumerate() {
                 sees_frees |= p.sees_frees();
                 for n in self.needs(at, step, p) {
+                    let what = n.what.clone();
                     let (via, confidence, conditional) = match n.what {
-                        What::Inside { frees: true, .. } | What::Freed(..) => continue,
+                        What::Inside { frees: true, .. } | What::Freed(..) => {
+                            need(&mut all, what, i, n.vals);
+                            continue;
+                        }
                         What::Inside {
                             target,
                             def,
@@ -995,27 +1113,36 @@ impl<'a> Tracker<'a> {
                             _ => {}
                         }
                     }
+                    need(&mut all, what, i, n.vals);
                 }
             }
+            let found = all
+                .into_iter()
+                .flat_map(|(what, vals)| compare(what, &vals, st));
+            events.extend(found.map(|e| (at, e)));
             if let Step::Term(Term {
                 kind: TermKind::Return { value },
                 ..
             }) = step
             {
                 for p in &st.paths {
+                    let left = left_dangling(p);
+                    if !left.is_empty() {
+                        events.push((at, Event::Leaves(left)));
+                    }
                     exits.add(self.at_exit(f, value.as_ref(), p), MAX_OUTCOMES);
                 }
             }
         });
         let mut allocates = false;
         let outcomes = exits.paths.into_iter().map(|mut p| {
-            let ret = p.env.remove(&returned()).map_or(vec![], |v| v.to_vec());
+            let ret = p.env.remove(returned()).map_or(vec![], |v| v.to_vec());
             allocates |= ret.iter().any(|v| match &v.sym {
                 Sym::At(q) => q.is_var() && self.is_new(f, *q),
                 _ => false,
             });
             let counter = ret.iter().find_map(|v| match &v.sym {
-                Sym::At(q) => p.counters.get(q).cloned(),
+                Sym::At(q) => p.counters.get(*q).copied(),
                 _ => None,
             });
             let ret = ret.into_iter().map(|v| {
@@ -1030,16 +1157,16 @@ impl<'a> Tracker<'a> {
                 k.ends_in_deref() && k.parent().is_some_and(|p| p.is_var() && from_caller(p))
             };
             p.env.retain(|k, vals| {
-                let number = self.type_of(f, *k).is_some_and(|t| t.kind != TyKind::Ptr);
-                !number || output(*k) || vals.iter().all(Val::is_int)
+                let number = self.type_of(f, k).is_some_and(|t| t.kind != TyKind::Ptr);
+                !number || output(k) || vals.iter().all(Val::is_int)
             });
-            let changed = |k: Spot| p.env.contains_key(&k);
+            let changed = |k: Spot| p.env.contains(k);
             let given = p
                 .ranges
                 .iter()
-                .filter(|(k, _)| from_caller(**k))
-                .filter(|(k, _)| k.is_var() || p.freed.contains_key(*k) || changed(**k));
-            let given = closest(given.map(|(k, r)| (*k, r.clone())));
+                .filter(|(k, _)| from_caller(*k))
+                .filter(|(k, _)| k.is_var() || p.freed.contains(*k) || changed(*k));
+            let given = closest(given.map(|(k, r)| (k, (**r).clone())));
             // Callers cannot tell apart what they have no name for.
             let own = Sym::At(Spot::var(Root::Temp("#other".into())));
             for vals in p.env.values_mut() {
@@ -1081,7 +1208,7 @@ impl<'a> Tracker<'a> {
             allocates: allocates && func.ret.kind == TyKind::Ptr,
             sees_frees,
         };
-        (summary, flow)
+        (summary, events)
     }
 
     /// Whether a made-up place holds memory allocated by that statement.
@@ -1120,17 +1247,17 @@ impl<'a> Tracker<'a> {
                 v.sym = Sym::At(Spot::var(Root::Temp("#other".into())));
             }
         }
-        out.env.retain(|k, _| outlives(*k));
+        out.env.retain(|k, _| outlives(k));
         out.env.insert(returned(), ret.into());
         for vals in out.env.values_mut() {
             let counted = |v: &Val| v.dead.is_some_and(|d| d.counted);
             vals.map(|v| counted(v).then_some(Val::live(v.sym)));
         }
         out.env
-            .retain(|k, vals| vals[..] != [Val::live(Sym::At(*k))]);
-        out.freed.retain(|k, x| from_caller(*k) && !x.dead.counted);
-        out.spared.clear();
-        out.counted.clear();
+            .retain(|k, vals| vals[..] != [Val::live(Sym::At(k))]);
+        out.freed.retain(|k, x| from_caller(k) && !x.dead.counted);
+        out.spared = Table::default();
+        out.counted = Table::default();
         out
     }
 
@@ -1170,8 +1297,7 @@ impl<'a> Tracker<'a> {
                     vals.map(|v| (v == b).then_some(*a));
                 }
                 if q.made_by().is_none() || !q.is_var() {
-                    let slot = p.env.entry(*q);
-                    slot.or_insert_with(|| (*a).into());
+                    p.env.insert_new(*q, (*a).into());
                 }
             }
         }
@@ -1184,7 +1310,7 @@ impl<'a> Tracker<'a> {
         let mut found = vec![];
         for v in vals {
             if let Sym::At(q) = &v.sym {
-                if let Some(o) = p.counters.get(q) {
+                if let Some(o) = p.counters.get(*q) {
                     found.push(*o);
                 } else if count_key(&q.place()).is_some_and(|k| facts.counts.contains(&k)) {
                     found.push(owner(*q));
@@ -1196,8 +1322,131 @@ impl<'a> Tracker<'a> {
                 found.push(owner(l));
             }
         }
-        p.counted.extend(found);
+        for o in found {
+            p.counted.insert(o, ());
+        }
     }
+}
+
+/// What one expression may hold on each path, with the number of the path.
+type ByPath = Vec<(usize, Vec<Val>)>;
+
+fn need<'a>(all: &mut Vec<(What<'a>, ByPath)>, what: What<'a>, path: usize, vals: Vec<Val>) {
+    match all.iter_mut().find(|(w, _)| same(w, &what)) {
+        Some((_, all)) => all.push((path, vals)),
+        None => all.push((what, vec![(path, vals)])),
+    }
+}
+
+/// Something worth reporting, or worth recording as satisfied. It only holds
+/// what the states say; what callers and callees do is looked at later.
+pub enum Event<'a> {
+    /// Something freed may be used.
+    Uses {
+        what: What<'a>,
+        dead: Dead,
+        /// The pointer has other possible sources.
+        mixed: bool,
+        /// Not freed on other paths.
+        alive: bool,
+    },
+    /// `call` could have freed what `expr` holds, but did not.
+    Spared {
+        expr: &'a Expr,
+        call: Point,
+        by: FnIdx,
+        place: Spot,
+    },
+    /// Places that point to freed memory at a return.
+    Leaves(Vec<(Spot, Dead)>),
+}
+
+/// Compares what is needed with what is known to be freed.
+fn compare<'a>(what: What<'a>, by_path: &ByPath, st: &State) -> Vec<Event<'a>> {
+    let mut deads: BTreeMap<Dead, bool> = BTreeMap::new();
+    let mut alive = false;
+    for (i, vals) in by_path {
+        let p = &st.paths[*i];
+        let live = |v: &&Val| v.dead.is_none() && !p.is_null(v);
+        // The same pointer, not freed on some of the paths merged here, is not
+        // another source.
+        let freed = |v: &Val| vals.iter().any(|d| d.dead.is_some() && d.sym == v.sym);
+        let spared = vals.iter().filter(live).any(freed);
+        let live = vals.iter().filter(live).any(|v| !freed(v));
+        let mut any = false;
+        for d in vals.iter().filter_map(|v| v.dead.as_ref()) {
+            any = true;
+            *deads.entry(*d).or_insert(true) &= live;
+        }
+        alive |= live && !any || spared;
+    }
+    if deads.is_empty() {
+        let What::Follows(expr) = what else {
+            return vec![];
+        };
+        // A use of what a call could have freed, but did not on this path.
+        let found = by_path.iter().find_map(|(i, vals)| {
+            let mut blocks = vals.iter().filter_map(|v| v.block());
+            blocks.find_map(|b| st.paths[*i].spared.get(b))
+        });
+        let found = found.map(|&(call, by, place)| Event::Spared {
+            expr,
+            call,
+            by,
+            place,
+        });
+        return found.into_iter().collect();
+    }
+    let deads = deads.into_iter().map(|(dead, mixed)| Event::Uses {
+        what: what.clone(),
+        dead,
+        mixed,
+        alive,
+    });
+    deads.collect()
+}
+
+fn left_dangling(p: &Path) -> Vec<(Spot, Dead)> {
+    let dangling = p.env.iter().filter_map(|(place, vals)| {
+        let dead = vals.iter().find_map(|v| v.dead)?;
+        (!dead.counted && !p.in_freed_block(place)).then_some((place, dead))
+    });
+    dangling.collect()
+}
+
+fn same(a: &What, b: &What) -> bool {
+    match (a, b) {
+        (What::Follows(a), What::Follows(b)) => std::ptr::eq(*a, *b),
+        (What::Given(a, f), What::Given(b, g)) | (What::Freed(a, f), What::Freed(b, g)) => {
+            std::ptr::eq(*a, *b) && f == g
+        }
+        (
+            What::Inside {
+                def: a,
+                place: p,
+                frees: x,
+                ..
+            },
+            What::Inside {
+                def: b,
+                place: q,
+                frees: y,
+                ..
+            },
+        ) => a == b && p == q && x == y,
+        _ => false,
+    }
+}
+
+/// Storage that a callee has a name for, and the pointers held there.
+type Known = (Vec<Spot>, Vec<Val>);
+
+/// Whether a callee can end this way, given what the caller knows.
+fn possible(o: &Outcome, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> bool {
+    o.given.iter().all(|(q, r)| {
+        let known = translate(*q);
+        known.1.iter().any(|v| !p.range(v).intersect(r).is_empty())
+    })
 }
 
 /// Frees what `vals` point to on all paths. `held` is where the pointer
@@ -1316,7 +1565,7 @@ fn alike(a: &Ty, b: &Ty) -> bool {
         }
 }
 
-impl Analysis for Tracker<'_> {
+impl Analysis for Tracker<'_, '_> {
     type State = State;
 
     fn entry(&self, _: FnIdx) -> State {
@@ -1333,12 +1582,7 @@ impl Analysis for Tracker<'_> {
                 }
             }
             StmtKind::Call { .. } => {
-                let paths = std::mem::take(&mut st.paths);
-                st.paths = paths
-                    .into_iter()
-                    .flat_map(|p| self.call(at, stmt, p))
-                    .collect();
-                st.shrink();
+                self.call_all(at, stmt, st);
             }
             StmtKind::Uninit { var } => {
                 let l = Spot::var(Root::Local(var.as_str().into()));
