@@ -687,8 +687,16 @@ impl Judge<'_> {
         a.evidence.push(Evidence::new(loc, &func.id, used.clone()));
         let assumption = store.assume(a);
 
-        let (reach, via) = self.closest(f, &source);
-        let origin = self.origin(&reach, &source, via.as_ref(), store);
+        let (mut reach, via) = self.closest(f, &source);
+        let steps = self.steps(f, &source, via);
+        if let Some((n, at)) = steps.first() {
+            if let Some(r) = self.reached.get(n) {
+                reach.text.clone_from(&r.text);
+                reach.origin = *at;
+            }
+        }
+        let mut path = self.path(&steps);
+        let origin = self.origin(&reach, path.first(), store);
         let Some(w) = worst else {
             let mut guarantees = vec![origin];
             if let Some(id) = safe.and_then(|s| s.1) {
@@ -699,7 +707,6 @@ impl Judge<'_> {
         };
 
         let mut guarantees = vec![origin];
-        let mut path = self.path(&source, via.as_ref());
         if let Some(id) = w.reason.check() {
             guarantees.push(self.bound(id, what, false, store));
             path.push(self.check_evidence(id, what));
@@ -859,13 +866,7 @@ impl Judge<'_> {
     }
 
     /// Records who lets the data in.
-    fn origin(
-        &self,
-        r: &Reach,
-        n: &Node,
-        via: Option<&(Node, Point)>,
-        store: &mut Store,
-    ) -> String {
+    fn origin(&self, r: &Reach, entry: Option<&Evidence>, store: &mut Store) -> String {
         let program = self.program();
         let func = program.func(r.origin.func);
         let kind = match r.kind.as_str() {
@@ -884,7 +885,7 @@ impl Judge<'_> {
             },
             format!("`{}` lets in {kind} from {}", func.name, r.text),
         );
-        g.evidence.extend(self.path(n, via).into_iter().next());
+        g.evidence.extend(entry.cloned());
         g.confidence = r.confidence.min(1.0);
         store.guarantee(g)
     }
@@ -925,19 +926,26 @@ impl Judge<'_> {
         Evidence::new(program.loc(id.at), &program.func(id.at.func).id, note)
     }
 
-    /// The steps from the source to the function that uses the value.
-    fn path(&self, n: &Node, via: Option<&(Node, Point)>) -> Vec<Evidence> {
-        let program = self.program();
-        let mut out: Vec<Evidence> = vec![];
-        let steps = match via {
+    /// The names on the way from the source to what `f` finds under `n`.
+    fn steps(&self, f: FnIdx, n: &Node, via: Option<(Node, Point)>) -> Vec<(Node, Point)> {
+        let shared = self.taint.shared.borrow();
+        let (program, objects) = (self.program(), self.taint.objects);
+        let way = |n: &Node| trace::path_for(program, objects, &shared, self.reached, n, f);
+        match via {
             Some((from, at)) => {
-                let mut steps = trace::path(self.reached, from);
-                steps.push((n, *at));
+                let mut steps = way(&from);
+                steps.push((n.clone(), at));
                 steps
             }
-            None => trace::path(self.reached, n),
-        };
-        for ((owner, s), at) in steps {
+            None => way(n),
+        }
+    }
+
+    /// Those steps, as evidence.
+    fn path(&self, steps: &[(Node, Point)]) -> Vec<Evidence> {
+        let program = self.program();
+        let mut out: Vec<Evidence> = vec![];
+        for &((ref owner, ref s), at) in steps {
             let func = program.func(at.func);
             let param = |i: u32| {
                 let g = program.func(owner.expect("parameters have owners"));

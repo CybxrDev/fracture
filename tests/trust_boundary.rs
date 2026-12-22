@@ -186,3 +186,13 @@ fn a_length_that_never_fits_does_not_need_a_known_source() {
     assert!(has_factor(f, "even the smallest value is too large"));
     assert_eq!(f.classification, Classification::StrongCandidate);
 }
+
+#[test]
+fn each_reader_is_shown_the_writer_next_to_it() {
+    let r = scan("protocols.c");
+    for (reader, writer) in [("a_answer", "a_record"), ("b_answer", "b_record")] {
+        let f = held_by(&r, reader);
+        assert_eq!(f.violator.rsplit("::").next(), Some(writer));
+        assert_eq!(f.path[0].func.rsplit("::").next(), Some(writer));
+    }
+}

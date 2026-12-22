@@ -6,7 +6,7 @@ use super::taint::{Link, Node, Shared};
 use super::value::{Num, Src, INF};
 use crate::ir::*;
 use crate::program::expr::strip_casts;
-use crate::program::{FnIdx, Point, Program};
+use crate::program::{FnIdx, FnRef, Point, Program};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::rc::Rc;
@@ -499,6 +499,119 @@ fn passed<'n>(
             }
         }
     }
+    out
+}
+
+/// Ways this much weaker than the best one are still as good an explanation.
+const AS_GOOD: f64 = 0.9;
+/// How many callers up two functions are looked at to see what joins them.
+const MAX_CALLERS: u32 = 4;
+
+/// The functions above `f`, and how many calls away.
+fn above(program: &Program, f: FnIdx) -> BTreeMap<FnIdx, u32> {
+    let mut out = BTreeMap::from([(f, 0)]);
+    let mut last = vec![f];
+    for depth in 1..=MAX_CALLERS {
+        let mut next = vec![];
+        for f in last {
+            for at in program.calls().callers(&FnRef::Def(f)) {
+                if !out.contains_key(&at.func) {
+                    out.insert(at.func, depth);
+                    next.push(at.func);
+                }
+            }
+        }
+        last = next;
+    }
+    out
+}
+
+/// Calls between two functions, by way of a common caller.
+fn distance(a: &BTreeMap<FnIdx, u32>, b: &BTreeMap<FnIdx, u32>) -> u32 {
+    let common = a.iter().filter_map(|(f, x)| Some(x + b.get(f)?));
+    common.min().unwrap_or(2 * MAX_CALLERS + 1)
+}
+
+/// Like [`path`], for data that the function `reader` finds under the name
+/// `n`. If several functions are about equally likely to have put it there,
+/// the one closest to the reader is shown: a name has one best path, but its
+/// readers may belong to different parts of the program.
+pub fn path_for(
+    program: &Program,
+    objects: &Objects,
+    shared: &Shared,
+    reached: &BTreeMap<Node, Reach>,
+    n: &Node,
+    reader: FnIdx,
+) -> Vec<(Node, Point)> {
+    let mut out: Vec<(Node, Point)> = vec![];
+    let mut seen = BTreeSet::new();
+    let mut reader = reader;
+    let mut n = n.clone();
+    while let Some(r) = reached.get(&n) {
+        if !seen.insert(n.clone()) || out.len() > 40 {
+            // Went in a circle: keep to the best path.
+            let whole = path(reached, &n);
+            out.extend(whole.into_iter().rev().map(|(n, at)| (n.clone(), at)));
+            break;
+        }
+        let known = match &r.trail {
+            // The way to a decoded number ends with itself.
+            Some(way) => match way[..] {
+                [.., ref from, (_, at)] => Some((from.0.clone(), at)),
+                _ => None,
+            },
+            None => r.from.clone(),
+        };
+        let Some(mut step) = known else {
+            out.push((n, r.origin));
+            break;
+        };
+        if matches!(n.1, Src::Field(_) | Src::FieldMem(_)) {
+            let first = Point {
+                func: FnIdx(0),
+                block: 0,
+                stmt: 0,
+            };
+            let links = shared.links.range((n.clone(), (None, Src::Plain), first)..);
+            let mut ways: Vec<(f64, Node, Point)> = vec![];
+            for ((_, from, at), link) in links.take_while(|(k, _)| k.0 == n) {
+                for from in aliases(objects, from) {
+                    let Some(x) = reached.get(&from).filter(|x| x.kind == r.kind) else {
+                        continue;
+                    };
+                    let c = x.confidence * self::step(link, &n.1);
+                    if !seen.contains(&from) {
+                        ways.push((c, from, *at));
+                    }
+                }
+            }
+            let best = ways.iter().map(|w| w.0).fold(0.0, f64::max);
+            let from_here = above(program, reader);
+            let near = |w: &(f64, Node, Point)| distance(&from_here, &above(program, w.2.func));
+            let good = ways
+                .into_iter()
+                .filter(|w| w.0 >= best * AS_GOOD && best > 0.0);
+            // The first of equals, so that the order of names decides.
+            let chosen = good.map(|w| (near(&w), w)).reduce(|a, b| {
+                let better = b.0 < a.0 || b.0 == a.0 && b.1 .0 > a.1 .0;
+                if better {
+                    b
+                } else {
+                    a
+                }
+            });
+            if let Some((_, (_, from, at))) = chosen {
+                step = (from, at);
+                reader = at.func;
+            }
+        } else {
+            reader = step.1.func;
+        }
+        out.push((n, step.1));
+        n = step.0;
+    }
+    out.reverse();
     out
 }
 
