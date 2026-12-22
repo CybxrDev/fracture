@@ -113,6 +113,15 @@ pub fn address(l: Spot) -> Sym {
     }
 }
 
+/// Whether `b` is a pointer `a` that was moved on to another element.
+fn moved_on(a: Sym, b: Sym) -> bool {
+    let Sym::Addr(to) = b else { return false };
+    let array = to
+        .parent()
+        .filter(|_| to.last_step() == Some(To::SOMEWHERE));
+    array.is_some_and(|x| a == address(x) || a == Sym::Addr(x.then(Proj::Index(Some(0)))))
+}
+
 /// The made-up place naming the result of a statement.
 pub fn result_of(at: Point, part: u32) -> Spot {
     Spot::result((at.block, at.stmt, part))
@@ -188,7 +197,13 @@ pub struct Path {
     /// (smaller first) that may each point into a block, never both at once.
     /// Freeing it through one leaves the pointer in the other alive.
     apart: Rc<Table<Apart, ()>>,
+    /// Objects of the caller whose whole content was replaced, so that what
+    /// the caller knows about their members no longer holds.
+    pub wiped: Table<Spot, ()>,
 }
+
+/// What it costs to forget which way gave something new to the caller.
+const GIVEN: usize = 8;
 
 /// Two places and a block.
 type Apart = (Spot, Spot, Spot);
@@ -479,7 +494,6 @@ impl Path {
             partial: partial || handed_over,
         };
         self.freed.insert_new(block, new);
-        self.limit(block, &Ranges::single(0).complement());
     }
 
     /// Marks only what one place holds.
@@ -520,6 +534,14 @@ impl Path {
         }
         for p in gone {
             self.env.insert(p, Val::live(Sym::Other).into());
+        }
+    }
+
+    /// The whole content of an object was replaced.
+    pub fn wipe(&mut self, l: Spot) {
+        self.may_overwrite(|q| q.starts_with(l));
+        if outlives(l) && l.is_precise() {
+            self.wiped.insert(l, ());
         }
     }
 
@@ -637,13 +659,17 @@ impl Path {
     /// Something was given away on one path only, and a variable tells which:
     /// `*out = p; r = 0;`. What is freed later may depend on that variable.
     fn told_apart(&self, other: &Path, differ: &[Differ]) -> usize {
+        let counts = |p: &Path, vals: &Option<Vals>| {
+            let mut blocks = vals.map_or(&[][..], Vals::blocks).iter();
+            blocks.any(|b| p.counters.contains(*b))
+        };
         // Given to the caller counts most.
         let gave = |(k, mine, theirs): &Differ| {
             let new = |b: Spot| b.is_var() && b.is_made();
             let mut all = moved(*k, *mine, *theirs).chain(moved(*k, *theirs, *mine));
             let dead = |v: &Option<Vals>| v.is_some_and(|v| v.any_dead());
             match all.any(|(_, b)| new(b)) {
-                true if outlives(*k) => 8,
+                true if outlives(*k) && !counts(self, mine) && !counts(other, theirs) => GIVEN,
                 // Or freed there and kept here.
                 _ if dead(mine) != dead(theirs) => 2,
                 moved => usize::from(moved),
@@ -652,6 +678,12 @@ impl Path {
         let weight = differ.iter().map(gave).max().unwrap_or(0);
         let tells = weight > 0
             && both(&self.env, &other.env).any(|(k, mine, theirs)| {
+                // Whether something was given to the caller may depend on a
+                // parameter that only one way changed or found to be NULL.
+                let asked = weight >= GIVEN && k.kind() == Kind::Param;
+                let start = |p: &Path| asked.then(|| p.read(k));
+                let mine = mine.copied().or_else(|| start(self));
+                let theirs = theirs.copied().or_else(|| start(other));
                 let (Some(mine), Some(theirs)) = (mine, theirs) else {
                     return false;
                 };
@@ -671,6 +703,8 @@ impl Path {
         };
         match (a.sym, b.sym) {
             (Sym::Int(i), Sym::Int(j)) => i != j,
+            // Where the pointer was moved on, the first element is done with.
+            (x, y) if moved_on(x, y) || moved_on(y, x) => true,
             _ if !known(self, a) || !known(other, b) => false,
             _ if zero(a) => other.is_zero(b) == Some(false),
             _ if zero(b) => self.is_zero(a) == Some(false),
@@ -944,6 +978,9 @@ impl Path {
         for (k, o) in other.spared.iter() {
             changed |= self.spared.insert_new(k, *o);
         }
+        let before = self.wiped.len();
+        self.wiped.retain(|k, _| other.wiped.contains(k));
+        changed |= self.wiped.len() != before;
         if apart != self.apart {
             self.apart = apart;
             changed = true;
@@ -998,9 +1035,14 @@ impl State {
         true
     }
 
-    pub fn shrink(&mut self) {
+    /// Whether there are more ways than are kept.
+    pub fn is_crowded(&self) -> bool {
         let size: usize = self.paths.iter().map(|p| p.env.len()).sum();
-        if self.paths.len() > MAX_PATHS || self.paths.len() > 1 && size > MANY_PLACES {
+        self.paths.len() > MAX_PATHS || self.paths.len() > 1 && size > MANY_PLACES
+    }
+
+    pub fn shrink(&mut self) {
+        if self.is_crowded() {
             for p in std::mem::take(&mut self.paths) {
                 self.add(p, MAX_PATHS);
             }

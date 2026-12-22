@@ -8,7 +8,7 @@ use super::vals::{Fast, Vals};
 use crate::ir::*;
 use crate::program::expr::{const_int, dereferenced, stmt_exprs, strip_casts, term_expr};
 use crate::program::flow::EdgeKind;
-use crate::program::models::{FnModel, NullKind, SinkRole};
+use crate::program::models::{FnModel, NullKind, Sink, SinkRole};
 use crate::program::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -47,6 +47,8 @@ pub struct Outcome {
     pub frees: BTreeMap<Spot, Freed>,
     /// Places left with another content, or pointing to freed memory.
     pub stores: BTreeMap<Spot, Vals>,
+    /// Objects whose content was replaced, except for `stores`.
+    pub wiped: Vec<Spot>,
     pub ret: Vec<(Val, Ranges)>,
     /// The result is a reference count of this object.
     pub counter: Option<Option<Spot>>,
@@ -61,6 +63,7 @@ impl PartialEq for Outcome {
         let frees =
             |o: &Outcome| -> Vec<_> { o.frees.iter().map(|x| (*x.0, x.1.partial)).collect() };
         self.given == other.given
+            && self.wiped == other.wiped
             && frees(self) == frees(other)
             && self.stores.len() == other.stores.len()
             && self
@@ -153,14 +156,15 @@ struct Calls {
 struct Seen {
     before: Vec<Path>,
     /// Per way before.
-    after: Vec<Vec<Path>>,
+    after: Vec<Vec<(End, Path)>>,
     /// All of `after`, merged as needed.
     merged: State,
 }
 
 impl Seen {
     fn size(&self) -> usize {
-        let after = self.after.iter().flatten().chain(&self.merged.paths);
+        let after = self.after.iter().flatten().map(|x| &x.1);
+        let after = after.chain(&self.merged.paths);
         self.before
             .iter()
             .chain(after)
@@ -168,6 +172,9 @@ impl Seen {
             .sum()
     }
 }
+
+/// Which way a call ended: the number of the callee, and of its outcome.
+type End = (usize, usize);
 
 /// Places kept in [`Calls`], of 16 bytes each.
 const MAX_SEEN: usize = 2_000_000;
@@ -536,7 +543,12 @@ impl<'a, 's> Tracker<'a, 's> {
             let known = known.filter(|all| !all.is_empty());
             after.push(known.unwrap_or_else(|| self.call(at, stmt, p.clone())));
         }
-        st.paths = after.iter().flatten().cloned().collect();
+        st.paths = after.iter().flatten().map(|x| x.1.clone()).collect();
+        if before.len() > 1 && st.is_crowded() {
+            // What comes next may test how the call ended. How it got here is
+            // older news.
+            st.paths = same_ends(after.iter().flatten().cloned().collect());
+        }
         st.shrink();
         let seen = Seen {
             before,
@@ -550,7 +562,7 @@ impl<'a, 's> Tracker<'a, 's> {
         }
     }
 
-    fn call(&self, at: Point, stmt: &Stmt, mut p: Path) -> Vec<Path> {
+    fn call(&self, at: Point, stmt: &Stmt, mut p: Path) -> Vec<(End, Path)> {
         let call = as_call(stmt).expect("only used for calls");
         let site = self.program.calls().site(at);
         let targets: Vec<&Target> = site.map_or(vec![], |s| s.callees().collect());
@@ -558,21 +570,25 @@ impl<'a, 's> Tracker<'a, 's> {
         // a loop lose their name.
         p.renew(at);
         let mut out = vec![];
-        for t in &targets {
+        for (n, t) in targets.iter().enumerate() {
             let returns = self.program.may_return(&t.func);
             if !returns || t.confidence < MIN_CONFIDENCE {
                 continue;
             }
-            match &t.func {
-                FnRef::Def(g) => out.extend(self.call_project(at, call, *g, &p)),
-                FnRef::Lib(n) => out.extend(self.call_library(at, call, n, &p)),
-            }
+            let ends = match &t.func {
+                FnRef::Def(g) => self.call_project(at, call, *g, &p),
+                FnRef::Lib(name) => {
+                    let ends = self.call_library(at, call, name, &p);
+                    ends.into_iter().enumerate().collect()
+                }
+            };
+            out.extend(ends.into_iter().map(|(i, p)| ((n, i), p)));
         }
         if out.is_empty() {
             // Anything may have happened.
             p.may_overwrite(|q| q.is_global() || q.derefs() > 0);
             self.finish_call(at, call, &mut p, None, &Ranges::all());
-            out.push(p);
+            out.push(((0, 0), p));
         }
         out
     }
@@ -642,6 +658,15 @@ impl<'a, 's> Tracker<'a, 's> {
                 }
             }
         }
+        for x in &m.sinks {
+            if let Some(whole) = self.replaces(f, call, x) {
+                for v in self.eval(f, whole, &p) {
+                    if let (Sym::At(_), Some(l)) = (v.sym, v.pointee()) {
+                        p.wipe(l);
+                    }
+                }
+            }
+        }
         if let Some(a) = m.decrements.and_then(|i| call.args.get(i as usize)) {
             for v in self.eval(f, a, &p) {
                 if let Some(count) = v.pointee() {
@@ -686,6 +711,24 @@ impl<'a, 's> Tracker<'a, 's> {
             done.push(p);
         }
         done
+    }
+
+    /// The argument pointing to an object of which every byte is replaced:
+    /// `memset(p, 0, sizeof(*p))`.
+    fn replaces<'e>(&self, f: FnIdx, call: Call<'e>, x: &Sink) -> Option<&'e Expr> {
+        if x.role != SinkRole::Size || x.reads == x.buffer {
+            return None;
+        }
+        let Expr::Sizeof { v: size, .. } = strip_casts(call.args.get(x.arg as usize)?) else {
+            return None;
+        };
+        let to = strip_casts(call.args.get(x.buffer? as usize)?);
+        let ty = self.program.type_of(f, to)?.elem.as_deref()?;
+        let record = self.program.record(ty.record.as_deref()?)?;
+        let pointers = record.fields.iter().filter(|x| x.ty.kind == TyKind::Ptr);
+        // `sizeof(p)` is a frequent mistake.
+        let least = pointers.filter_map(|x| x.ty.bits).sum::<u32>() / 8;
+        (*size >= u64::from(least.max(9))).then_some(to)
     }
 
     /// Pointer arguments a library function frees, and whether only when it
@@ -765,32 +808,39 @@ impl<'a, 's> Tracker<'a, 's> {
         (locs, vals)
     }
 
-    /// Whether the callee frees an argument that can only point to a variable,
-    /// a member or an array element. The first member does not count: its
-    /// address is that of the whole object.
-    fn frees_a_part(&self, f: FnIdx, args: &[Expr], g: FnIdx, o: &Outcome, p: &Path) -> bool {
-        let part = |v: &Val| {
-            let Sym::Addr(l) = v.sym else { return false };
-            match l.last() {
-                None => true,
-                Some(Proj::Index(i)) => i != Some(0),
-                Some(Proj::Field { record, name }) => {
-                    let all = self.program.record(&record).map(|r| &r.fields);
-                    let first = all.and_then(|f| f.first());
-                    first.is_some_and(|f| *f.name != *name)
-                }
-                Some(Proj::Deref) => false,
+    /// Whether a value can only point to a variable, a member or an array
+    /// element. The first member does not count: its address is that of the
+    /// whole object.
+    fn is_part(&self, v: &Val) -> bool {
+        let Sym::Addr(l) = v.sym else { return false };
+        match l.last() {
+            None => true,
+            Some(Proj::Index(i)) => i != Some(0),
+            Some(Proj::Field { record, name }) => {
+                let all = self.program.record(&record).map(|r| &r.fields);
+                let first = all.and_then(|f| f.first());
+                // An array of things is not what the object starts as.
+                first.is_some_and(|f| *f.name != *name || f.ty.kind == TyKind::Array)
             }
-        };
+            Some(Proj::Deref) => false,
+        }
+    }
+
+    /// Whether the callee frees an argument that can only point to a part of
+    /// an object.
+    fn frees_a_part(&self, f: FnIdx, args: &[Expr], g: FnIdx, o: &Outcome, p: &Path) -> bool {
         let params = &self.program.func(g).params;
         args.iter().zip(params).any(|(a, param)| {
             let place = Spot::var(Root::Param(param.name.as_str().into()));
             let vals = || self.eval(f, a, p);
-            o.frees.contains_key(&place) && !vals().is_empty() && vals().iter().all(part)
+            o.frees.contains_key(&place)
+                && !vals().is_empty()
+                && vals().iter().all(|v| self.is_part(v))
         })
     }
 
-    fn call_project(&self, at: Point, call: Call, g: FnIdx, before: &Path) -> Vec<Path> {
+    /// The ways it can end, with the number of the outcome.
+    fn call_project(&self, at: Point, call: Call, g: FnIdx, before: &Path) -> Vec<(usize, Path)> {
         let f = at.func;
         let summary = self.summaries.get(g);
         // Outcomes mostly speak of the same places.
@@ -808,18 +858,19 @@ impl<'a, 's> Tracker<'a, 's> {
             via: Some((g, place)),
             counted: false,
         };
-        let possible: Vec<&Outcome> = summary
+        let possible: Vec<(usize, &Outcome)> = summary
             .outcomes
             .iter()
-            .filter(|o| possible(o, before, &translate))
+            .enumerate()
+            .filter(|(_, o)| possible(o, before, &translate))
             .collect();
         // Part of a larger object cannot be freed by itself. If the callee
         // does not always free it, some flag tells it not to.
-        let sound = |o: &&Outcome| !self.frees_a_part(f, call.args, g, o, before);
-        let sound: Vec<&Outcome> = possible.iter().copied().filter(sound).collect();
+        let sound = |(_, o): &(usize, &Outcome)| !self.frees_a_part(f, call.args, g, o, before);
+        let sound: Vec<(usize, &Outcome)> = possible.iter().copied().filter(sound).collect();
         let possible = if sound.is_empty() { possible } else { sound };
         let mut out = vec![];
-        for o in &possible {
+        for (end, o) in &possible {
             let mut p = before.clone();
             for (q, r) in &o.given {
                 if let [Val {
@@ -830,7 +881,7 @@ impl<'a, 's> Tracker<'a, 's> {
                     p.limit(*s, r);
                 }
             }
-            for other in &possible {
+            for (_, other) in &possible {
                 for q in other.frees.keys().filter(|q| !o.frees.contains_key(*q)) {
                     if let [v] = &translate(*q).1[..] {
                         if let (Some(b), None) = (v.block(), &v.dead) {
@@ -893,6 +944,11 @@ impl<'a, 's> Tracker<'a, 's> {
                 limits = Ranges::all();
             }
             for mut p in paths {
+                for q in &o.wiped {
+                    if let [to] = translate(*q).0[..] {
+                        p.wipe(to);
+                    }
+                }
                 for (to, vals) in &stores {
                     write(&mut p, to, vals.clone());
                 }
@@ -909,13 +965,13 @@ impl<'a, 's> Tracker<'a, 's> {
                 }
                 let ret = (!ret.is_empty()).then(|| ret.clone());
                 self.finish_call(at, call, &mut p, ret, &Ranges::all());
-                out.push(p);
+                out.push((*end, p));
             }
         }
         if out.is_empty() {
             let mut p = before.clone();
             self.finish_call(at, call, &mut p, None, &Ranges::all());
-            out.push(p);
+            out.push((0, p));
         }
         out
     }
@@ -930,7 +986,7 @@ impl<'a, 's> Tracker<'a, 's> {
         translate: &dyn Fn(Spot) -> Rc<Known>,
     ) -> Vec<Val> {
         let mut out = match &v.sym {
-            Sym::Int(_) => return vec![*v],
+            Sym::Int(_) | Sym::Other => return vec![*v],
             Sym::At(q) if from_caller(*q) => translate(*q).1.clone(),
             Sym::Addr(l) if from_caller(*l) => {
                 let to = &translate(*l).0;
@@ -1056,7 +1112,10 @@ impl<'a, 's> Tracker<'a, 's> {
     /// relies on are final.
     pub fn summarize(&self, f: FnIdx) -> (Summary, Vec<(Point, Event<'a>)>) {
         let func = self.program.func(f);
-        let flow = Flow::run(self.program, f, self);
+        let mut flow = Flow::run(self.program, f, self);
+        if flow.widened {
+            flow = flow.refined(self.program, f, self);
+        }
         let mut uses: BTreeMap<Spot, Use> = BTreeMap::new();
         let mut avoidable: HashMap<u32, bool> = HashMap::new();
         let mut exits = State::default();
@@ -1167,6 +1226,7 @@ impl<'a, 's> Tracker<'a, 's> {
                 .filter(|(k, _)| from_caller(*k))
                 .filter(|(k, _)| k.is_var() || p.freed.contains(*k) || changed(*k));
             let given = closest(given.map(|(k, r)| (k, (**r).clone())));
+            let wiped = closest(p.wiped);
             // Callers cannot tell apart what they have no name for.
             let own = Sym::At(Spot::var(Root::Temp("#other".into())));
             for vals in p.env.values_mut() {
@@ -1175,7 +1235,14 @@ impl<'a, 's> Tracker<'a, 's> {
                     Sym::Int(_) => true,
                     Sym::NonZero | Sym::Other => false,
                 };
-                let renamed = |v: &Val| (!named(v)).then_some(Val { sym: own, ..*v });
+                let all = *vals;
+                let renamed = |v: &Val| {
+                    // Another object than the freed one stays another one.
+                    let same = |d: &Val| d.dead.is_some() && d.sym == v.sym;
+                    let other = v.dead.is_none() && all.any_dead() && !all.iter().any(same);
+                    let sym = if other { Sym::Other } else { own };
+                    (!named(v)).then_some(Val { sym, ..*v })
+                };
                 if vals.map(renamed) {
                     let mut all = vals.to_vec();
                     all.sort_unstable();
@@ -1197,6 +1264,7 @@ impl<'a, 's> Tracker<'a, 's> {
                 given: given.into_iter().collect(),
                 frees,
                 stores,
+                wiped: wiped.into_keys().collect(),
                 ret,
                 counter,
             }
@@ -1338,6 +1406,17 @@ fn need<'a>(all: &mut Vec<(What<'a>, ByPath)>, what: What<'a>, path: usize, vals
     }
 }
 
+/// Merges ways after a call that ended the same way.
+fn same_ends(after: Vec<(End, Path)>) -> Vec<Path> {
+    let mut ends: BTreeMap<End, State> = BTreeMap::new();
+    let number = after.iter().map(|x| x.0).collect::<BTreeSet<_>>().len();
+    for (end, p) in after {
+        let same = ends.entry(end).or_default();
+        same.add(p, (MAX_PATHS / number).max(1));
+    }
+    ends.into_values().flat_map(|x| x.paths).collect()
+}
+
 /// Something worth reporting, or worth recording as satisfied. It only holds
 /// what the states say; what callers and callees do is looked at later.
 pub enum Event<'a> {
@@ -1369,8 +1448,10 @@ fn compare<'a>(what: What<'a>, by_path: &ByPath, st: &State) -> Vec<Event<'a>> {
         let p = &st.paths[*i];
         let live = |v: &&Val| v.dead.is_none() && !p.is_null(v);
         // The same pointer, not freed on some of the paths merged here, is not
-        // another source.
-        let freed = |v: &Val| vals.iter().any(|d| d.dead.is_some() && d.sym == v.sym);
+        // another source. Two that are not known are not the same.
+        let known = |v: &Val| !matches!(v.sym, Sym::Other | Sym::NonZero);
+        let same = |v: &Val, d: &Val| d.dead.is_some() && d.sym == v.sym;
+        let freed = |v: &Val| known(v) && vals.iter().any(|d| same(v, d));
         let spared = vals.iter().filter(live).any(freed);
         let live = vals.iter().filter(live).any(|v| !freed(v));
         let mut any = false;

@@ -5,6 +5,8 @@
 //! [`Flow::replay`] to look at the state before every reachable statement.
 //! See `families/nullness.rs` for a complete use.
 
+mod refine;
+
 use super::expr::{const_int, strip_casts, walk};
 use super::place::{Place, Root};
 use super::ranges::Ranges;
@@ -443,6 +445,9 @@ pub struct Flow<S> {
     /// False if a block hit the visit limit. States are then incomplete: they
     /// may miss paths. Results are still usable for finding problems.
     pub converged: bool,
+    /// Whether states were widened, which loses what [`Flow::refined`] can
+    /// find again.
+    pub widened: bool,
 }
 
 const WIDEN_AFTER: u32 = 8;
@@ -456,6 +461,7 @@ impl<S: Domain> Flow<S> {
         let mut flow = Flow {
             at_entry: vec![None; n],
             converged: true,
+            widened: false,
         };
         if n == 0 {
             return flow;
@@ -489,7 +495,10 @@ impl<S: Domain> Flow<S> {
                 }
                 let to = edge.to as usize;
                 let changed = match &mut flow.at_entry[to] {
-                    Some(old) if visits[to] >= WIDEN_AFTER => old.widen(&state),
+                    Some(old) if visits[to] >= WIDEN_AFTER => {
+                        flow.widened = true;
+                        old.widen(&state)
+                    }
                     Some(old) => old.join(&state),
                     slot => {
                         *slot = Some(state);

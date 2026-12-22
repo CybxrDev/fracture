@@ -125,6 +125,16 @@ fn certain_uses_rank_above_possible_ones_and_those_above_leftovers() {
 }
 
 #[test]
+fn a_pointer_to_another_object_is_not_the_freed_one() {
+    let r = scan("queue_tail.c");
+    for f in ["collect", "offer"] {
+        assert_eq!(by(&r, f).classification, Classification::PotentialIssue);
+    }
+    let real = by(&r, "offer_next");
+    assert_eq!(real.classification, Classification::StrongCandidate);
+}
+
+#[test]
 fn the_path_joins_the_free_and_the_use_across_files() {
     let r = scan("across_files");
     let f = by(&r, "main");

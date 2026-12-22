@@ -170,7 +170,7 @@ static void item_free(struct item *it)
 {
     struct item *next;
     for (; it != NULL; it = next) {
-        next = it->next; // EXPECT: lifetime
+        next = it->next;
         free(it);
     }
 }
@@ -196,7 +196,7 @@ int poll_once(const char *in, int tries)
     if (query(in, &all) != 0)
         return -1;
     for (i = 0; i < tries; i++) {
-        for (it = all; it; it = it->next)
+        for (it = all; it; it = it->next) // EXPECT: lifetime
             n += it->kind;
         item_free(all);
     }
