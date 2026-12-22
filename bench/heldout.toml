@@ -1,0 +1,156 @@
+# Scoring data for bench/run --set heldout only. The engine must never read this file.
+# Fields as in targets.toml.
+
+[[target]]
+id = "xz-decoder-race"
+cve = "CVE-2025-31115"
+family = "shared-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "5.8.0"
+url = "https://github.com/tukaani-project/xz/releases/download/v5.8.0/xz-5.8.0.tar.gz"
+sha256 = "b523c5e47d1490338c5121bdf2a6ecca2bcf0dce05a83ad40a830029cbe6679b"
+
+[target.fixed]
+version = "5.8.1"
+url = "https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz"
+sha256 = "507825b599356c10dca1cd720c9d0d0c9d5400b9de300af00e4d1ea150795543"
+
+[target.expected]
+# Neither access holds a lock: the worker frees the buffer while the main thread may still fill it.
+holder = [
+  { function = "stream_decode_mt", file = "src/liblzma/common/stream_decoder_mt.c", line = 969 },
+]
+provider = [
+  { function = "worker_decoder", file = "src/liblzma/common/stream_decoder_mt.c", line = 371 },
+]
+
+[[target]]
+id = "gnutls-verify"
+cve = "CVE-2014-0092"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "3.2.11"
+url = "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.2/gnutls-3.2.11.tar.xz"
+sha256 = "b844c58a72d6930abbda42129f4051dbf97f91754bea3514931173e3d01cf3c1"
+
+[target.fixed]
+version = "3.2.12"
+url = "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.2/gnutls-3.2.12.tar.xz"
+sha256 = "74c1698a7f6c5ef4938f86285e4fb3929e5f9c6826521b5f2df8ebac22b52505"
+
+[target.expected]
+holder = [
+  { function = "_gnutls_verify_certificate2", file = "lib/x509/verify.c", line = 381 },
+  { function = "_gnutls_x509_verify_certificate", file = "lib/x509/verify.c", line = 584 },
+]
+provider = [
+  { function = "check_if_ca", file = "lib/x509/verify.c", line = 112 },
+  { function = "_gnutls_verify_certificate2", file = "lib/x509/verify.c", line = 381 },
+]
+
+[[target]]
+id = "dnsmasq-dhcp6-mac"
+cve = "CVE-2017-14493"
+family = "trust-boundary"
+fit = "good"
+
+[target.vulnerable]
+version = "2.77"
+url = "https://thekelleys.org.uk/dnsmasq/dnsmasq-2.77.tar.gz"
+sha256 = "ae97a68c4e64f07633f31249eb03190d673bdb444a05796a3a2d3f521bfe9d38"
+
+[target.fixed]
+version = "2.78"
+url = "https://thekelleys.org.uk/dnsmasq/dnsmasq-2.78.tar.gz"
+sha256 = "c92e5d78aa6353354d02aabf74590d08980bb1385d8a00b80ef9bc80430aa1dc"
+
+[target.expected]
+holder = [
+  { function = "dhcp6_maybe_relay", file = "src/rfc3315.c", line = 111 },
+]
+provider = [
+  { function = "opt6_uint", file = "src/rfc3315.c", line = 2051 },
+  { function = "opt6_find", file = "src/rfc3315.c", line = 2008 },
+  { function = "dhcp6_reply", file = "src/rfc3315.c", line = 75 },
+  { function = "dhcp6_packet", file = "src/dhcp6.c", line = 90 },
+  { function = "recv_dhcp_packet", file = "src/dhcp-common.c", line = 39 },
+]
+
+[[target]]
+id = "nginx-body-null"
+cve = "CVE-2016-4450"
+family = "nullness"
+fit = "good"
+
+[target.vulnerable]
+version = "1.10.0"
+url = "https://nginx.org/download/nginx-1.10.0.tar.gz"
+sha256 = "8ed647c3dd65bc4ced03b0e0f6bf9e633eff6b01bac772bcf97077d58bc2be4d"
+
+[target.fixed]
+version = "1.10.1"
+url = "https://nginx.org/download/nginx-1.10.1.tar.gz"
+sha256 = "1fd35846566485e03c0e318989561c135c598323ff349c503a6c14826487a801"
+
+[target.expected]
+# The function holds both ends: its own `iov` starts NULL, and it is used when a special buffer's position is NULL too.
+holder = [
+  { function = "ngx_chain_to_iovec", file = "src/os/unix/ngx_files.c", line = 346 },
+]
+provider = [
+  { function = "ngx_chain_to_iovec", file = "src/os/unix/ngx_files.c", line = 346 },
+  { function = "ngx_http_request_body_chunked_filter", file = "src/http/ngx_http_request_body.c", line = 925 },
+]
+
+[[target]]
+id = "curl-close-uaf"
+cve = "CVE-2018-16840"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "7.61.1"
+url = "https://curl.se/download/curl-7.61.1.tar.gz"
+sha256 = "eaa812e9a871ea10dbe8e1d3f8f12a64a8e3e62aeab18cb23742e2f1727458ae"
+
+[target.fixed]
+version = "7.62.0"
+url = "https://curl.se/download/curl-7.62.0.tar.gz"
+sha256 = "55ccd5b5209f8cc53d4250e2a9fd87e6f67dd323ae8bd7d06b072cfcbb7836cb"
+
+[target.expected]
+holder = [
+  { function = "Curl_close", file = "lib/url.c", line = 306 },
+  { function = "Curl_set_in_callback", file = "lib/multi.c", line = 3131 },
+]
+provider = [
+  { function = "curl_multi_cleanup", file = "lib/multi.c", line = 2206 },
+]
+
+[[target]]
+id = "sendmail-longjmp"
+cve = "CVE-2006-0058"
+family = "signal-context"
+fit = "good"
+
+[target.vulnerable]
+version = "8.13.5"
+url = "https://ftp.sendmail.org/past-releases/sendmail.8.13.5.tar.gz"
+sha256 = "22f26d9a3146f455e44ad448e84ada6f0865b2e029b191c34fbf406325f95a1e"
+
+[target.fixed]
+version = "8.13.6"
+url = "https://ftp.sendmail.org/past-releases/sendmail.8.13.6.tar.gz"
+sha256 = "68764cf48a6cdab3786791e3a4b0cd19941a18b083d4c53a362e4026f4c72a7a"
+
+[target.expected]
+# No provider: the unsafe callee is longjmp in the C library. Other handlers of this shape remain in the fixed release.
+holder = [
+  { function = "collecttimeout", file = "sendmail/collect.c", line = 911 },
+  { function = "datatimeout", file = "sendmail/usersmtp.c", line = 2777 },
+]
+provider = []

@@ -4,6 +4,7 @@
   bench/run prepare [ID...]   verify checksums, unpack, configure and capture (sandboxed)
   bench/run scan [ID...]      scan prepared releases, no focus, model or hint
   bench/run score [ID...]     print the table; --markdown for docs/benchmarks.md
+  --set heldout               use bench/heldout.toml: code nobody tunes on, results kept apart
   -j N                        releases handled at the same time (default 2)
 
 A flaw counts as found ("yes") when a finding of the expected family names one expected holder
@@ -18,6 +19,7 @@ import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, sub
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "bench/work"
+RESULTS = {"targets": WORK / "results", "heldout": WORK / "results-heldout"}
 LIMIT = 300  # seconds for one scan: more than that is a defect
 FRACTURE = ROOT / "target/release/fracture"
 SANDBOX = ROOT / "scripts/sandboxed"
@@ -92,7 +94,45 @@ def polkit(tree):
         [{"directory": str(tree), "file": file, "arguments": ["cc", *flags, "-c", file]}]))
 
 
-RECIPES = {"openssh": openssh, "openssl": openssl, "libssh": libssh, "bind": bind, "polkit": polkit}
+def make(configure, build, drop=None):
+    """Recipe for a project that configures here: `configure`, then capture what `build` compiles.
+    `drop`: a directory whose files cannot compile here, left out of the database."""
+    def recipe(tree):
+        if configure and sandboxed(tree, "sh", "-c", configure):
+            return "configure failed"
+        sandboxed(tree, FRACTURE, "capture", "--", "sh", "-c", build)
+        database = tree / ".fracture/compile_commands.json"
+        if not database.exists():
+            return "nothing captured"
+        if drop:
+            units = json.loads(database.read_text())
+            database.write_text(json.dumps([u for u in units if tree / drop not in (pathlib.Path(u["directory"]) / u["file"]).parents]))
+    return recipe
+
+
+def sendmail(tree):
+    """Its build script does not know current macOS: use its source lists and Darwin 8 options."""
+    (tree / "include/sm_os.h").write_text("")  # the build script does this for systems without their own file
+    flags = "-I. -I../include -I../sendmail -DNEWDB -DMAP_REGEX -DDARWIN=80000 -DBIND_8_COMPAT -DNETINET6".split()
+    database = []
+    for part, extra in (("libsm", []), ("libsmutil", ["-DNOT_SENDMAIL"]), ("sendmail", [])):
+        sources = re.search(r"define\(`bldSOURCES', `([^']*)'", (tree / part / "Makefile.m4").read_text())[1].split()
+        database += [{"directory": str(tree / part), "file": name, "arguments": ["cc", *flags, *extra, "-c", name]} for name in sources]
+    (tree / "compile_commands.json").write_text(json.dumps(database))
+
+
+PREFIX = '--prefix="$PWD/.sandbox/prefix"'
+GNUTLS = (f'mkdir -p bench-shims && cp -R {ROOT}/bench/shims/nettle bench-shims/ && NETTLE_CFLAGS=" " NETTLE_LIBS=" " HOGWEED_CFLAGS=" " HOGWEED_LIBS=" " GMP_CFLAGS=-I/opt/homebrew/include '
+          f'GMP_LIBS=-lgmp CPPFLAGS=-I$PWD/bench-shims ./configure {PREFIX} --with-included-libtasn1 --without-p11-kit --without-tpm '
+          "--disable-doc --disable-tests --disable-cxx --disable-guile --disable-nls --disable-shared --enable-static --disable-hardware-acceleration")
+RECIPES = {
+    "openssh": openssh, "openssl": openssl, "libssh": libssh, "bind": bind, "polkit": polkit, "sendmail": sendmail,
+    "xz": make(f"./configure {PREFIX} --disable-shared --disable-nls --disable-doc", "make -k -j2"),
+    "gnutls": make(GNUTLS, "make -k -j2 -C gl; make -k -j2 -C lib", drop="lib/nettle"),
+    "dnsmasq": make(None, "make -k -j2"),
+    "nginx": make(f"./configure {PREFIX} --without-http_rewrite_module --with-cc-opt=-Wno-error", "make -k -j2"),
+    "curl": make(f"./configure {PREFIX} --with-ssl=/opt/homebrew/opt/openssl@3 --disable-shared --disable-ldap", "make -k -j2 -C lib"),
+}
 
 
 def releases(target):
@@ -102,7 +142,7 @@ def releases(target):
 
 
 def recipe(name):
-    return RECIPES.get(name.split("-")[0])
+    return RECIPES.get(re.split("[-.]", name)[0])
 
 
 def prepare(archive, name, pin):
@@ -143,8 +183,8 @@ def snapshot():
     return copy, head
 
 
-def scan(name, engine, commit):
-    tree, out = WORK / "build" / name, WORK / "results" / name
+def scan(name, results, engine, commit):
+    tree, out = WORK / "build" / name, results / name
     if not (tree / ".bench-ready").exists():
         return f"{name}: not prepared"
     out.mkdir(parents=True, exist_ok=True)
@@ -187,25 +227,25 @@ def group_rank(result, finding):
     return next((f"{i} of {len(groups)}" for i, g in enumerate(groups, 1) if finding["id"] in g["members"]), "-")
 
 
-def load(name):
-    out = WORK / "results" / name
+def load(results, name):
+    out = results / name
     if not (out / "meta.json").exists():
         return None, None
     meta = json.loads((out / "meta.json").read_text())
     return (json.loads((out / "scan.json").read_text()) if meta["exit"] == 0 else None), meta
 
 
-def score(targets, markdown):
+def score(targets, results, markdown):
     rows = [("CVE", "Family", "Found", "Rank", "Group", "Conf.", "Fixed release", "Findings", "Strong", "Time")]
     for t in targets:
         (_, _, bad, _), (_, _, good, _) = releases(t)
-        result, meta = load(bad)
+        result, meta = load(results, bad)
         if not result:
             rows.append((t["cve"], t["family"], f"FAILED ({meta['exit']})" if meta else "NOT RUN", *[""] * 7))
             continue
         tries = ((need, next(matches(result, t, need), None)) for need in ("both", "holder", "provider"))
         need, hit = next((x for x in tries if x[1]), (None, None))
-        fixed, _ = load(good)
+        fixed, _ = load(results, good)
         left = next(matches(fixed, t, need), None) if fixed and need else None
         after = "not run" if not fixed else f"still #{left[0]} ({left[1]['confidence']:.2f})" if left else "gone"
         strong = sum(f["classification"] != "potential_issue" for f in result["findings"])
@@ -226,20 +266,21 @@ def main():
     p.add_argument("ids", nargs="*")
     p.add_argument("-j", type=int, default=2)
     p.add_argument("--markdown", action="store_true")
+    p.add_argument("--set", choices=RESULTS, default="targets")
     args = p.parse_args()
-    targets = tomllib.loads((ROOT / "bench/targets.toml").read_text())["target"]
+    targets = tomllib.loads((ROOT / f"bench/{args.set}.toml").read_text())["target"]
     unknown = set(args.ids) - {t["id"] for t in targets}
     if unknown:
         sys.exit(f"unknown target: {', '.join(sorted(unknown))}")
     targets = [t for t in targets if not args.ids or t["id"] in args.ids]
     if args.action == "score":
-        return score(targets, args.markdown)
+        return score(targets, RESULTS[args.set], args.markdown)
     os.environ.setdefault("FRACTURE_CLANG", str(ROOT / "build/frontend/fracture-clang"))
     # Two CVEs can share a release: handle each release once.
     jobs = {name: (archive, name, pin) for t in targets for _, archive, name, pin in releases(t)}
     engine = snapshot() if args.action == "scan" else None
     with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
-        work = [pool.submit(scan, name, *engine) if engine else pool.submit(prepare, *job) for name, job in jobs.items()]
+        work = [pool.submit(scan, name, RESULTS[args.set], *engine) if engine else pool.submit(prepare, *job) for name, job in jobs.items()]
         for done in concurrent.futures.as_completed(work):
             print(done.result(), flush=True)
 
