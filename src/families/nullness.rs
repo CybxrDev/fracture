@@ -1189,6 +1189,9 @@ impl<'a> Matcher<'a, '_> {
         );
         finding.cwe = Some(476);
         finding.factor("NULL constant", 0.9);
+        if self.others_accept_null(at, g, i) {
+            finding.factor("other functions this pointer may call accept NULL", 0.5);
+        }
         if self.needs_a_length(at, (g, i), &t.programs) {
             finding.factor("harmless if a length passed with it is 0", 0.6);
         }
@@ -1199,6 +1202,27 @@ impl<'a> Matcher<'a, '_> {
             finding,
             provider: None,
         });
+    }
+
+    /// Whether the call goes through a pointer that may also lead to a function
+    /// that does not need parameter `i`. NULL is then allowed by some of those
+    /// behind the pointer, and the caller may know which one it has.
+    fn others_accept_null(&self, at: Point, g: FnIdx, i: u32) -> bool {
+        let Some(site) = self.program().calls().site(at) else {
+            return false;
+        };
+        site.targets.iter().any(|t| {
+            t.func.def().is_some_and(|other| {
+                other != g
+                    && (i as usize) < self.program().func(other).params.len()
+                    && self
+                        .nulls
+                        .summary(at, other)
+                        .needs_in(i, &t.programs)
+                        .next()
+                        .is_none()
+            })
+        })
     }
 
     /// Whether `g` leaves parameter `i` alone when some other argument, which

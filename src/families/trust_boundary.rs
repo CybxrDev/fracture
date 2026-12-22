@@ -399,14 +399,14 @@ impl Judge<'_> {
     }
 
     /// The first check that suffices for a value from `s` near a buffer.
-    fn sufficient(&self, u: &Use, s: &Src, b: &Bounds, near: &Near) -> Option<CheckId> {
+    fn sufficient(&self, s: &Src, b: &Bounds, near: &Near) -> Option<CheckId> {
         b.check(|id| {
             self.taint.good_check(id, s, near)
                 && !self
                     .check(*id)
                     .under
                     .iter()
-                    .any(|x| self.untrusted(u.at.func, x))
+                    .any(|x| self.untrusted(id.at.func, x))
         })
     }
 
@@ -415,18 +415,21 @@ impl Judge<'_> {
         let mut out = Reason::Missing;
         for id in b.checks.iter().chain(&b.either) {
             let c = self.check(*id);
-            if c.sources.contains(s) && c.constant.is_none() && !id.wraps {
+            // A check made in another function has that one's names for what
+            // its caller passed.
+            let same = !s.is_own() || id.at.func == u.at.func;
+            if same && c.sources.contains(s) && c.constant.is_none() && !id.wraps {
                 // Says only that it is at most itself.
                 continue;
             }
-            let wraps = id.wraps || c.under.iter().any(|x| self.untrusted(u.at.func, x));
+            let wraps = id.wraps || c.under.iter().any(|x| self.untrusted(id.at.func, x));
             let reason = if c.callee.is_some() {
                 Reason::Vetted(*id)
             } else if wraps {
                 Reason::Wraps(*id)
             } else if c.constant.is_some() && capacity.is_some() {
                 Reason::TooLarge(*id)
-            } else if c.sources.iter().any(|x| self.untrusted(u.at.func, x)) {
+            } else if c.sources.iter().any(|x| self.untrusted(id.at.func, x)) {
                 Reason::Untrusted(*id)
             } else {
                 Reason::Unrelated(*id)
@@ -497,7 +500,7 @@ impl Judge<'_> {
                 if fits || covers(&u.into) {
                     return Err(b.checks.first().copied());
                 }
-                if let Some(c) = self.sufficient(u, s, b, &u.into) {
+                if let Some(c) = self.sufficient(s, b, &u.into) {
                     return Err(Some(c));
                 }
                 let mut factors = vec![];
@@ -507,7 +510,7 @@ impl Judge<'_> {
                 verdict(self.weakness(u, s, b, capacity), false, factors)
             }
             Kind::Index { .. } => {
-                let good = self.sufficient(u, s, b, &u.into);
+                let good = self.sufficient(s, b, &u.into);
                 let fits = capacity.is_some_and(|c| hi < c / u.element);
                 let narrow = capacity.is_none() && lo >= -128 && hi <= 255;
                 // The end of a string, in all likelihood of this one.
@@ -534,8 +537,8 @@ impl Judge<'_> {
             }
             Kind::Copy { writes, reads } => {
                 let good = self
-                    .sufficient(u, s, b, &u.into)
-                    .or_else(|| self.sufficient(u, s, b, u.from.as_ref()?));
+                    .sufficient(s, b, &u.into)
+                    .or_else(|| self.sufficient(s, b, u.from.as_ref()?));
                 let fits = capacity.is_some_and(|c| hi <= c);
                 if good.is_some() || fits {
                     if !negative {

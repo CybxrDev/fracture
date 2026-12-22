@@ -135,3 +135,19 @@ fn a_search_in_a_copy_counts_as_repeated() {
     assert!(!has("int split_unchecked"));
     assert!(!has("int split_other"));
 }
+
+#[test]
+fn a_pointer_that_also_leads_to_one_accepting_null_is_not_strong() {
+    let found = scan("coders", include_str!("fixtures/nullness/coders.c"));
+    let strong = |holder: &str| {
+        let title = format!("`{holder}` passes NULL");
+        let mut of = found
+            .iter()
+            .filter(|f| f.title.starts_with(&title))
+            .peekable();
+        assert!(of.peek().is_some(), "{holder}");
+        of.any(|f| f.classification == Classification::StrongCandidate)
+    };
+    assert!(!strong("finish"));
+    assert!(strong("flush"));
+}
