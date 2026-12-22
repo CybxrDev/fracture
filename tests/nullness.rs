@@ -118,3 +118,20 @@ fn an_index_just_tested_is_not_strong() {
     let untested = format!("{get} int value(struct buf *b, int i, int j) {{ if (j == -1) return 0; return get(b, i)->value; }}");
     check("index_untested", &untested, true);
 }
+
+#[test]
+fn a_search_in_a_copy_counts_as_repeated() {
+    let source = include_str!("fixtures/nullness/copied_string.c");
+    let known = "the data it points into was tested before";
+    let findings = scan("copied_string", source);
+    let has = |line: &str| {
+        let at = source.lines().position(|l| l.contains(line)).unwrap() as u32;
+        // The search is a few lines into the function.
+        let near = |f: &&Finding| (at..at + 9).contains(&f.path.last().unwrap().loc.line);
+        let f = findings.iter().find(near).expect(line);
+        f.factors.iter().any(|x| x.name == known)
+    };
+    assert!(has("int split_checked"));
+    assert!(!has("int split_unchecked"));
+    assert!(!has("int split_other"));
+}

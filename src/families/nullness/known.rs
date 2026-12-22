@@ -30,13 +30,108 @@ pub fn content_was_tested(program: &Program, call: Point, target: &FnRef) -> boo
         }
     }
     let func = program.func(call.func);
-    places.iter().all(|p| {
+    let tested = |p: &Place| {
         (0..func.blocks.len() as u32).any(|b| {
             b != call.block
                 && tests_content(&func.blocks[b as usize], p)
                 && unavoidable(func, b, call.block)
         })
-    })
+    };
+    places
+        .iter()
+        .all(|p| tested(p) || copied_from(program, call, p).is_some_and(|q| tested(&q)))
+}
+
+/// The string that the variable `p` holds a copy of at `at`, if that is all
+/// it is ever set to.
+fn copied_from(program: &Program, at: Point, p: &Place) -> Option<Place> {
+    let func = program.func(at.func);
+    let mut found = None;
+    for (b, block) in (0u32..).zip(&func.blocks) {
+        for (stmt, s) in (0u32..).zip(&block.stmts) {
+            let dst = match &s.kind {
+                StmtKind::Assign { dst, .. } => Some(dst),
+                StmtKind::Call { dst, .. } => dst.as_ref(),
+                _ => None,
+            };
+            if dst.and_then(Place::of).as_ref() != Some(p) {
+                continue;
+            }
+            let here = Point {
+                func: at.func,
+                block: b,
+                stmt,
+            };
+            let before = match b == at.block {
+                true => stmt < at.stmt,
+                false => unavoidable(func, b, at.block),
+            };
+            if found.is_some() || !before {
+                return None;
+            }
+            let c = program.call(here)?;
+            let mut callees = program.calls().site(here)?.callees();
+            let i = copies(program, &callees.next()?.func)?;
+            if callees.next().is_some() {
+                return None;
+            }
+            found = Some(Place::of(strip_casts(c.args.get(i as usize)?))?);
+        }
+    }
+    found
+}
+
+/// The parameter whose content `f` returns a copy of, as `strdup` does.
+fn copies(program: &Program, f: &FnRef) -> Option<u32> {
+    let Some(g) = f.def() else {
+        let m = program.model(f).filter(|m| !m.allocates.is_empty())?;
+        return m.flows.iter().find(|d| d.to.is_none()).map(|d| d.from);
+    };
+    let func = program.func(g);
+    let returned: Vec<Place> = func
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.term.kind {
+            TermKind::Return { value: Some(v) } => Place::of(strip_casts(v)),
+            _ => None,
+        })
+        .collect();
+    for (b, block) in (0u32..).zip(&func.blocks) {
+        for (stmt, s) in (0u32..).zip(&block.stmts) {
+            let StmtKind::Call { dst, args, .. } = &s.kind else {
+                continue;
+            };
+            let at = Point {
+                func: g,
+                block: b,
+                stmt,
+            };
+            let callee = program.calls().site(at).and_then(|x| x.callees().next());
+            let Some(m) = callee.and_then(|t| program.model(&t.func)) else {
+                continue;
+            };
+            let place = |i: u32| Place::of(strip_casts(args.get(i as usize)?));
+            for flow in &m.flows {
+                let Some(to) = flow.to.and_then(place) else {
+                    continue;
+                };
+                let result = dst.as_ref().and_then(Place::of);
+                let out =
+                    |r: &Place| *r == to || m.returns_arg == flow.to && result.as_ref() == Some(r);
+                let Some(Place {
+                    root: Root::Param(n),
+                    path,
+                }) = place(flow.from)
+                else {
+                    continue;
+                };
+                if path.is_empty() && !returned.is_empty() && returned.iter().all(out) {
+                    return program.param_index(g, &n);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether an integer passed to `target`, such as an index, was tested on the
