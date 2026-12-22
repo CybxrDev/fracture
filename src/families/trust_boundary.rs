@@ -18,6 +18,7 @@
 //! connects sources to uses, which need not share a call path.
 
 mod argv;
+mod objects;
 mod taint;
 mod trace;
 mod value;
@@ -29,6 +30,7 @@ use crate::program::expr::{show, stmt_exprs, strip_casts, term_expr};
 use crate::program::models::SinkRole;
 use crate::program::*;
 use argv::Reached;
+use objects::Objects;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use taint::{label, node, Check, Near, Node, Shared, Summary, Taint};
@@ -110,12 +112,18 @@ impl Reason {
     }
 }
 
+/// How certain a copy is wrong, whatever is known about the source, if even the
+/// smallest value that gets there is too large for the destination.
+const CERTAIN: f64 = 0.6;
+
 struct Verdict {
     source: Node,
     reason: Reason,
     /// The destination is large enough; the input may be shorter.
     over_read: bool,
     factors: Vec<(&'static str, f64)>,
+    /// Even the smallest value is too large.
+    never_fits: bool,
     confidence: f64,
 }
 
@@ -127,29 +135,38 @@ impl FamilyAnalysis for TrustBoundary {
     fn run(&self, program: &Program, store: &mut Store) {
         let shared = RefCell::new(Shared::default());
         let built = taint::built(program);
+        let objects = Objects::new(program);
+        // A function is analysed again whenever something it uses has changed,
+        // so what its last round finds is final, unless a recursion is cut off
+        // before it settles.
+        let mut found: Vec<Vec<Use>> = vec![];
+        found.resize_with(program.len(), Vec::new);
         let summaries = summarize::<Summary>(program, |f, done| {
-            Taint {
+            let taint = Taint {
                 built: built.clone(),
                 program,
                 summaries: done,
                 shared: &shared,
-            }
-            .summarize(f)
+                objects: &objects,
+            };
+            let uses = &mut found[f.0 as usize];
+            uses.clear();
+            taint.summarize(f, |at, step, st| collect(&taint, at, step, st, uses))
         });
+        let uses: Vec<Use> = found.into_iter().flatten().collect();
         let taint = Taint {
             built,
             program,
             summaries: &summaries,
             shared: &shared,
+            objects: &objects,
         };
-        let mut uses = vec![];
-        for (f, _) in program.functions() {
-            let flow = Flow::run(program, f, &taint);
-            flow.replay(program, f, &taint, |at, step, st| {
-                collect(&taint, at, step, st, &mut uses)
-            });
-        }
-        let reached = trace(program, &shared.borrow());
+        let names = |u: &Use| -> Vec<Node> {
+            let all = u.val.sources().map(|(s, _)| node(u.at.func, s));
+            all.collect()
+        };
+        let used = uses.iter().flat_map(names).collect();
+        let reached = trace(program, &objects, &shared.borrow(), &used);
         let judge = Judge {
             taint: &taint,
             reached: &reached,
@@ -363,8 +380,22 @@ impl Judge<'_> {
             .unwrap_or_default()
     }
 
+    /// The likeliest way in which untrusted data got under a name.
+    fn find(&self, f: FnIdx, s: &Src) -> Option<(Node, &Reach)> {
+        let names = trace::aliases(self.taint.objects, &node(f, s));
+        let all = names.into_iter().filter_map(|n| {
+            let r = self.reached.get(&n)?;
+            Some((n, r))
+        });
+        // The first of equals: the function's own object.
+        all.reduce(|a, b| match b.1.confidence > a.1.confidence {
+            true => b,
+            false => a,
+        })
+    }
+
     fn untrusted(&self, f: FnIdx, s: &Src) -> bool {
-        self.reached.contains_key(&node(f, s))
+        self.find(f, s).is_some()
     }
 
     /// The first check that suffices for a value from `s` near a buffer.
@@ -410,15 +441,25 @@ impl Judge<'_> {
     /// Decides about the part of the value that comes from `s`. `Err` names
     /// what makes it safe.
     fn judge(&self, u: &Use, s: &Src, b: &Bounds, r: &Reach) -> Result<Verdict, Option<CheckId>> {
+        let room = u.into.size.as_ref().map(|v| v.hull().1);
+        let never_fits = matches!(u.kind, Kind::Copy { writes: true, .. })
+            && !b.wrapped
+            && !b.neg
+            && room.is_some_and(|n| n > 0 && n < b.lo);
         let verdict = |reason: Reason, over_read, mut factors: Vec<(&'static str, f64)>| {
             factors.insert(0, reason.factor());
-            let confidence = r.confidence * factors.iter().map(|f| f.1).product::<f64>();
+            let product: f64 = factors.iter().map(|f| f.1).product();
+            // If nothing fits, it is wrong whoever chose the value.
+            let never_fits = never_fits && matches!(reason, Reason::TooLarge(_));
+            let certain = if never_fits { CERTAIN } else { 0.0 };
+            let source_counts = 1.0 - (1.0 - r.confidence) * (1.0 - certain);
             Ok(Verdict {
                 source: node(u.at.func, s),
                 reason,
                 over_read,
                 factors,
-                confidence,
+                never_fits,
+                confidence: source_counts * product,
             })
         };
         let (mut lo, mut hi) = (b.lo, b.hi);
@@ -536,6 +577,17 @@ impl Judge<'_> {
             // The length of the very string in there.
             return true;
         }
+        if let (Src::Call(at, 1..), true) = (s, measured) {
+            // The callee measured it, and hands out both.
+            let within = self.taint.stands_for(s);
+            let same = |c: &Src| {
+                matches!(c, Src::Call(x, 1..) if x == at)
+                    && !self.taint.stands_for(c).is_disjoint(&within)
+            };
+            if u.into.content.iter().any(same) {
+                return true;
+            }
+        }
         let Src::Call(at, 0) = s else { return false };
         let filled = |c: &Src| matches!(c, Src::Call(x, n) if x == at && *n > 0);
         !self.taint.shared.borrow().decoded.contains_key(s) && u.into.content.iter().any(filled)
@@ -546,8 +598,9 @@ impl Judge<'_> {
         let Some(from) = from else { return true };
         let shared = self.taint.shared.borrow();
         let start = node(u.at.func, s);
-        let mut seen = BTreeSet::from([start.clone()]);
-        let mut todo = vec![start];
+        let objects = self.taint.objects;
+        let mut todo = trace::aliases(objects, &start);
+        let mut seen: BTreeSet<Node> = todo.iter().cloned().collect();
         while let Some(n) = todo.pop() {
             if seen.len() > 60 {
                 break;
@@ -555,14 +608,17 @@ impl Judge<'_> {
             let lo = (n.clone(), (None, Src::Plain), ZERO);
             let parents = shared.links.range(lo..).take_while(|(k, _)| k.0 == n);
             for ((_, p, _), _) in parents {
-                if seen.insert(p.clone()) {
-                    todo.push(p.clone());
+                for p in trace::aliases(objects, p) {
+                    if seen.insert(p.clone()) {
+                        todo.push(p);
+                    }
                 }
             }
         }
-        from.content
-            .iter()
-            .any(|c| seen.contains(&node(u.at.func, c)))
+        from.content.iter().any(|c| {
+            let names = trace::aliases(objects, &node(u.at.func, c));
+            names.iter().any(|n| seen.contains(n))
+        })
     }
 
     /// Records the assumption behind a use and what meets it. If that is not
@@ -572,12 +628,12 @@ impl Judge<'_> {
         let mut worst: Option<Verdict> = None;
         let mut safe: Option<(Node, Option<CheckId>)> = None;
         for (s, b) in u.val.sources() {
-            let n = node(f, s);
-            let Some(r) = self.reached.get(&n) else {
+            let Some((n, r)) = self.find(f, s) else {
                 continue;
             };
             match self.judge(u, s, b, r) {
-                Ok(v) => {
+                Ok(mut v) => {
+                    v.source = n;
                     if worst.as_ref().is_none_or(|w| w.confidence < v.confidence) {
                         worst = Some(v);
                     }
@@ -753,13 +809,19 @@ impl Judge<'_> {
             cwe
         });
         finding.path = path;
+        let doubt = (1.0 - reach.confidence) * (1.0 - CERTAIN);
         finding.factor(
             match reach.kind.as_str() {
+                _ if w.never_fits => "even the smallest value is too large".to_string(),
                 "decoded" => "looks like external data, being decoded from bytes".to_string(),
                 k if reach.decoded => format!("untrusted: {k}, and decoded from bytes"),
                 k => format!("untrusted: {k}"),
             },
-            reach.confidence,
+            if w.never_fits {
+                1.0 - doubt
+            } else {
+                reach.confidence
+            },
         );
         for (name, value) in w.factors {
             finding.factor(name, value);
@@ -891,12 +953,19 @@ impl Judge<'_> {
             } else {
                 match s {
                     Src::Param(i) | Src::ParamMem(i) => param(*i),
-                    Src::Field(_, n) => format!("stores it in the field `{n}`"),
-                    Src::FieldMem(_, n) => format!("stores it in the buffer `{n}`"),
+                    Src::ParamField(i, _) | Src::ParamFieldMem(i, _) if *owner != Some(at.func) => {
+                        param(*i)
+                    }
+                    Src::Field(s) | Src::ParamField(_, s) => {
+                        format!("stores it in the field `{s}`")
+                    }
+                    Src::FieldMem(s) | Src::ParamFieldMem(_, s) => {
+                        format!("stores it in the buffer `{s}`")
+                    }
                     Src::Global(g) | Src::GlobalMem(g) => {
                         format!("stores it in `{}`", expr::short(g))
                     }
-                    Src::Read(_) => "reads a value from it".into(),
+                    Src::Read(_) | Src::Part(..) => "reads a value from it".into(),
                     Src::Call(..) => "gets it from a call".into(),
                     Src::Plain | Src::Span => continue,
                 }

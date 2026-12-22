@@ -1,6 +1,7 @@
 //! What the trust-boundary family knows about a value: where it may come
 //! from, the interval it lies in, and which comparisons it has passed.
 
+use super::objects::{Facts, Named, Slot, MAX_DEPTH};
 use crate::ir::{Expr, Ty, TyKind};
 use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -24,16 +25,33 @@ pub enum Src {
     Span,
     /// Read from memory by the statement here.
     Read(Point),
+    /// A field of an object that was filled as a whole.
+    Part(FnIdx, Arc<Place>),
     /// Produced by the call here: 0 is its result, `i + 1` what it wrote
     /// through argument `i`.
     Call(Point, u32),
     Param(u32),
-    Field(Arc<str>, Arc<str>),
+    /// A field of the object the parameter points to.
+    ParamField(u32, Slot),
+    /// A field of an object that may be reached from anywhere.
+    Field(Slot),
     Global(Arc<str>),
     /// What the parameter, field or global points to or contains.
     ParamMem(u32),
-    FieldMem(Arc<str>, Arc<str>),
+    ParamFieldMem(u32, Slot),
+    FieldMem(Slot),
     GlobalMem(Arc<str>),
+}
+
+impl Src {
+    /// Whether the name only has a meaning inside one function.
+    pub fn is_own(&self) -> bool {
+        use Src::*;
+        matches!(
+            self,
+            Param(_) | ParamMem(_) | ParamField(..) | ParamFieldMem(..)
+        )
+    }
 }
 
 /// A comparison (or masking) that limited a value from above. Details are in
@@ -117,7 +135,7 @@ impl Bounds {
     }
 
     /// The checks passed on every path, or else those of which one was.
-    fn passed(&self) -> &BTreeSet<CheckId> {
+    pub fn passed(&self) -> &BTreeSet<CheckId> {
         match self.checks.is_empty() {
             true => &self.either,
             false => &self.checks,
@@ -355,6 +373,8 @@ pub struct State {
     /// Structures that hold pointers. They are not an image of bytes from
     /// outside: the program filled in each field itself.
     pub built: Arc<HashSet<String>>,
+    /// Which objects the places belong to.
+    pub facts: Arc<Facts>,
     /// In `main`: its second parameter and where it is.
     pub argv: Option<(Arc<str>, Point)>,
 }
@@ -383,8 +403,9 @@ impl State {
     /// The name under which other functions know the content of the storage
     /// around `p`: the closest field, else the variable itself.
     pub fn owner(&self, p: &Place) -> Option<Src> {
-        if let Some((r, n)) = p.field() {
-            return Some(Src::FieldMem(r.into(), n.into()));
+        let field = |x: &Proj| matches!(x, Proj::Field { .. });
+        if let Some(i) = p.path.iter().rposition(field) {
+            return self.content(p, i);
         }
         match &p.root {
             Root::Param(n) => self.param(n).map(Src::ParamMem),
@@ -393,12 +414,23 @@ impl State {
         }
     }
 
+    /// The same for the content of the field that is step `i` of the path.
+    fn content(&self, p: &Place, i: usize) -> Option<Src> {
+        match self.facts.name(&p.root, &p.path[..=i])? {
+            Named::Private => None,
+            Named::Param(i, s) => Some(Src::ParamFieldMem(i, s)),
+            Named::Shared(s) => Some(Src::FieldMem(s)),
+        }
+    }
+
     /// The name under which other functions know the variable `p` itself.
     pub fn shared(&self, p: &Place) -> Option<Src> {
         match (p.path.last(), &p.root) {
-            (Some(Proj::Field { record, name }), _) => {
-                Some(Src::Field(record.clone(), name.clone()))
-            }
+            (Some(Proj::Field { .. }), _) => match self.facts.name(&p.root, &p.path)? {
+                Named::Private => None,
+                Named::Param(i, s) => Some(Src::ParamField(i, s)),
+                Named::Shared(s) => Some(Src::Field(s)),
+            },
             (None, Root::Global(g)) => Some(Src::Global(g.clone())),
             _ => None,
         }
@@ -431,13 +463,11 @@ impl State {
         // Memory written as a whole taints everything inside it.
         for (i, step) in p.path.iter().enumerate() {
             let rest = &p.path[i + 1..];
-            if let (Proj::Field { record, name }, false, true) = (
-                step,
-                rest.is_empty(),
-                hops(rest) <= 1 && !self.is_built(rest),
-            ) {
-                let s = Src::FieldMem(record.clone(), name.clone());
-                out.outer.add(s, &Bounds::unknown());
+            let inside = !rest.is_empty() && hops(rest) <= 1 && !self.is_built(rest);
+            if let (Proj::Field { .. }, true) = (step, inside) {
+                if let Some(s) = self.content(p, i) {
+                    out.outer.add(s, &Bounds::unknown());
+                }
             }
         }
         if !p.path.is_empty() && hops(&p.path) <= 1 && !self.is_built(&p.path) {
@@ -511,6 +541,20 @@ impl State {
         out
     }
 
+    /// What is known about the fields of an object, down to other objects.
+    pub fn fields<'a>(
+        &'a self,
+        object: &'a Place,
+    ) -> impl Iterator<Item = (Place, Slot, &'a Arc<Abs>)> + 'a {
+        self.vals.iter().filter_map(move |(p, a)| {
+            let path = p
+                .strip_prefix(object)
+                .filter(|x| (1..=MAX_DEPTH).contains(&x.len()))?;
+            let all = path.iter().all(|x| matches!(x, Proj::Field { .. }));
+            all.then(|| (p.clone(), Slot::new(path), a))
+        })
+    }
+
     /// Forgets facts that depend on the storage `p`.
     pub fn kill(&mut self, p: &Place) {
         let locations = self.aliases.locations(p);
@@ -532,9 +576,23 @@ impl State {
         });
     }
 
+    /// Whether nothing is known about a place unless it is recorded.
+    fn starts_unknown(&self, p: &Place) -> bool {
+        if !matches!(p.root, Root::Local(_) | Root::Temp(_)) {
+            return false;
+        }
+        let around = (0..p.path.len()).any(|n| {
+            let prefix = Place {
+                root: p.root.clone(),
+                path: p.path[..n].to_vec(),
+            };
+            self.vals.get(&prefix).is_some()
+        });
+        p.path.is_empty() || !around && self.facts.name(&p.root, &p.path) == Some(Named::Private)
+    }
+
     pub fn set(&mut self, p: Place, a: Abs) {
-        let private = matches!(p.root, Root::Local(_) | Root::Temp(_)) && p.path.is_empty();
-        if private && a.is_unknown() {
+        if a.is_unknown() && self.starts_unknown(&p) {
             self.vals.remove(&p);
         } else {
             self.vals.set(p, Arc::new(a));
@@ -557,7 +615,8 @@ impl State {
         let mut news = vec![];
         for (p, mine) in self.vals.iter() {
             let theirs = other.vals.get(p);
-            if theirs.is_some_and(|t| Arc::ptr_eq(t, mine)) {
+            // Comparing is cheaper than joining, and most are the same.
+            if theirs.is_some_and(|t| Arc::ptr_eq(t, mine) || **t == **mine) {
                 continue;
             }
             let mut new = Abs::clone(mine);

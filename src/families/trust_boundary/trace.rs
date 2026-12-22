@@ -1,11 +1,12 @@
 //! Finds which sources are untrusted: the best path from a place where
 //! untrusted data enters to every name it reaches.
 
+use super::objects::{Objects, Slot, MAX_DEPTH};
 use super::taint::{Link, Node, Shared};
 use super::value::{Num, Src, INF};
 use crate::ir::*;
 use crate::program::expr::strip_casts;
-use crate::program::{FnIdx, FnRef, Point, Program};
+use crate::program::{FnIdx, Point, Program};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::rc::Rc;
@@ -53,7 +54,12 @@ fn strength(kind: &str) -> f64 {
 fn is_number(s: &Src) -> bool {
     matches!(
         s,
-        Src::Param(_) | Src::Field(..) | Src::Global(_) | Src::Call(_, 0)
+        Src::Param(_)
+            | Src::ParamField(..)
+            | Src::Part(..)
+            | Src::Field(_)
+            | Src::Global(_)
+            | Src::Call(_, 0)
     )
 }
 
@@ -80,10 +86,10 @@ impl Ord for Item {
 fn hop(program: &Program, here: &Reach, from: &Src, to: &Src, at: Point, writers: usize) -> f64 {
     let shared = matches!(
         from,
-        Src::Field(..) | Src::FieldMem(..) | Src::Global(_) | Src::GlobalMem(_)
+        Src::Field(_) | Src::FieldMem(_) | Src::Global(_) | Src::GlobalMem(_)
     );
     if !shared {
-        return if matches!(to, Src::Read(_)) {
+        return if matches!(to, Src::Read(_) | Src::Part(..)) {
             1.0
         } else {
             0.97
@@ -109,8 +115,10 @@ fn step(link: &Link, to: &Src) -> f64 {
     let limited = match (link.bounds.unchecked(), to) {
         (true, _) => 1.0,
         // Limits on numbers matter; those on what a string holds do not.
-        (_, Src::ParamMem(_) | Src::FieldMem(..) | Src::GlobalMem(_)) => 1.0,
-        (false, _) if link.bounds.checks.iter().all(|c| c.wraps) => 0.8,
+        (_, Src::ParamMem(_) | Src::ParamFieldMem(..) | Src::FieldMem(_) | Src::GlobalMem(_)) => {
+            1.0
+        }
+        (false, _) if link.bounds.passed().iter().all(|c| c.wraps) => 0.8,
         (false, _) => 0.5,
     };
     limited * link.confidence
@@ -123,50 +131,67 @@ const FEW: usize = 4;
 /// was put there.
 const ANYTHING: f64 = 0.5;
 
-/// Fields declared as `void *` that are used as pointers to several different
-/// structures. What one user keeps there says little about what another finds.
-fn containers(program: &Program) -> BTreeSet<Src> {
-    let record = |t: &Ty| -> Option<String> {
+/// Fields and parameters declared as `void *` that are used as pointers to
+/// several different structures. What one user keeps there says little about
+/// what another finds.
+fn containers(program: &Program) -> BTreeSet<Node> {
+    fn record(t: &Ty) -> Option<String> {
         let to = t.elem.as_deref().filter(|_| t.kind == TyKind::Ptr)?;
         to.record.clone().filter(|_| to.kind == TyKind::Record)
+    }
+    let void = |t: &Ty| t.elem.as_ref().is_some_and(|e| e.kind == TyKind::Void);
+    let mut views: BTreeMap<Node, BTreeSet<String>> = BTreeMap::new();
+    let mut add = |n: Node, to: Option<String>| {
+        views.entry(n).or_default().extend(to);
     };
-    let mut views: BTreeMap<Src, BTreeSet<String>> = BTreeMap::new();
-    let mut view = |f: FnIdx, e: &Expr, as_type: Option<&Ty>| {
-        let e = strip_casts(e);
-        let Expr::Field {
-            record: r, name, ..
-        } = e
-        else {
-            return;
-        };
-        let void = |t: &Ty| t.elem.as_ref().is_some_and(|e| e.kind == TyKind::Void);
-        if let (Some(to), true) = (
-            as_type.and_then(record),
-            program.type_of(f, e).is_some_and(void),
-        ) {
-            let field = Src::FieldMem(r.as_str().into(), name.as_str().into());
-            views.entry(field).or_default().insert(to);
+    let field = |f: FnIdx, e: &Expr| match strip_casts(e) {
+        e @ Expr::Field { record, name, .. } if program.type_of(f, e).is_some_and(void) => {
+            Some((None, Src::FieldMem(Slot::of_type(record, name))))
         }
+        _ => None,
+    };
+    // The frontend drops casts between pointers; the pointer keeps its type.
+    let points_to = |f: FnIdx, e: &Expr| match strip_casts(e) {
+        Expr::Addr { e } => {
+            let t = program.type_of(f, e).filter(|t| t.kind == TyKind::Record);
+            t.and_then(|t| t.record.clone())
+        }
+        e => program.type_of(f, e).and_then(record),
     };
     for (f, func) in program.functions() {
-        for s in func.blocks.iter().flat_map(|b| &b.stmts) {
-            match &s.kind {
-                StmtKind::Assign { dst, src } => {
-                    view(f, src, program.type_of(f, dst));
-                    view(f, dst, program.type_of(f, src));
-                }
-                StmtKind::Call {
-                    callee: Callee::Direct { func },
-                    args,
-                    ..
-                } => {
-                    for g in program.resolve(f, func).iter().filter_map(FnRef::def) {
-                        for (a, p) in args.iter().zip(&program.func(g).params) {
-                            view(f, a, Some(&p.ty));
+        for (b, block) in func.blocks.iter().enumerate() {
+            for (s, i) in block.stmts.iter().zip(0..) {
+                match &s.kind {
+                    StmtKind::Assign { dst, src } => {
+                        for (x, other) in [(src, dst), (dst, src)] {
+                            if let Some(n) = field(f, x) {
+                                add(n, program.type_of(f, other).and_then(record));
+                            }
                         }
                     }
+                    StmtKind::Call { args, .. } => {
+                        let at = Point {
+                            func: f,
+                            block: b as u32,
+                            stmt: i,
+                        };
+                        let callees = program.calls().site(at).into_iter();
+                        let callees = callees.flat_map(|s| s.callees());
+                        for g in callees.filter_map(|t| t.func.def()) {
+                            for (j, (a, p)) in args.iter().zip(&program.func(g).params).enumerate()
+                            {
+                                if let Some(n) = field(f, a) {
+                                    add(n, record(&p.ty));
+                                }
+                                if void(&p.ty) {
+                                    let n = (Some(g), Src::ParamMem(j as u32));
+                                    add(n, points_to(f, a));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -174,7 +199,63 @@ fn containers(program: &Program) -> BTreeSet<Src> {
     views.into_keys().collect()
 }
 
-pub fn trace(program: &Program, shared: &Shared) -> BTreeMap<Node, Reach> {
+/// Fields that lead to structures made of nothing but pointers to more of
+/// them. Such a list keeps memory that is not in use: what it held before is
+/// not what its next user finds.
+fn free_lists(program: &Program) -> BTreeSet<Node> {
+    fn to(t: &Ty) -> Option<&str> {
+        match t.kind {
+            TyKind::Ptr | TyKind::Array => to(t.elem.as_deref()?),
+            TyKind::Record => t.record.as_deref(),
+            _ => None,
+        }
+    }
+    let empty = |name: &str| {
+        let r = program.record(name);
+        r.is_some_and(|r| {
+            let own = |t: &Ty| t.kind == TyKind::Ptr && to(t) == Some(name);
+            !r.fields.is_empty() && r.fields.iter().all(|f| own(&f.ty))
+        })
+    };
+    let mut out = BTreeSet::new();
+    for r in program.records() {
+        for f in &r.fields {
+            if f.ty.kind != TyKind::Record && to(&f.ty).is_some_and(empty) {
+                out.insert((None, Src::FieldMem(Slot::of_type(&r.name, &f.name))));
+            }
+        }
+    }
+    out
+}
+
+/// How likely it is that a pointer to a structure whose origin is not known
+/// points to one that is embedded in another.
+const EMBEDDED: f64 = 0.9;
+
+/// The names under which a value that was read as `n` may have been stored:
+/// `n` itself and, for a field of a parameter's object, those of the objects
+/// it may stand for.
+pub fn aliases(objects: &Objects, n: &Node) -> Vec<Node> {
+    let mut out = vec![n.clone()];
+    match n {
+        (Some(f), Src::ParamField(i, s)) => {
+            out.extend(objects.homes((*f, *i), s).map(|s| (None, Src::Field(s))))
+        }
+        (Some(f), Src::ParamFieldMem(i, s)) => {
+            out.extend(objects.homes((*f, *i), s).map(|s| (None, Src::FieldMem(s))))
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Connects everything. `used` are the names of the values that matter.
+pub fn trace(
+    program: &Program,
+    objects: &Objects,
+    shared: &Shared,
+    used: &BTreeSet<Node>,
+) -> BTreeMap<Node, Reach> {
     let mut real = BTreeMap::new();
     for (s, o) in &shared.origins {
         let Src::Call(at, _) = s else { continue };
@@ -193,7 +274,7 @@ pub fn trace(program: &Program, shared: &Shared) -> BTreeMap<Node, Reach> {
         };
         real.insert((None, s.clone()), reach);
     }
-    let graph = Graph::new(program, shared);
+    let graph = Graph::new(program, objects, shared, used);
     // First without the integers that only look like external data. If one of
     // them turns out to come from a real source, both speak for it.
     let reached = graph.follow(real.clone());
@@ -232,25 +313,69 @@ pub fn trace(program: &Program, shared: &Shared) -> BTreeMap<Node, Reach> {
 struct Graph<'a> {
     program: &'a Program,
     /// `void *` fields that hold many different structures.
-    containers: BTreeSet<Src>,
-    next: BTreeMap<&'a Node, Vec<(&'a Node, Point, &'a Link)>>,
+    containers: BTreeSet<Node>,
+    free: BTreeSet<Node>,
+    next: BTreeMap<Node, Vec<(&'a Node, Point, &'a Link)>>,
+    /// Fields of an object handed on to another function.
+    passed: BTreeMap<Node, Vec<(Node, Point, f64)>>,
+    /// Other names of the same field.
+    also: BTreeMap<Node, BTreeSet<Node>>,
     /// How many functions put something under a name.
     writers: BTreeMap<&'a Node, usize>,
 }
 
+/// Names a field, or its content.
+type Make = fn(Slot) -> Src;
+
+/// The slot of a field's name, and how to name another slot the same way.
+fn slot(s: &Src) -> Option<(&Slot, Make)> {
+    match s {
+        Src::Field(s) => Some((s, Src::Field)),
+        Src::FieldMem(s) => Some((s, Src::FieldMem)),
+        _ => None,
+    }
+}
+
 impl<'a> Graph<'a> {
-    fn new(program: &'a Program, shared: &'a Shared) -> Self {
+    fn new(
+        program: &'a Program,
+        objects: &Objects,
+        shared: &'a Shared,
+        used: &BTreeSet<Node>,
+    ) -> Self {
         let mut next: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut funcs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        let mut names: BTreeSet<Node> = BTreeSet::new();
         for ((to, from, at), link) in &shared.links {
-            next.entry(from).or_default().push((to, *at, link));
+            for from in aliases(objects, from) {
+                if from != *to {
+                    next.entry(from).or_default().push((to, *at, link));
+                }
+            }
             funcs.entry(to).or_default().insert(at.func);
+            names.insert(to.clone());
         }
         let writers = funcs.into_iter().map(|(n, f)| (n, f.len())).collect();
+        let mut also: BTreeMap<Node, BTreeSet<Node>> = BTreeMap::new();
+        for n in names.iter().chain(next.keys()).chain(used) {
+            for n in aliases(objects, n) {
+                let Some((s, make)) = slot(&n.1) else {
+                    continue;
+                };
+                for short in objects.suffixes(s) {
+                    let short = (None, make(short));
+                    also.entry(short.clone()).or_default().insert(n.clone());
+                    also.entry(n.clone()).or_default().insert(short);
+                }
+            }
+        }
         Graph {
             program,
             containers: containers(program),
+            free: free_lists(program),
+            passed: passed(objects, next.keys().chain(used)),
             next,
+            also,
             writers,
         }
     }
@@ -264,11 +389,14 @@ impl<'a> Graph<'a> {
             if here.confidence > c {
                 continue;
             }
+            if self.is_among(&self.free, &n) {
+                continue;
+            }
             let here = here.clone();
             let writers = self.writers.get(&n).copied().unwrap_or(0);
             for (to, at, link) in self.next.get(&n).into_iter().flatten() {
                 let mut near = hop(self.program, &here, &n.1, &to.1, *at, writers);
-                if self.containers.contains(&n.1) {
+                if self.is_among(&self.containers, &n) {
                     near *= ANYTHING;
                 }
                 let confidence = c * near * step(link, &to.1);
@@ -294,9 +422,84 @@ impl<'a> Graph<'a> {
                 out.insert((*to).clone(), reach);
                 todo.push(Item(confidence, (*to).clone()));
             }
+            let put = here.trail.as_ref().and_then(|t| t.last()).map(|t| t.1);
+            let put = put
+                .or(here.from.as_ref().map(|f| f.1))
+                .unwrap_or(here.origin);
+            let also = self.also.get(&n).into_iter().flatten();
+            let also = also.map(|to| (to, put, EMBEDDED));
+            let passed = self.passed.get(&n).into_iter().flatten();
+            for (to, at, near) in also.chain(passed.map(|(to, at, c)| (to, *at, 0.97 * c))) {
+                let confidence = c * near;
+                if confidence < MIN || out.get(to).is_some_and(|r| r.confidence >= confidence) {
+                    continue;
+                }
+                let reach = Reach {
+                    confidence,
+                    from: Some((n.clone(), at)),
+                    trail: None,
+                    ..here.clone()
+                };
+                out.insert(to.clone(), reach);
+                todo.push(Item(confidence, to.clone()));
+            }
         }
         out
     }
+
+    fn is_among(&self, fields: &BTreeSet<Node>, n: &Node) -> bool {
+        match &n.1 {
+            Src::FieldMem(s) | Src::ParamFieldMem(_, s) => {
+                fields.contains(&(None, Src::FieldMem(s.typed())))
+            }
+            Src::ParamMem(_) => fields.contains(n),
+            _ => false,
+        }
+    }
+}
+
+/// Where a parameter's object is handed on, for the fields somebody reads.
+fn passed<'n>(
+    objects: &Objects,
+    read: impl Iterator<Item = &'n Node>,
+) -> BTreeMap<Node, Vec<(Node, Point, f64)>> {
+    let mut into: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for p in &objects.passes {
+        into.entry(p.to).or_default().push(p);
+    }
+    let mut out: BTreeMap<Node, Vec<(Node, Point, f64)>> = BTreeMap::new();
+    let mut seen: BTreeSet<Node> = read.cloned().collect();
+    let mut todo: Vec<Node> = seen.iter().cloned().collect();
+    while let Some(n) = todo.pop() {
+        let (i, s, make): (_, _, fn(u32, Slot) -> Src) = match &n.1 {
+            Src::ParamField(i, s) => (i, s, Src::ParamField),
+            Src::ParamFieldMem(i, s) => (i, s, Src::ParamFieldMem),
+            _ => continue,
+        };
+        let g = n.0.expect("parameters have owners");
+        for p in into.get(&(g, *i)).into_iter().flatten() {
+            let (f, k) = p.from;
+            // Only closed objects need this: others have a name everywhere.
+            if !objects.of(f).params[k as usize].closed {
+                continue;
+            }
+            let s = p.inside.join(s);
+            if s.path().len() > MAX_DEPTH {
+                continue;
+            }
+            let from = (Some(f), make(k, s));
+            if from == n {
+                continue;
+            }
+            out.entry(from.clone())
+                .or_default()
+                .push((n.clone(), p.at, p.confidence));
+            if seen.insert(from.clone()) {
+                todo.push(from);
+            }
+        }
+    }
+    out
 }
 
 /// The names on the way from the source to `n`, source first.

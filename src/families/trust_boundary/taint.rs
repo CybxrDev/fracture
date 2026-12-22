@@ -2,6 +2,7 @@
 //! What leaves a function (arguments, fields, results) is recorded as a
 //! [`Link`], so that [`super::trace`] can connect functions afterwards.
 
+use super::objects::{Objects, Slot};
 use super::value::*;
 use crate::ir::*;
 use crate::program::expr::{const_int, short, show, strip_casts, walk};
@@ -20,8 +21,7 @@ const MAX_TARGETS: usize = 32;
 pub type Node = (Option<FnIdx>, Src);
 
 pub fn node(f: FnIdx, s: &Src) -> Node {
-    let own = matches!(s, Src::Param(_) | Src::ParamMem(_));
-    (own.then_some(f), s.clone())
+    (s.is_own().then_some(f), s.clone())
 }
 
 /// Data moving from one source name to another.
@@ -79,7 +79,12 @@ pub struct Shared {
     writes: HashSet<(FnIdx, u32)>,
     /// Parameters a function compares with an upper limit or makes room for.
     vets: HashSet<(FnIdx, u32)>,
+    /// Numbers the fields that calls may write: see [`Src::Call`].
+    slots: BTreeMap<(u32, Slot, bool), u32>,
 }
+
+/// Slots of [`Src::Call`] from here on are fields written by the call.
+const FIELDS: u32 = 1 << 17;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Summary {
@@ -87,6 +92,32 @@ pub struct Summary {
     outs: Vec<Val>,
     writes: Vec<bool>,
     vets: Vec<bool>,
+    /// What the fields of the objects behind parameters hold at the end. Only
+    /// for parameters that may stand for a closed object.
+    fields: BTreeMap<(u32, Slot), Abs>,
+    /// The fields of the caller's objects that any of this is made of.
+    needs: BTreeSet<(u32, Slot)>,
+}
+
+/// What a call hands to a function.
+struct Given<'a> {
+    args: &'a [Abs],
+    /// Fields of the objects behind the arguments.
+    fields: &'a BTreeMap<(u32, Slot), Abs>,
+}
+
+impl Given<'_> {
+    /// What a name of the called function stands for, if it comes from the
+    /// caller.
+    fn get(&self, s: &Src) -> Option<&Val> {
+        match s {
+            Src::Param(i) => self.args.get(*i as usize).map(|a| &a.val),
+            Src::ParamMem(i) => self.args.get(*i as usize).map(|a| &a.mem),
+            Src::ParamField(i, s) => self.fields.get(&(*i, s.clone())).map(|a| &a.val),
+            Src::ParamFieldMem(i, s) => self.fields.get(&(*i, s.clone())).map(|a| &a.mem),
+            _ => None,
+        }
+    }
 }
 
 pub struct Taint<'a> {
@@ -95,6 +126,7 @@ pub struct Taint<'a> {
     pub shared: &'a RefCell<Shared>,
     /// See [`State::built`].
     pub built: Arc<HashSet<String>>,
+    pub objects: &'a Objects,
 }
 
 /// The structures that hold pointers, directly or in one of their parts.
@@ -253,9 +285,11 @@ impl<'a> Taint<'a> {
         let sibling = |x: &Src| matches!(x, Src::Param(_)) && near.from_param;
         // A getter for a field next to the buffer.
         let beside = |x: &Src| match x {
-            Src::Field(r, _) if c.places.iter().all(|p| p.field().is_none()) => {
+            Src::Field(s) | Src::ParamField(_, s)
+                if c.places.iter().all(|p| p.field().is_none()) =>
+            {
                 let mut fields = near.places.iter().filter_map(Place::field);
-                fields.any(|f| *f.0 == **r)
+                fields.any(|f| f.0 == s.record())
             }
             _ => false,
         };
@@ -310,6 +344,12 @@ impl<'a> Taint<'a> {
         out
     }
 
+    /// What a name made up here or in a callee stands for.
+    pub fn stands_for(&self, s: &Src) -> BTreeSet<Src> {
+        let v = self.unfold(&Val::of(s.clone(), Bounds::unknown()));
+        v.0.into_keys().collect()
+    }
+
     /// Where `v` was decoded, if it is nothing but decoded integers.
     fn decoding(&self, v: &Val) -> Option<(Point, f64)> {
         let shared = self.shared.borrow();
@@ -327,6 +367,37 @@ impl<'a> Taint<'a> {
         old.1 = old.1.max(confidence);
     }
 
+    /// Whether a value depends on what the caller of `f` passes.
+    fn is_passed(&self, s: &Src) -> bool {
+        if s.is_own() {
+            return true;
+        }
+        self.unfold(&Val::of(s.clone(), Bounds::unknown()))
+            .0
+            .keys()
+            .any(Src::is_own)
+    }
+
+    /// `v` is put where other functions may see it under the name `s`.
+    fn publish(&self, at: Point, s: &Src, v: &Val, near: &Near) {
+        self.link_all(at, node(at.func, s), v, near, 1.0);
+        let (i, slot, mem) = match s {
+            Src::ParamField(i, slot) => (*i, slot, false),
+            Src::ParamFieldMem(i, slot) => (*i, slot, true),
+            _ => return,
+        };
+        // If only some callers pass an object others can reach, what depends
+        // on the caller is put there by the call.
+        let mut v = v.clone();
+        if self.objects.of(at.func).params[i as usize].closed {
+            v.0.retain(|s, _| !self.is_passed(s));
+        }
+        for h in self.objects.homes((at.func, i), slot) {
+            let to = if mem { Src::FieldMem(h) } else { Src::Field(h) };
+            self.link_all(at, (None, to), &v, near, 1.0);
+        }
+    }
+
     /// A value read from memory that has no name of its own.
     fn read(&self, at: Point, content: &Val) -> Val {
         if !content.has_sources() {
@@ -336,17 +407,28 @@ impl<'a> Taint<'a> {
         Val::of(Src::Read(at), Bounds::unknown())
     }
 
-    fn load(&self, at: Point, e: &Expr, p: &Place, st: &State) -> Abs {
+    fn look(&self, p: &Place, st: &State) -> Loaded {
         let mut l = st.load(p);
         if l.built {
             // Unless it was read from outside as a whole.
             let shared = self.shared.borrow();
             l.outer.0.retain(|s, _| shared.origins.contains_key(s));
         }
+        l
+    }
+
+    fn load(&self, at: Point, e: &Expr, p: &Place, st: &State) -> Abs {
+        let p = &st.facts.owned(p);
+        let l = self.look(p, st);
         let mut a = l.abs;
-        if let (Some(s), true) = (st.shared(p), l.outer.has_sources()) {
-            for to in [Some(s), st.owner(p)].into_iter().flatten() {
-                self.link_all(at, node(at.func, &to), &l.outer, &Near::default(), 1.0);
+        if l.outer.has_sources() && matches!(p.path.last(), Some(Proj::Field { .. })) {
+            // Read from this object. Others of its type hold something else.
+            let part = Src::Part(at.func, Arc::new(p.clone()));
+            self.name(at, &part, &l.outer, 1.0);
+            a.val.add(part, &Bounds::unknown());
+            if self.is_pointer(at.func, e) {
+                // What is written there later does not change the rest.
+                a.mem.join(&copied(&l.outer));
             }
         } else if a.val.0.is_empty() {
             a.val = self.read(at, &l.outer);
@@ -487,6 +569,9 @@ impl<'a> Taint<'a> {
                 r: r.clone().into(),
             },
         );
+        if let Some(k) = remainder(op, l, r, st) {
+            return self.binary(at, "%", l, &Expr::Int { v: k }, st);
+        }
         let part = decode_step(op, &a, &b);
         let mut val = arithmetic(op, &a.val, &b.val, ty);
         let mixed = |v: &Val| v.hull().0 != v.hull().1;
@@ -681,6 +766,7 @@ impl<'a> Taint<'a> {
                 let Some(p) = Place::of(e).filter(Place::is_precise) else {
                     return;
                 };
+                let p = st.facts.owned(&p);
                 if self.is_pointer(f, e) {
                     return;
                 }
@@ -855,6 +941,7 @@ impl<'a> Taint<'a> {
         let Some(p) = Place::of(target) else {
             return;
         };
+        let p = st.facts.owned(&p);
         if direct
             && !matches!(self.program.type_of(at.func, target), Some(t) if matches!(t.kind, TyKind::Record | TyKind::Array | TyKind::Ptr))
         {
@@ -864,13 +951,17 @@ impl<'a> Taint<'a> {
             return;
         }
         let mut a = self.eval(at, target, st);
-        for (s, _) in a.mem.sources() {
+        let same = pointed(&a.mem);
+        for s in &same {
             self.taint_content(at, s, v);
         }
         if let Some(s) = st.owner(&p) {
             self.taint_content(at, &s, v);
         }
         a.mem.join(v);
+        for s in same {
+            a.mem.0.entry(s).and_modify(|b| b.raw = true);
+        }
         for n in st.aliases.names(&p) {
             if n.is_precise() {
                 st.set(n, a.clone());
@@ -882,13 +973,19 @@ impl<'a> Taint<'a> {
     fn taint_content(&self, at: Point, s: &Src, v: &Val) {
         match s {
             Src::ParamMem(i) => {
+                // A pointer to `const` promises that nothing is written.
+                let p = self.program.func(at.func).params.get(*i as usize);
+                let to = p.and_then(|p| p.ty.elem.as_deref());
+                if to.is_some_and(|t| t.s.starts_with("const ")) {
+                    return;
+                }
                 let mut v = v.clone();
                 v.0.remove(s);
                 let shared = &mut self.shared.borrow_mut();
                 shared.outs.entry((at.func, *i)).or_default().join(&v);
             }
-            Src::FieldMem(..) | Src::GlobalMem(_) => {
-                self.link_all(at, node(at.func, s), v, &Near::default(), 1.0)
+            Src::FieldMem(..) | Src::GlobalMem(_) | Src::ParamFieldMem(..) => {
+                self.publish(at, s, v, &Near::default())
             }
             _ => {}
         }
@@ -896,6 +993,7 @@ impl<'a> Taint<'a> {
 
     /// `p = a`, for a variable, field or element.
     fn store(&self, at: Point, p: &Place, a: Abs, st: &mut State) {
+        let p = &st.facts.owned(p);
         if p.is_indirect() || p.path.iter().any(|x| matches!(x, Proj::Index(_))) {
             if let Root::Param(n) = &p.root {
                 if let Some(i) = st.params.iter().position(|x| x == n) {
@@ -912,9 +1010,9 @@ impl<'a> Taint<'a> {
             near.places.insert(st.aliases.canonical(p));
         }
         if let Some(s) = st.shared(p) {
-            self.link_all(at, node(at.func, &s), &a.val, &near, 1.0);
+            self.publish(at, &s, &a.val, &near);
             if let (Some(s), false) = (st.owner(p), a.mem.0.is_empty()) {
-                self.link_all(at, node(at.func, &s), &a.mem, &near, 1.0);
+                self.publish(at, &s, &a.mem, &near);
             }
             if let Some(size) = &a.size {
                 let shared = &mut self.shared.borrow_mut();
@@ -934,8 +1032,8 @@ impl<'a> Taint<'a> {
                 path: p.path[..p.path.len() - 1].to_vec(),
             };
             let mut c = st.load(&container).abs;
-            for (s, _) in c.mem.sources() {
-                self.taint_content(at, s, &a.val);
+            for s in pointed(&c.mem) {
+                self.taint_content(at, &s, &a.val);
             }
             c.mem.join(&Val(a
                 .val
@@ -1036,10 +1134,20 @@ impl<'a> Taint<'a> {
                         self.link_all(at, to, &a.val, &near, t.confidence);
                     }
                 }
+                // The fields of a structure with pointers are handed on one by
+                // one: it is not an image of bytes from outside.
+                let mut mem = a.mem.clone();
+                if self.is_built(f, &args[i as usize]) {
+                    let shared = self.shared.borrow();
+                    mem.0.retain(|s, _| shared.origins.contains_key(s));
+                }
                 let to = (Some(g), Src::ParamMem(i));
-                self.link_all(at, to, &a.mem, &Near::default(), t.confidence);
+                self.link_all(at, to, &mem, &Near::default(), t.confidence);
             }
         }
+
+        let objects: Vec<Option<Place>> = args.iter().map(|a| self.object(f, a, st)).collect();
+        let before = self.before(at, &targets, &objects, st);
 
         // What the call may overwrite.
         let written = |i: u32| {
@@ -1089,6 +1197,12 @@ impl<'a> Taint<'a> {
             st.defs.retain(|p, _| !p.is_global());
         }
         st.aliases.call(stmt, project);
+
+        let given = Given {
+            args: &abs,
+            fields: &before.fields,
+        };
+        self.write_fields(at, &targets, &objects, &before, &given, st);
 
         let mut result: Option<Abs> = None;
         let mut give = |a: Abs| match &mut result {
@@ -1166,10 +1280,13 @@ impl<'a> Taint<'a> {
                                         }
                                     }
                                     let v = if from_memory { &a.mem } else { &a.val };
-                                    self.store_through(at, to, v, st);
+                                    self.store_through(at, to, &copied(v), st);
+                                    self.copy_object(at, to, e, st);
                                 }
                                 None if pointer => {
+                                    let fresh = !m.allocates.is_empty();
                                     ret.mem = a.mem.clone().each(|b| {
+                                        b.raw &= !fresh;
                                         b.checks.clear();
                                         b.either.clear();
                                     });
@@ -1237,7 +1354,7 @@ impl<'a> Taint<'a> {
                                 ..Abs::default()
                             });
                         } else {
-                            give(self.instantiate(at, r, getter, &abs, t.confidence));
+                            give(self.instantiate(at, r, getter, &given, t.confidence));
                         }
                     } else {
                         give(Abs::int(Val::of(Src::Call(at, 0), Bounds::unknown())));
@@ -1245,7 +1362,7 @@ impl<'a> Taint<'a> {
                     for (v, i) in s.outs.iter().zip(0u32..) {
                         let Some(a) = args.get(i as usize) else { break };
                         if v.has_sources() {
-                            let v = self.name_result(at, (i + 1, false), v, &abs, t.confidence);
+                            let v = self.name_result(at, (i + 1, false), v, &given, t.confidence);
                             self.store_through(at, a, &v, st);
                         }
                     }
@@ -1300,6 +1417,263 @@ impl<'a> Taint<'a> {
         }
     }
 
+    /// Whether a pointer leads to a structure that holds pointers.
+    fn is_built(&self, f: FnIdx, e: &Expr) -> bool {
+        let to = match strip_casts(e) {
+            Expr::Addr { e } => self.program.type_of(f, e),
+            e => self.program.type_of(f, e).and_then(|t| t.elem.as_deref()),
+        };
+        let record = to.filter(|t| t.kind == TyKind::Record);
+        record.is_some_and(|t| t.record.as_ref().is_some_and(|r| self.built.contains(r)))
+    }
+
+    /// The object a pointer argument points to.
+    fn object(&self, f: FnIdx, e: &Expr, st: &State) -> Option<Place> {
+        let p = match strip_casts(e) {
+            Expr::Addr { e } => Place::of(e)?,
+            e if self.is_pointer(f, e) => Place::of(e)?.then(Proj::Deref),
+            _ => return None,
+        };
+        Some(st.facts.owned(&p)).filter(Place::is_precise)
+    }
+
+    /// Looks up what a call needs to know about the objects it is given, and
+    /// tells the called functions what is in those they cannot find out about.
+    fn before(
+        &self,
+        at: Point,
+        targets: &[&Target],
+        objects: &[Option<Place>],
+        st: &State,
+    ) -> Before {
+        let mut out = Before::default();
+        for (t, g) in targets.iter().filter_map(|t| Some((t, t.func.def()?))) {
+            let s = self.summaries.get(g);
+            for key in s.needs.iter().chain(s.fields.keys()) {
+                if out.fields.contains_key(key) {
+                    continue;
+                }
+                let (i, slot) = key;
+                let a = match objects.get(*i as usize).and_then(Option::as_ref) {
+                    Some(o) => {
+                        let p = inside(o, slot.path());
+                        let l = self.look(&p, st);
+                        let mut a = l.abs;
+                        a.val.join(&l.outer);
+                        out.names.insert(key.clone(), st.aliases.names(&p));
+                        a
+                    }
+                    None => Abs {
+                        val: Val::of(Src::Field(slot.clone()), Bounds::unknown()),
+                        mem: Val::of(Src::FieldMem(slot.clone()), Bounds::unknown()),
+                        ..Abs::default()
+                    },
+                };
+                out.fields.insert(key.clone(), a);
+            }
+            let params = self.program.func(g).params.len();
+            for (o, i) in objects.iter().zip(0u32..).take(params) {
+                let Some(o) = o.as_ref().filter(|o| st.facts.followed(o)) else {
+                    continue;
+                };
+                for (p, slot, a) in st.fields(o) {
+                    let near = Near {
+                        places: BTreeSet::from([p]),
+                        stored: true,
+                        ..Near::default()
+                    };
+                    let to = (Some(g), Src::ParamField(i, slot.clone()));
+                    self.link_all(at, to, &a.val, &near, t.confidence);
+                    let to = (Some(g), Src::ParamFieldMem(i, slot));
+                    self.link_all(at, to, &a.mem, &near, t.confidence);
+                }
+            }
+        }
+        // Project functions say which fields they write.
+        if !targets.is_empty() && targets.iter().all(|t| t.func.def().is_some()) {
+            for o in objects.iter().flatten() {
+                if st.facts.followed(o) {
+                    out.kept
+                        .extend(st.fields(o).map(|(p, _, a)| (p, a.clone())));
+                }
+            }
+        }
+        out
+    }
+
+    /// Carries out what the called functions do to the fields of the objects
+    /// they are given.
+    fn write_fields(
+        &self,
+        at: Point,
+        targets: &[&Target],
+        objects: &[Option<Place>],
+        before: &Before,
+        given: &Given,
+        st: &mut State,
+    ) {
+        for (p, a) in &before.kept {
+            st.vals.set(p.clone(), a.clone());
+        }
+        let called: Vec<(&&Target, &Summary)> = targets
+            .iter()
+            .filter_map(|t| Some((t, self.summaries.get(t.func.def()?))))
+            .collect();
+        let written: BTreeSet<&(u32, Slot)> =
+            called.iter().flat_map(|(_, s)| s.fields.keys()).collect();
+        for key in written {
+            let (i, slot) = key;
+            let object = objects.get(*i as usize).and_then(Option::as_ref);
+            let place = object.map(|o| inside(o, slot.path()));
+            let followed = object.is_some_and(|o| st.facts.followed(o));
+            let old = &before.fields[key];
+            let own = Src::ParamField(*i, slot.clone());
+            let mut new: Option<Abs> = None;
+            let mut same = true;
+            for (t, s) in &called {
+                let a = match s.fields.get(key) {
+                    Some(a) => {
+                        let kept = a.val.0.len() == 1
+                            && a.val.0.get(&own).is_some_and(|b| b.raw && b.unchecked());
+                        same &= kept;
+                        let mut a = a.clone();
+                        if !followed {
+                            // The rest is known without this call.
+                            a.val.0.retain(|s, _| self.is_passed(s) && *s != own);
+                            let own = Src::ParamFieldMem(*i, slot.clone());
+                            a.mem.0.retain(|s, _| self.is_passed(s) && *s != own);
+                        }
+                        let number = |mem| {
+                            let shared = &mut self.shared.borrow_mut().slots;
+                            let next = FIELDS + shared.len() as u32;
+                            *shared.entry((*i, slot.clone(), mem)).or_insert(next)
+                        };
+                        let c = t.confidence;
+                        let mut b = Abs {
+                            val: self.name_result(at, (number(false), true), &a.val, given, c),
+                            mem: self.name_result(at, (number(true), true), &a.mem, given, c),
+                            ..Abs::default()
+                        };
+                        let from = a.val.0.iter().next().filter(|_| a.val.0.len() == 1);
+                        b.size = match (from, &a.size) {
+                            (Some((Src::Param(k), x)), _) if x.raw => {
+                                given.args.get(*k as usize).and_then(|a| a.size.clone())
+                            }
+                            (_, Some(z)) => {
+                                Some(self.name_result(at, (number(false), true), z, given, c))
+                            }
+                            _ if kept => old.size.clone(),
+                            _ => None,
+                        };
+                        b
+                    }
+                    None => old.clone(),
+                };
+                match &mut new {
+                    Some(n) => {
+                        n.join(&a);
+                    }
+                    None => new = Some(a),
+                }
+            }
+            let Some(mut a) = new else { continue };
+            if !followed {
+                let name = match &place {
+                    Some(p) => (st.shared(p), st.owner(p)),
+                    None => (
+                        Some(Src::Field(slot.clone())),
+                        Some(Src::FieldMem(slot.clone())),
+                    ),
+                };
+                let near = Near {
+                    places: place.into_iter().collect(),
+                    stored: true,
+                    ..Near::default()
+                };
+                if let (Some(s), true) = (name.0, a.val.has_sources()) {
+                    self.publish(at, &s, &a.val, &near);
+                }
+                if let (Some(s), true) = (name.1, a.mem.has_sources()) {
+                    self.publish(at, &s, &a.mem, &near);
+                }
+                continue;
+            }
+            let p = place.expect("a followed object has a place");
+            if !same {
+                self.store(at, &p, a, st);
+                continue;
+            }
+            // The same pointer or number as before, but the memory there may
+            // have changed.
+            a.val = old.val.clone();
+            a.size = old.size.clone();
+            a.origin = old.origin.clone();
+            if let Some(s) = st.owner(&p) {
+                self.publish(at, &s, &a.mem, &Near::default());
+            }
+            for n in before.names.get(key).into_iter().flatten() {
+                if n.is_precise() && (*n == p || !n.is_indirect()) {
+                    st.set(n.clone(), a.clone());
+                }
+            }
+        }
+    }
+
+    /// The same for a copy through pointers: `memcpy(&a, b, sizeof a)`.
+    fn copy_object(&self, at: Point, to: &Expr, from: &Expr, st: &mut State) {
+        let f = at.func;
+        let record = |e: &Expr| {
+            let t = match strip_casts(e) {
+                Expr::Addr { e } => self.program.type_of(f, e)?,
+                e => self.program.type_of(f, e)?.elem.as_deref()?,
+            };
+            t.record.clone().filter(|_| t.kind == TyKind::Record)
+        };
+        let Some(r) = record(to).filter(|r| record(from).as_ref() == Some(r)) else {
+            return;
+        };
+        if let (Some(to), Some(from)) = (self.object(f, to, st), self.object(f, from, st)) {
+            if st.facts.followed(&to) || st.facts.followed(&from) {
+                self.copy_fields(at, &to, &from, &r, st, 0);
+            }
+        }
+    }
+
+    /// `to = from` for whole structures.
+    fn copy_fields(
+        &self,
+        at: Point,
+        to: &Place,
+        from: &Place,
+        record: &str,
+        st: &mut State,
+        depth: u32,
+    ) {
+        let Some(r) = self.program.record(record) else {
+            return;
+        };
+        if r.fields.len() > 24 || depth > 2 {
+            return;
+        }
+        for x in &r.fields {
+            let field = Proj::Field {
+                record: record.into(),
+                name: x.name.as_str().into(),
+            };
+            let (to, from) = (to.clone().then(field.clone()), from.clone().then(field));
+            if let (TyKind::Record, Some(inner)) = (x.ty.kind, &x.ty.record) {
+                self.copy_fields(at, &to, &from, inner, st, depth + 1);
+                continue;
+            }
+            let l = self.look(&from, st);
+            let mut a = l.abs;
+            if a.val.0.is_empty() {
+                a.val = self.read(at, &l.outer);
+            }
+            self.store(at, &to, a, st);
+        }
+    }
+
     /// Whether a number and the content of a buffer were handed out by one
     /// call: the one describes the other.
     fn same_result(&self, number: &Val, buffer: &Near) -> bool {
@@ -1315,7 +1689,7 @@ impl<'a> Taint<'a> {
         let mut all = number
             .sources()
             .map(|(s, b)| match (s, shared.names.get(s)) {
-                (Src::Read(_), Some(v)) => v.sources().all(|(s, _)| same(s)),
+                (Src::Read(_) | Src::Part(..), Some(v)) => v.sources().all(|(s, _)| same(s)),
                 // The length of a string is no answer of the call.
                 _ => !b.measured && same(s),
             });
@@ -1354,16 +1728,14 @@ impl<'a> Taint<'a> {
         at: Point,
         (slot, getter): (u32, bool),
         v: &Val,
-        args: &[Abs],
+        given: &Given,
         confidence: f64,
     ) -> Val {
         let mut out = Val::default();
         let mut inner = Val::default();
-        let arg = |i: &u32| args.get(*i as usize);
         for (s, b) in &v.0 {
             let passed = match s {
-                Src::Param(i) => arg(i).map(|a| &a.val),
-                Src::ParamMem(i) => arg(i).map(|a| &a.mem),
+                s if s.is_own() => given.get(s),
                 Src::Plain => {
                     out.add(Src::Plain, b);
                     continue;
@@ -1376,12 +1748,10 @@ impl<'a> Taint<'a> {
                 _ => {
                     let one = Val::of(s.clone(), b.clone());
                     for (s, b) in self.unfold(&one).0 {
-                        match &s {
-                            Src::Param(i) => inner.join_over(arg(i).map(|a| &a.val), &b),
-                            Src::ParamMem(i) => inner.join_over(arg(i).map(|a| &a.mem), &b),
-                            _ => {
-                                inner.add(s, &b);
-                            }
+                        if s.is_own() {
+                            inner.join_over(given.get(&s), &b);
+                        } else {
+                            inner.add(s, &b);
                         }
                     }
                     continue;
@@ -1415,24 +1785,14 @@ impl<'a> Taint<'a> {
         out
     }
 
-    fn instantiate(&self, at: Point, r: &Abs, getter: bool, args: &[Abs], confidence: f64) -> Abs {
+    fn instantiate(&self, at: Point, r: &Abs, getter: bool, given: &Given, confidence: f64) -> Abs {
         let content = |v: &Val| {
             let mut out = Val::default();
             for (s, b) in self.unfold(v).0 {
-                match &s {
-                    Src::ParamMem(i) => {
-                        if let Some(a) = args.get(*i as usize) {
-                            out.join(&a.mem);
-                        }
-                    }
-                    Src::Param(i) => {
-                        if let Some(a) = args.get(*i as usize) {
-                            out.join(&a.val);
-                        }
-                    }
-                    _ => {
-                        out.add(s, &b);
-                    }
+                if s.is_own() {
+                    given.get(&s).map(|v| out.join(v));
+                } else {
+                    out.add(s, &b);
                 }
             }
             out
@@ -1440,10 +1800,10 @@ impl<'a> Taint<'a> {
         let val = if r.val.0.iter().all(|(s, b)| *s == Src::Plain && b.hi >= INF) {
             Val::of(Src::Call(at, 0), Bounds::unknown())
         } else {
-            self.name_result(at, (0, getter), &r.val, args, confidence)
+            self.name_result(at, (0, getter), &r.val, given, confidence)
         };
         let origin = r.mem.0.keys().find_map(|s| match s {
-            Src::ParamMem(i) => args.get(*i as usize)?.origin.clone(),
+            Src::ParamMem(i) => given.args.get(*i as usize)?.origin.clone(),
             _ => None,
         });
         Abs {
@@ -1452,25 +1812,31 @@ impl<'a> Taint<'a> {
             size: r
                 .size
                 .as_ref()
-                .map(|z| self.name_result(at, (0, true), z, args, confidence)),
+                .map(|z| self.name_result(at, (0, true), z, given, confidence)),
             origin,
             part: None,
         }
     }
 
-    /// Analyses a function for its callers.
-    pub fn summarize(&self, f: FnIdx) -> Summary {
+    /// Analyses a function for its callers. `visit` sees every statement with
+    /// the state before it.
+    pub fn summarize(&self, f: FnIdx, mut visit: impl FnMut(Point, Step, &State)) -> Summary {
         let func = self.program.func(f);
         let flow = Flow::run(self.program, f, self);
         let mut ret: Option<Abs> = None;
+        let mut fields: Option<BTreeMap<(u32, Slot), Abs>> = None;
         flow.replay(self.program, f, self, |at, step, st| {
-            let Step::Term(Term {
-                kind: TermKind::Return { value: Some(e) },
-                ..
-            }) = step
-            else {
-                return;
+            let returned = match &step {
+                Step::Term(Term {
+                    kind: TermKind::Return { value },
+                    ..
+                }) => Some(value),
+                _ => None,
             };
+            visit(at, step, st);
+            let Some(value) = returned else { return };
+            self.join_fields(st, &mut fields);
+            let Some(e) = value else { return };
             let mut a = self.eval_as(at, e, Some(&func.ret), st);
             a.origin = None;
             a.part = None;
@@ -1485,14 +1851,26 @@ impl<'a> Taint<'a> {
                 None => ret = Some(a),
             }
         });
-        let shared = self.shared.borrow();
+        let fields = fields.unwrap_or_default();
         let params = 0..func.params.len() as u32;
+        let outs: Vec<Val> = {
+            let shared = self.shared.borrow();
+            let out = |i| shared.outs.get(&(f, i)).cloned().unwrap_or_default();
+            params.clone().map(out).collect()
+        };
+        let mut needs = BTreeSet::new();
+        for a in ret.iter().chain(fields.values()) {
+            for v in [&a.val, &a.mem].into_iter().chain(&a.size) {
+                self.needs(v, &mut needs);
+            }
+        }
+        outs.iter().for_each(|v| self.needs(v, &mut needs));
+        let shared = self.shared.borrow();
         Summary {
             ret,
-            outs: params
-                .clone()
-                .map(|i| shared.outs.get(&(f, i)).cloned().unwrap_or_default())
-                .collect(),
+            outs,
+            fields,
+            needs,
             writes: params
                 .clone()
                 .map(|i| shared.writes.contains(&(f, i)) || shared.outs.contains_key(&(f, i)))
@@ -1500,6 +1878,135 @@ impl<'a> Taint<'a> {
             vets: params.map(|i| shared.vets.contains(&(f, i))).collect(),
         }
     }
+
+    fn needs(&self, v: &Val, out: &mut BTreeSet<(u32, Slot)>) {
+        for s in self.unfold(v).0.into_keys() {
+            if let Src::ParamField(i, s) | Src::ParamFieldMem(i, s) = s {
+                out.insert((i, s));
+            }
+        }
+    }
+
+    /// Adds what the fields of the parameters' objects hold at one return.
+    fn join_fields(&self, st: &State, all: &mut Option<BTreeMap<(u32, Slot), Abs>>) {
+        let mut now: BTreeMap<(u32, Slot), Abs> = BTreeMap::new();
+        for (name, i) in st.params.iter().zip(0u32..) {
+            if !st.facts.params[i as usize].closed {
+                continue;
+            }
+            let object = Place::var(Root::Param(name.clone())).then(Proj::Deref);
+            if !st.facts.followed(&object) {
+                continue;
+            }
+            for (_, slot, a) in st.fields(&object) {
+                let mut a = Abs::clone(a);
+                a.origin = None;
+                a.part = None;
+                now.insert((i, slot), a);
+            }
+        }
+        let Some(all) = all else {
+            *all = Some(now);
+            return;
+        };
+        let untouched = |(i, s): &(u32, Slot)| Abs {
+            val: Val::of(Src::ParamField(*i, s.clone()), Bounds::unknown()),
+            mem: Val::of(Src::ParamFieldMem(*i, s.clone()), Bounds::unknown()),
+            ..Abs::default()
+        };
+        for (k, a) in all.iter_mut() {
+            a.join(&now.remove(k).unwrap_or_else(|| untouched(k)));
+        }
+        for (k, mut a) in now {
+            a.join(&untouched(&k));
+            all.insert(k, a);
+        }
+    }
+}
+
+/// `n = n * k`: the new value of a variable in terms of what it was computed
+/// from before. `None` if that is not known.
+fn without(src: &Expr, var: &Expr, def: Option<&Expr>) -> Option<Expr> {
+    let mut uses = 0;
+    walk(src, &mut |x| uses += u32::from(x == var));
+    if uses == 0 {
+        return Some(src.clone());
+    }
+    let def = def?;
+    let Expr::Bin { op, l, r } = src else {
+        return None;
+    };
+    (uses == 1 && **l == *var).then(|| Expr::Bin {
+        op: op.clone(),
+        l: def.clone().into(),
+        r: r.clone(),
+    })
+}
+
+/// `k`, if `l - r` is what remains of `l` after whole blocks of `k` were taken
+/// away: `r` is `l / k * k`.
+fn remainder(op: &str, l: &Expr, r: &Expr, st: &State) -> Option<i64> {
+    if op != "-" {
+        return None;
+    }
+    let def = |e: &Expr| -> Expr {
+        let p = Place::of(e);
+        let def = p.and_then(|p| st.defs.get(&p).cloned());
+        def.map_or(strip_casts(e).clone(), |d| strip_casts(&d).clone())
+    };
+    let Expr::Bin {
+        op,
+        l: blocks,
+        r: k,
+    } = def(r)
+    else {
+        return None;
+    };
+    let Expr::Bin {
+        op: inner,
+        l: whole,
+        r: by,
+    } = def(&blocks)
+    else {
+        return None;
+    };
+    let (k, by) = (const_int(&k)?, const_int(&by)?);
+    let same = strip_casts(&whole) == strip_casts(l) && k == by && k > 0;
+    match (op.as_str(), inner.as_str()) {
+        ("*", "/") if same => Some(k),
+        ("<<", ">>") if same && k < 63 => Some(1 << k),
+        _ => None,
+    }
+}
+
+/// The memory a pointer points to, by its names. Whatever else is known about
+/// the content was only copied there.
+fn pointed(mem: &Val) -> Vec<Src> {
+    let same = mem.sources().filter(|(_, b)| b.raw);
+    same.map(|(s, _)| s.clone()).collect()
+}
+
+/// Content that is now somewhere else, too: writing there does not change
+/// where it came from.
+fn copied(content: &Val) -> Val {
+    content.clone().each(|b| b.raw = false)
+}
+
+/// What is known about the arguments' objects before a call.
+#[derive(Default)]
+struct Before {
+    fields: BTreeMap<(u32, Slot), Abs>,
+    /// Where else the same value was held.
+    names: BTreeMap<(u32, Slot), Vec<Place>>,
+    /// Facts that last unless the called functions say otherwise.
+    kept: Vec<(Place, Arc<Abs>)>,
+}
+
+/// A field of the object `p`.
+fn inside(p: &Place, path: &[Proj]) -> Place {
+    let mut p = p.clone();
+    p.path.extend_from_slice(path);
+    p
 }
 
 /// C-like text of an expression, with what a temporary stands for.
@@ -1663,14 +2170,7 @@ pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
             }
             if n.lo < min || n.hi > max {
                 let keep_sign = n.lo >= 0 && !(own.1 > max / 2 && own.0 < 0);
-                (n.lo, n.hi) = (
-                    if keep_sign && !n.wrapped {
-                        0.max(min)
-                    } else {
-                        min
-                    },
-                    max,
-                );
+                (n.lo, n.hi) = (if keep_sign && !n.wrapped { n.lo } else { min }, max);
             }
             out.add(s.clone(), &n);
         }
@@ -1723,6 +2223,7 @@ impl Analysis for Taint<'_> {
             measures: PlaceMap::default(),
             params: params.into(),
             built: self.built.clone(),
+            facts: self.objects.of(f).clone(),
             argv,
         }
     }
@@ -1731,6 +2232,19 @@ impl Analysis for Taint<'_> {
         match &stmt.kind {
             StmtKind::Assign { dst, src } => {
                 let ty = self.program.type_of(at.func, dst);
+                let whole = ty.filter(|t| t.kind == TyKind::Record);
+                if let Some(record) = whole.and_then(|t| t.record.as_ref()) {
+                    if let (Some(to), Some(from)) = (Place::of(dst), Place::of(src)) {
+                        let a = self.eval(at, src, st);
+                        self.store(at, &to, a, st);
+                        let (to, from) = (st.facts.owned(&to), st.facts.owned(&from));
+                        if st.facts.followed(&to) || st.facts.followed(&from) {
+                            self.copy_fields(at, &to, &from, record, st, 0);
+                        }
+                        st.aliases.assign(&to, src);
+                        return;
+                    }
+                }
                 let a = self.eval_as(at, src, ty, st);
                 let Some(p) = Place::of(dst) else {
                     if let Expr::Deref { e } | Expr::Index { base: e, .. } = dst {
@@ -1738,6 +2252,7 @@ impl Analysis for Taint<'_> {
                     }
                     return;
                 };
+                let before = st.defs.get(&p).cloned();
                 let kept = st.shared(&p).and(st.owner(&p));
                 let buffer = self.is_pointer(at.func, src) && self.holds_bytes(at.func, src);
                 self.store(at, &p, a, st);
@@ -1750,8 +2265,8 @@ impl Analysis for Taint<'_> {
                 if let (Some(owner), Some(q), true) = (kept, Place::of(src), buffer) {
                     let mut a = self.eval(at, src, st);
                     let v = Val::of(owner, Bounds::unknown());
-                    for (s, _) in a.mem.sources() {
-                        self.taint_content(at, s, &v);
+                    for s in pointed(&a.mem) {
+                        self.taint_content(at, &s, &v);
                     }
                     a.mem.join(&v);
                     if q.is_precise() {
@@ -1760,11 +2275,11 @@ impl Analysis for Taint<'_> {
                 }
                 let arithmetic = matches!(src, Expr::Bin { op, .. } if Rel::parse(op).is_none())
                     || matches!(src, Expr::Cast { .. });
-                let mut own = false;
-                walk(src, &mut |x| own |= x == dst);
                 let private = matches!(p.root, Root::Local(_) | Root::Temp(_)) && p.path.is_empty();
-                if arithmetic && private && !own {
-                    st.defs.set(p, Arc::new(src.clone()));
+                if arithmetic && private {
+                    if let Some(def) = without(src, dst, before.as_deref()) {
+                        st.defs.set(p, Arc::new(def));
+                    }
                 }
             }
             StmtKind::Call { .. } => self.call(at, stmt, st),

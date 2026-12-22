@@ -212,3 +212,40 @@ int through_a_wrapper_checked(int fd, const char *src) {
     copy_ok(dst, src, h.len);
     return dst[0];
 }
+
+// Windows of a bitmap: the last byte of each is there, as it is not empty.
+struct bitmap {
+    unsigned char *base;
+    unsigned int length;
+};
+
+int receive_bitmap(struct bitmap *b, int fd) {
+    if (recv(fd, b->base, 512, 0) != 512)
+        return -1;
+    b->length = b->base[0] << 8 | b->base[1];
+    return 0;
+}
+
+int windows_checked(const struct bitmap *b) {
+    unsigned int i, n;
+    for (i = 0; i < b->length; i += n) {
+        if (i + 2 > b->length)
+            return -1;
+        n = b->base[i + 1];
+        i += 2;
+        if (n < 1 || n > 32)
+            return -1;
+        if (i + n > b->length)
+            return -1;
+        if (b->base[i + n - 1] == 0)
+            return -1;
+    }
+    return 0;
+}
+
+int empty_window_missed(const struct bitmap *b) {
+    unsigned int n = b->base[1];
+    if (n > 32 || n > b->length)
+        return -1;
+    return b->base[n - 1]; // EXPECT: trust-boundary
+}

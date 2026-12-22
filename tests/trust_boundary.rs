@@ -164,3 +164,25 @@ fn distance_makes_a_finding_less_certain() {
     let across = held_by(&r, "far");
     assert!(across.confidence < far.confidence - 0.1, "{across:?}");
 }
+
+#[test]
+fn a_path_stays_with_the_object_that_holds_the_input() {
+    // `prepare` fills a record of the same type, for sending.
+    let r = scan("embedded.c");
+    let f = held_by(&r, "echo");
+    assert_eq!(f.violator, "receive");
+    assert!(f.path.iter().all(|e| e.func != "prepare"), "{:?}", f.path);
+    // The input is kept in an object of the function itself.
+    let r = scan("objects.c");
+    let f = held_by(&r, "input_region");
+    assert_eq!(f.violator, "input_region");
+    assert!(f.path.iter().all(|e| e.func == "input_region"));
+}
+
+#[test]
+fn a_length_that_never_fits_does_not_need_a_known_source() {
+    let r = scan("never_fits.c");
+    let f = held_by(&r, "to_node");
+    assert!(has_factor(f, "even the smallest value is too large"));
+    assert_eq!(f.classification, Classification::StrongCandidate);
+}
