@@ -5,6 +5,7 @@
   bench/run scan [ID...]      scan prepared releases, no focus, model or hint
   bench/run score [ID...]     print the table; --markdown for docs/benchmarks.md
   --set heldout               use bench/heldout.toml: code nobody tunes on, results kept apart
+  --set heldout2              the same with bench/heldout2.toml, the second such set
   -j N                        releases handled at the same time (default 2)
 
 A flaw counts as found ("yes") when a finding of the expected family names one expected holder
@@ -19,7 +20,7 @@ import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, sub
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "bench/work"
-RESULTS = {"targets": WORK / "results", "heldout": WORK / "results-heldout"}
+RESULTS = {"targets": WORK / "results", "heldout": WORK / "results-heldout", "heldout2": WORK / "results-heldout2"}
 LIMIT = 300  # seconds for one scan: more than that is a defect
 FRACTURE = ROOT / "target/release/fracture"
 SANDBOX = ROOT / "scripts/sandboxed"
@@ -94,19 +95,23 @@ def polkit(tree):
         [{"directory": str(tree), "file": file, "arguments": ["cc", *flags, "-c", file]}]))
 
 
-def make(configure, build, drop=None):
+def make(configure="", build="", drop=()):
     """Recipe for a project that configures here: `configure`, then capture what `build` compiles.
-    `drop`: a directory whose files cannot compile here, left out of the database."""
+    Without `build`, `configure` runs CMake, which writes the database itself.
+    `drop`: files, or directories of files, that cannot compile here, left out of the database."""
     def recipe(tree):
         if configure and sandboxed(tree, "sh", "-c", configure):
             return "configure failed"
+        if not build:
+            return None if (tree / "build/compile_commands.json").exists() else "no database"
         sandboxed(tree, FRACTURE, "capture", "--", "sh", "-c", build)
         database = tree / ".fracture/compile_commands.json"
         if not database.exists():
             return "nothing captured"
         if drop:
             units = json.loads(database.read_text())
-            database.write_text(json.dumps([u for u in units if tree / drop not in (pathlib.Path(u["directory"]) / u["file"]).parents]))
+            path = lambda u: pathlib.Path(u["directory"]) / u["file"]
+            database.write_text(json.dumps([u for u in units if not any(path(u).is_relative_to(tree / d) for d in drop)]))
     return recipe
 
 
@@ -128,7 +133,7 @@ GNUTLS = (f'mkdir -p bench-shims && cp -R {ROOT}/bench/shims/nettle bench-shims/
 RECIPES = {
     "openssh": openssh, "openssl": openssl, "libssh": libssh, "bind": bind, "polkit": polkit, "sendmail": sendmail,
     "xz": make(f"./configure {PREFIX} --disable-shared --disable-nls --disable-doc", "make -k -j2"),
-    "gnutls": make(GNUTLS, "make -k -j2 -C gl; make -k -j2 -C lib", drop="lib/nettle"),
+    "gnutls": make(GNUTLS, "make -k -j2 -C gl; make -k -j2 -C lib", drop=["lib/nettle"]),
     "dnsmasq": make(None, "make -k -j2"),
     "nginx": make(f"./configure {PREFIX} --without-http_rewrite_module --with-cc-opt=-Wno-error", "make -k -j2"),
     "curl": make(f"./configure {PREFIX} --with-ssl=/opt/homebrew/opt/openssl@3 --disable-shared --disable-ldap", "make -k -j2 -C lib"),
@@ -138,10 +143,13 @@ RECIPES = {
 def releases(target):
     for side in ("vulnerable", "fixed"):
         archive = target[side]["url"].rsplit("/", 1)[1]
-        yield side, archive, archive.split(".tar")[0], target[side]
+        yield side, archive, archive.split(".tar")[0], {**target[side], "build": target.get("build")}
 
 
-def recipe(name):
+def recipe(name, pin):
+    """A target may carry its own recipe, so that this file does not tell what a held-out set contains."""
+    if pin["build"]:
+        return make(**pin["build"])
     return RECIPES.get(re.split("[-.]", name)[0])
 
 
@@ -149,7 +157,7 @@ def prepare(archive, name, pin):
     tree = WORK / "build" / name
     if (tree / ".bench-ready").exists():
         return f"{name}: ready"
-    if not recipe(name):
+    if not recipe(name, pin):
         return f"{name}: no build recipe yet"
     file = WORK / "downloads" / archive
     if not file.exists():
@@ -166,7 +174,7 @@ def prepare(archive, name, pin):
     tree.rmdir()
     (tree.parent / f".{name}" / top).rename(tree)
     shutil.rmtree(tree.parent / f".{name}")
-    problem = recipe(name)(tree)
+    problem = recipe(name, pin)(tree)
     if problem:
         return f"{name}: {problem}, see {tree}/bench-build.log"
     (tree / ".bench-ready").touch()

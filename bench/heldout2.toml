@@ -1,0 +1,245 @@
+# Scoring data for bench/run --set heldout2 only. The engine must never read this file.
+# Fields as in targets.toml.
+
+[[target]]
+id = "pure-ftpd-aliases"
+cve = "CVE-2020-9274"
+family = "object-state"
+fit = "good"
+
+[target.vulnerable]
+version = "1.0.49"
+url = "https://download.pureftpd.org/pub/pure-ftpd/releases/obsolete/pure-ftpd-1.0.49.tar.gz"
+sha256 = "767bf458c70b24f80c0bb7a1bbc89823399e75a0a7da141d30051a2b8cc892a5"
+
+[target.fixed]
+version = "1.0.50"
+url = "https://download.pureftpd.org/pub/pure-ftpd/releases/obsolete/pure-ftpd-1.0.50.tar.gz"
+sha256 = "abe2f94eb40b330d4dc22b159991f44e5e515212f8e887049dccdef266d0ea23"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --with-everything --without-pam --with-tls=no'''
+build = '''make -k -j2'''
+
+[target.expected]
+# The list walkers follow `next`, which the loader leaves unset in every node but the first.
+holder = [
+  { function = "lookup_alias", file = "src/diraliases.c", line = 122 },
+  { function = "print_aliases", file = "src/diraliases.c", line = 139 },
+]
+provider = [
+  { function = "init_aliases", file = "src/diraliases.c", line = 57 },
+]
+
+[[target]]
+id = "libxslt-number-token"
+cve = "CVE-2019-13117"
+family = "object-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "1.1.33"
+url = "https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.33.tar.xz"
+sha256 = "3944d3a74b4ca6b40f59967e2a587abc6994f6935d697d9fa1b8edd722513e90"
+
+[target.fixed]
+version = "1.1.34"
+url = "https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.34.tar.xz"
+sha256 = "28c47db33ab4daefa6232f31ccb3c65260c825151ec86ec461355247f3f56824"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --without-python --without-crypto'''
+build = '''make -k -j2 -C libxslt; make -k -j2 -C libexslt; make -k -j2 -C xsltproc'''
+
+[target.expected]
+# One branch of the tokenizer fills in the width of a token and not the token itself.
+holder = [
+  { function = "xsltNumberFormatInsertNumbers", file = "libxslt/numbers.c", line = 433 },
+]
+provider = [
+  { function = "xsltNumberFormatTokenize", file = "libxslt/numbers.c", line = 327 },
+]
+
+[[target]]
+id = "pjsip-tls-race"
+cve = "CVE-2021-32686"
+family = "shared-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "2.11"
+url = "https://github.com/pjsip/pjproject/archive/refs/tags/2.11/pjproject-2.11.tar.gz"
+sha256 = "c89b155a38daef6e92c8e1ae5c6895357fe5c5406dfdee2f3717962e21565f1c"
+
+[target.fixed]
+version = "2.11.1"
+url = "https://github.com/pjsip/pjproject/archive/refs/tags/2.11.1/pjproject-2.11.1.tar.gz"
+sha256 = "45f6604372df3f49293749cd7c0b42cb21c4fb666c66f8ed9765de004d1eae38"
+
+[target.build]
+configure = '''touch pjlib/include/pj/config_site.h && ./configure --prefix="$PWD/.sandbox/prefix" --with-ssl=/opt/homebrew/opt/openssl@3 --disable-video --disable-sound'''
+build = '''for d in pjlib pjlib-util pjnath pjsip; do make -C $d/build depend; done; for d in pjlib pjlib-util pjnath; do make -k -j2 -C $d/build $d; done; make -k -j2 -C pjsip/build pjsip pjsip-simple pjsip-ua'''
+
+[target.expected]
+# Holders use the accepted socket and its listener without the group lock. Providers tear them down. No access holds the right lock.
+holder = [
+  { function = "on_handshake_complete", file = "pjlib/src/pj/ssl_sock_imp_common.c", line = 243 },
+  { function = "ssock_on_accept_complete", file = "pjlib/src/pj/ssl_sock_imp_common.c", line = 898 },
+  { function = "on_accept_complete2", file = "pjsip/src/pjsip/sip_transport_tls.c", line = 1317 },
+]
+provider = [
+  { function = "ssl_on_destroy", file = "pjlib/src/pj/ssl_sock_imp_common.c", line = 640 },
+  { function = "ssl_reset_sock_state", file = "pjlib/src/pj/ssl_sock_ossl.c", line = 1474 },
+  { function = "lis_on_destroy", file = "pjsip/src/pjsip/sip_transport_tls.c", line = 673 },
+]
+
+[[target]]
+id = "miniupnpd-event-length"
+cve = "CVE-2019-12107"
+family = "return-domain"
+fit = "partial"
+
+[target.vulnerable]
+version = "2.1.20180706"
+url = "http://miniupnp.free.fr/files/miniupnpd-2.1.20180706.tar.gz"
+sha256 = "fc2d2fd044d8c3f8d02b63d70489bb35ece836a4fc1b6386865ac8fbe8d8b006"
+
+[target.fixed]
+version = "2.1.20190210"
+url = "http://miniupnp.free.fr/files/miniupnpd-2.1.20190210.tar.gz"
+sha256 = "1aaecd25cf152d99557dfe80c7508af9cb06e97ecad4786ce5dafb4c958d196b"
+
+[target.build]
+build = '''make -f Makefile.macosx config.h; make -k -j2 -f Makefile.macosx miniupnpd'''
+drop = ["pf/obsdrdr.c", "minissdp.c"]  # needs a header Apple does not ship; does not compile on macOS
+
+[target.expected]
+# The provider is in the C library. upnp_event_send uses the length later; it is left out because its own test of send() is unrelated.
+holder = [
+  { function = "upnp_event_prepare", file = "upnpevents.c", line = 394 },
+]
+provider = [
+  { function = "snprintf" },
+]
+
+[[target]]
+id = "inetutils-setuid"
+cve = "CVE-2023-40303"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "2.4"
+url = "https://ftp.gnu.org/gnu/inetutils/inetutils-2.4.tar.gz"
+sha256 = "76aee0c2f0954728600d510955d697a4ec29324318e784848db606ee3c09e365"
+
+[target.fixed]
+version = "2.5"
+url = "https://ftp.gnu.org/gnu/inetutils/inetutils-2.5.tar.gz"
+sha256 = "fa043bbbc426eae1869070d2b6e29a98069615ac00681cdb92e20911d9292260"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-dependency-tracking'''
+build = '''make -k -j2'''
+
+[target.expected]
+# The providers are system calls. main (rcp, rlogin, rsh) and doit (rshd, uucpd) have the flaw too, and are left out: other results are tested there.
+holder = [
+  { function = "toremote", file = "src/rcp.c", line = 404 },
+  { function = "tolocal", file = "src/rcp.c", line = 567 },
+  { function = "susystem", file = "src/rcp.c", line = 1431 },
+  { function = "end_login", file = "ftpd/ftpd.c", line = 860 },
+  { function = "getdatasock", file = "ftpd/ftpd.c", line = 1148 },
+  { function = "passive", file = "ftpd/ftpd.c", line = 1955 },
+]
+provider = [
+  { function = "setuid" },
+  { function = "seteuid" },
+]
+
+[[target]]
+id = "jasper-dump"
+cve = "CVE-2025-8837"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "4.2.7"
+url = "https://github.com/jasper-software/jasper/releases/download/version-4.2.7/jasper-4.2.7.tar.gz"
+sha256 = "e133ff3e3260069f2f77b65237c1bef680c20ebaf817d0e15106bffd8e6dea53"
+
+[target.fixed]
+version = "4.2.8"
+url = "https://github.com/jasper-software/jasper/releases/download/version-4.2.8/jasper-4.2.8.tar.gz"
+sha256 = "98058a94fbff57ec6e31dcaec37290589de0ba6f47c966f92654681a56c71fae"
+
+[target.build]
+configure = '''rm build/build && cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX="$PWD/.sandbox/prefix" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DJAS_ENABLE_SHARED=OFF -DJAS_ENABLE_DOC=OFF -DJAS_ENABLE_LATEX=OFF -DJAS_ENABLE_OPENGL=OFF -DALLOW_IN_SOURCE_BUILD=ON'''
+
+[target.expected]
+holder = [
+  { function = "jpc_dec_dump", file = "src/libjasper/jpc/jpc_dec.c", line = 2284 },
+]
+provider = [
+  { function = "jpc_dec_tilefini", file = "src/libjasper/jpc/jpc_dec.c", line = 1059 },
+]
+
+[[target]]
+id = "blosc2-zfp-schunk"
+cve = "CVE-2023-37185"
+family = "nullness"
+fit = "good"
+
+[target.vulnerable]
+version = "2.9.2"
+url = "https://github.com/Blosc/c-blosc2/archive/refs/tags/v2.9.2/c-blosc2-2.9.2.tar.gz"
+sha256 = "5d1b7269f2f9e4ed521a980bdb7e3895e77358723af06b7d269f65686efe9732"
+
+[target.fixed]
+version = "2.9.3"
+url = "https://github.com/Blosc/c-blosc2/archive/refs/tags/v2.9.3/c-blosc2-2.9.3.tar.gz"
+sha256 = "1f36b7d79d973505582b9a804803b640dcc0425af3d5e676070847ac4eb38176"
+
+[target.build]
+configure = '''cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX="$PWD/.sandbox/prefix" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTS=OFF -DBUILD_FUZZERS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_SHARED=OFF'''
+
+[target.expected]
+# Five sibling codec functions had the same missing check. They are other CVEs or none, and do not count.
+holder = [
+  { function = "zfp_prec_decompress", file = "plugins/codecs/zfp/blosc2-zfp.c", line = 379 },
+]
+provider = [
+  { function = "blosc2_ctx_get_dparams", file = "blosc/blosc2.c", line = 4172 },
+  { function = "blosc_d", file = "blosc/blosc2.c", line = 1547 },
+  { function = "blosc2_create_dctx", file = "blosc/blosc2.c", line = 4064 },
+]
+
+[[target]]
+id = "raylib-font-advance"
+cve = "CVE-2025-15534"
+family = "trust-boundary"
+fit = "good"
+
+[target.vulnerable]
+version = "5.5"
+url = "https://github.com/raysan5/raylib/archive/refs/tags/5.5/raylib-5.5.tar.gz"
+sha256 = "aea98ecf5bc5c5e0b789a76de0083a21a70457050ea4cc2aec7566935f5e258e"
+
+[target.fixed]
+version = "6.0"
+url = "https://github.com/raysan5/raylib/archive/refs/tags/6.0/raylib-6.0.tar.gz"
+sha256 = "2b3ee1e2120c7a0796b33062c7e9a694dd8a8caa56a96319ac8c8ecf54a90d0b"
+
+[target.build]
+build = '''make -k -j2 -C src PLATFORM=PLATFORM_DESKTOP'''
+drop = ["src/rglfw.c"]  # compiled as Objective-C
+
+[target.expected]
+# The provider reads the glyph advance from the font file.
+holder = [
+  { function = "LoadFontData", file = "src/rtext.c", line = 598 },
+]
+provider = [
+  { function = "stbtt_GetCodepointHMetrics", file = "src/external/stb_truetype.h", line = 2629 },
+  { function = "stbtt_GetGlyphHMetrics", file = "src/external/stb_truetype.h", line = 2305 },
+]
