@@ -74,7 +74,7 @@ static void free_all(struct addr *a)
 {
     struct addr *next;
     for (; a != NULL; a = next) {
-        next = a->next; // EXPECT: lifetime
+        next = a->next;
         free(a);
     }
 }
@@ -143,7 +143,7 @@ int listen_on_badly(struct transport *t, const char *host, int family)
         notify(t, "failed");
         return 0;
     }
-    for (a = all; a; a = a->next)
+    for (a = all; a; a = a->next) // EXPECT: lifetime
         s.sent += a->family;
     free_all(all);
     show(&s);

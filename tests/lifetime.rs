@@ -163,3 +163,16 @@ fn the_path_joins_the_free_and_the_use_across_files() {
         ("key_free", Status::Mismatched)
     );
 }
+
+#[test]
+fn going_on_after_a_failure_that_freed_is_strong() {
+    let r = scan("freed_on_failure.c");
+    for caller in [
+        "request_goes_on",
+        "send_lines_anyway",
+        "open_store_and_clean_up",
+    ] {
+        let f = by(&r, caller);
+        assert!(f.confidence >= 0.7, "{caller}: {}", f.confidence);
+    }
+}

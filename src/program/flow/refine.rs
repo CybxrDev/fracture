@@ -8,10 +8,12 @@
 
 use super::*;
 
-/// Times a loop is followed before the states of the first run are taken.
+/// Times a loop is followed exactly.
 const ROUNDS: u32 = 4;
+/// Times more with widening, but only where the loop starts.
+const WIDER: u32 = 6;
 /// Visits per block on average, after which the first run has to do.
-const VISITS: usize = 12;
+const VISITS: usize = 25;
 
 struct Refiner<'a, A: Analysis> {
     program: &'a Program,
@@ -97,6 +99,20 @@ fn loops(func: &Function, blocks: &[u32], order: &[u32]) -> HashMap<u32, Vec<u32
     out
 }
 
+/// All of these states in one.
+fn joined<'s, S: Domain + 's>(all: impl Iterator<Item = &'s S>) -> Option<S> {
+    let mut out: Option<S> = None;
+    for state in all {
+        match &mut out {
+            Some(out) => {
+                out.join(state);
+            }
+            None => out = Some(state.clone()),
+        }
+    }
+    out
+}
+
 impl<A: Analysis> Refiner<'_, A> {
     /// Follows blocks, which are in order, and the loops among them.
     fn follow(&mut self, blocks: &[u32]) {
@@ -120,23 +136,42 @@ impl<A: Analysis> Refiner<'_, A> {
 
     fn follow_loop(&mut self, head: u32, body: &[u32]) {
         self.forget_rounds(head);
-        let mut start = self.entering(head);
-        for _ in 0..ROUNDS {
+        let outside = self.entering(head);
+        let mut start = outside.clone();
+        // What came back, once it is widened. What enters the loop is kept out
+        // of that: it is all there is to know about the first round.
+        let mut wide: Option<A::State> = None;
+        for round in 0..ROUNDS + WIDER {
             if self.visits > VISITS * self.order.len() {
                 break;
             }
             self.visit(head, start.clone());
             self.follow(body);
-            let settled = match (&mut start, self.entering(head)) {
-                (Some(start), Some(back)) => !start.join(&back),
-                (_, back) => back.is_none(),
+            let settled = if round < ROUNDS {
+                match (&mut start, self.entering(head)) {
+                    (Some(start), Some(back)) => !start.join(&back),
+                    (_, back) => back.is_none(),
+                }
+            } else {
+                let same = match (&mut wide, self.coming_back(head)) {
+                    (Some(wide), Some(back)) => !wide.widen(&back),
+                    (_, None) => true,
+                    (wide, back) => {
+                        *wide = back;
+                        false
+                    }
+                };
+                if !same {
+                    start = joined(outside.iter().chain(&wide));
+                }
+                same
             };
             if settled {
                 return;
             }
         }
-        // What the first run says comes back covers all rounds.
         self.forget_rounds(head);
+        // What the first run says comes back covers all rounds.
         for &b in body.iter().chain([&head]) {
             let start = self.first.at_entry[b as usize].clone();
             let back = self.leaving(b, start).into_iter();
@@ -161,16 +196,19 @@ impl<A: Analysis> Refiner<'_, A> {
     /// All that reaches a block, as far as it was followed.
     fn entering(&self, b: u32) -> Option<A::State> {
         let is_entry = b == self.program.func(self.f).entry;
-        let mut all = is_entry.then(|| self.analysis.entry(self.f));
-        for (_, state) in &self.given[b as usize] {
-            match &mut all {
-                Some(all) => {
-                    all.join(state);
-                }
-                None => all = Some(state.clone()),
-            }
-        }
-        all
+        let first = is_entry.then(|| self.analysis.entry(self.f));
+        joined(
+            first
+                .iter()
+                .chain(self.given[b as usize].iter().map(|x| &x.1)),
+        )
+    }
+
+    /// What a loop brought back to its first block.
+    fn coming_back(&self, head: u32) -> Option<A::State> {
+        let inside = |b: u32| self.order[b as usize] >= self.order[head as usize];
+        let given = self.given[head as usize].iter();
+        joined(given.filter(|(from, _)| inside(*from)).map(|x| &x.1))
     }
 
     /// The states at the ends of a block, by where they go.
@@ -294,6 +332,18 @@ mod tests {
             if_(local("c"), body, vec![]),
         ]);
         assert_eq!(after, seen(&[0, 1, 5, 6, 8]));
+    }
+
+    #[test]
+    fn long_loops_are_only_widened_where_they_start() {
+        // The first run also widens after the `if`, inside the loop.
+        let reset = if_(local("d"), vec![set(param("x"), int(30))], vec![]);
+        let (before, after) = at_end(vec![while_(
+            local("c"),
+            vec![call(None, "next", vec![]), reset, set(param("x"), int(7))],
+        )]);
+        assert_eq!(after, seen(&[0, 7]));
+        assert!(before.0.is_superset(&after.0));
     }
 
     #[test]

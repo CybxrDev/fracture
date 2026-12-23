@@ -20,7 +20,12 @@ use std::rc::Rc;
 /// Ways through a function kept apart at one point, and the number of known
 /// places above which there are fewer.
 pub const MAX_PATHS: usize = 6;
-const MANY_PLACES: usize = 160;
+pub const MANY_PLACES: usize = 160;
+/// Ways kept apart however many places are known, if a variable tells which of
+/// them freed or gave away something.
+pub const TOLD_PATHS: usize = 3;
+/// Ways kept apart in loops that do not settle, on the same condition.
+const WIDE_PATHS: usize = 2;
 /// Different values kept for one place.
 const MAX_VALUES: usize = 5;
 /// Pointers followed from a variable before values become unknown.
@@ -38,6 +43,8 @@ pub enum Sym {
     Addr(Spot),
     /// Unknown, but not zero.
     NonZero,
+    /// Unknown, but less than zero, as many error codes are.
+    Negative,
     Other,
 }
 
@@ -202,7 +209,8 @@ pub struct Path {
     pub wiped: Table<Spot, ()>,
 }
 
-/// What it costs to forget which way gave something new to the caller.
+/// What it costs to forget which way gave something new to the caller, or freed
+/// what another kept.
 const GIVEN: usize = 8;
 
 /// Two places and a block.
@@ -240,15 +248,49 @@ fn tidy(vals: &mut Vec<Val>) {
     tidy_with(vals, |v| matches!(v.sym, Sym::Int(i) if i != 0));
 }
 
+/// What a place holds after some rounds of a loop, and one more. Names it had
+/// before are kept, and once it may hold anything, only freed ones are added:
+/// otherwise new names could push out old ones for ever.
+fn grown(old: &Vals, new: &Vals) -> Vals {
+    let other = Val::live(Sym::Other);
+    let lost = old.iter().any(|v| !new.contains(v));
+    if !lost && !old.contains(&other) {
+        return *new;
+    }
+    let mut all = old.to_vec();
+    if all.len() == MAX_VALUES && !old.contains(&other) {
+        let far = |v: &Val| (v.dead.is_none(), v.block().map_or(0, |b| b.len()));
+        all.sort_by_key(far);
+        all.pop();
+    }
+    if !old.contains(&other) {
+        all.push(other);
+    }
+    for v in new.iter().filter(|v| v.dead.is_some() && !old.contains(v)) {
+        if all.len() < MAX_VALUES {
+            all.push(*v);
+        }
+    }
+    all.sort_unstable();
+    all.into()
+}
+
 /// Sorts values and limits their number. `nonzero` tells which cannot be zero.
 fn tidy_with(vals: &mut Vec<Val>, nonzero: impl Fn(&Val) -> bool) {
     vals.sort_unstable();
     vals.dedup();
     if vals.len() > MAX_VALUES {
-        let nonzero = |v: &Val| v.sym == Sym::NonZero || v.dead.is_some() || nonzero(v);
-        let rest = match vals.iter().all(nonzero) {
-            true => Sym::NonZero,
-            false => Sym::Other,
+        let negative = |v: &Val| match v.sym {
+            Sym::Int(i) => i < 0,
+            sym => sym == Sym::Negative,
+        };
+        let nonzero = |v: &Val| {
+            matches!(v.sym, Sym::NonZero | Sym::Negative) || v.dead.is_some() || nonzero(v)
+        };
+        let rest = match () {
+            _ if vals.iter().all(negative) => Sym::Negative,
+            _ if vals.iter().all(nonzero) => Sym::NonZero,
+            _ => Sym::Other,
         };
         let mut kept: Vec<Val> = vals.iter().filter(|v| v.dead.is_some()).cloned().collect();
         kept.truncate(MAX_VALUES - 1);
@@ -365,6 +407,7 @@ impl Path {
                 .get(*p)
                 .map_or_else(Ranges::all, |r| (**r).clone()),
             Sym::Addr(_) | Sym::NonZero => Ranges::single(0).complement(),
+            Sym::Negative => Ranges::new([(i64::MIN, -1)]),
             Sym::Other => Ranges::all(),
         }
     }
@@ -385,7 +428,7 @@ impl Path {
                     true => (r.as_slice() == [(0, 0)]).then_some(true),
                 }
             }
-            Sym::Addr(_) | Sym::NonZero => Some(false),
+            Sym::Addr(_) | Sym::NonZero | Sym::Negative => Some(false),
             Sym::Other => None,
         }
     }
@@ -646,12 +689,24 @@ impl Path {
     }
 
     /// A variable holds a copy of a pointer on one path, and a new object on
-    /// the other: freeing it means different things.
-    fn copies_differ((k, a, b): &Differ) -> bool {
+    /// the other: freeing it means different things. So it does if the copy is
+    /// of a new object, and the other path does not know which one it is.
+    fn copies_differ(&self, other: &Path, (k, a, b): &Differ) -> bool {
         let new = |v: &Val| matches!(&v.sym, Sym::At(p) if p.is_var() && p.is_made());
         let old = |v: &Val| v.block().is_some_and(|b| from_caller(b) || !b.is_var());
+        let copy = |p: &Path, v: &Val| {
+            let mut places = p.env.iter();
+            new(v) && places.any(|(q, vals)| q != *k && vals.contains(v))
+        };
+        let unclear = |all: &[Val]| match all {
+            [v] => v.sym == Sym::Other,
+            _ => !all.iter().any(Val::is_int),
+        };
         match (a.as_deref(), b.as_deref()) {
-            (Some([a]), Some([b])) if k.is_var() => new(a) && old(b) || old(a) && new(b),
+            _ if !k.is_var() => false,
+            (Some([a]), Some([b])) if new(a) && old(b) || old(a) && new(b) => true,
+            (Some([a]), Some(all)) if unclear(all) => copy(self, a),
+            (Some(all), Some([b])) if unclear(all) => copy(other, b),
             _ => false,
         }
     }
@@ -671,7 +726,7 @@ impl Path {
             match all.any(|(_, b)| new(b)) {
                 true if outlives(*k) && !counts(self, mine) && !counts(other, theirs) => GIVEN,
                 // Or freed there and kept here.
-                _ if dead(mine) != dead(theirs) => 2,
+                _ if dead(mine) != dead(theirs) => GIVEN,
                 moved => usize::from(moved),
             }
         };
@@ -691,6 +746,11 @@ impl Path {
                 k.is_var() && !theirs.is_empty() && mine.iter().all(differs)
             });
         weight * usize::from(tells)
+    }
+
+    /// Whether merging the two would lose which way freed or gave something.
+    fn tells(&self, other: &Path) -> bool {
+        self.told_apart(other, &self.differ(other)) >= GIVEN
     }
 
     /// Whether a value here cannot be the number that `b` is on the other way.
@@ -723,7 +783,7 @@ impl Path {
         for d @ (_, a, b) in &differ {
             sum += usize::from(Path::dead_beyond(*a, other, *b))
                 + usize::from(Path::dead_beyond(*b, self, *a))
-                + usize::from(Path::copies_differ(d));
+                + usize::from(self.copies_differ(other, d));
         }
         if sum >= limit {
             return None;
@@ -999,6 +1059,7 @@ impl State {
     /// with the most similar if there are too many. Returns whether anything
     /// changed.
     pub fn add(&mut self, p: Path, max: usize) -> bool {
+        let told = max.min(TOLD_PATHS);
         let max = max.min(MANY_PLACES / p.env.len().max(1)).max(1);
         if self.paths.contains(&p) {
             return false;
@@ -1017,7 +1078,10 @@ impl State {
         };
         match near(&p, &self.paths, usize::MAX) {
             Some((0, i)) => return self.paths[i].merge(&p),
-            Some((d, i)) if self.paths.len() >= max => {
+            Some((d, i))
+                if self.paths.len() >= max
+                    && (d < GIVEN || self.paths.len() >= told || !self.paths[i].tells(&p)) =>
+            {
                 // Two of the others may be more alike.
                 let pairs = (1..self.paths.len()).filter_map(|j| {
                     near(&self.paths[j], &self.paths[..j], d).map(|(d, i)| (d, i, j))
@@ -1059,17 +1123,33 @@ impl Domain for State {
         changed
     }
 
-    /// Loops that keep finding new combinations get a single path.
+    /// Loops that keep finding new combinations get few ways, which only grow.
     fn widen(&mut self, other: &Self) -> bool {
-        let all = std::mem::take(&mut self.paths);
-        let mut changed = all.len() > 1;
-        for p in all {
-            self.add(p, 1);
+        let before = self.paths.clone();
+        for p in std::mem::take(&mut self.paths) {
+            self.add(p, WIDE_PATHS);
         }
+        let start = self.paths.clone();
         for p in &other.paths {
-            changed |= self.add(p.clone(), 1);
+            let near = self.paths.iter().enumerate();
+            let near = near.filter_map(|(i, q)| Some((q.distance(p, usize::MAX)?, i)));
+            match near.min() {
+                Some((d, i))
+                    if d < GIVEN || self.paths.len() >= WIDE_PATHS || !self.paths[i].tells(p) =>
+                {
+                    self.paths[i].merge(p);
+                }
+                _ => self.paths.push(p.clone()),
+            }
         }
-        changed
+        for (old, new) in start.iter().zip(&mut self.paths) {
+            for (k, vals) in new.env.iter_mut() {
+                if let Some(old) = old.env.get(k) {
+                    *vals = grown(old, vals);
+                }
+            }
+        }
+        self.paths != before
     }
 
     fn forget(&mut self, var: &Place) {

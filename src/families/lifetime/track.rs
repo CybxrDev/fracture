@@ -374,6 +374,23 @@ impl<'a, 's> Tracker<'a, 's> {
         *known.1.entry(p).or_insert_with(|| self.find_type(f, p))
     }
 
+    /// Whether a place follows a structure as if it were a pointer. That is a
+    /// callee which casts its `void *` to a type the caller did not pass.
+    fn is_nonsense(&self, f: FnIdx, p: Spot) -> bool {
+        let mut at = Some(p);
+        while let Some(q) = at {
+            let from = q.parent();
+            if matches!(q.last(), Some(Proj::Deref)) {
+                let ty = from.and_then(|x| self.type_of(f, x));
+                if ty.is_some_and(|t| t.kind == TyKind::Record) {
+                    return true;
+                }
+            }
+            at = from;
+        }
+        false
+    }
+
     fn find_type(&self, f: FnIdx, p: Spot) -> Option<&'a Ty> {
         let func = self.program.func(f);
         let p = p.place();
@@ -421,6 +438,9 @@ impl<'a, 's> Tracker<'a, 's> {
     fn other_names(&self, f: FnIdx, p: &mut Path, written: &[Spot]) {
         let (mut fields, mut types) = (BTreeSet::new(), vec![]);
         for l in written {
+            if self.is_nonsense(f, *l) {
+                continue;
+            }
             let derefs = l.derefs();
             match l.last() {
                 // `*link = next` may be any pointer of that type.
@@ -489,7 +509,7 @@ impl<'a, 's> Tracker<'a, 's> {
             let stale = match &v.sym {
                 Sym::At(q) | Sym::Addr(q) => q.made_by() == Some((at.block, at.stmt)),
                 Sym::Other => true,
-                Sym::Int(_) | Sym::NonZero => false,
+                Sym::Int(_) | Sym::NonZero | Sym::Negative => false,
             };
             if stale {
                 v.sym = match v.dead {
@@ -544,12 +564,16 @@ impl<'a, 's> Tracker<'a, 's> {
             after.push(known.unwrap_or_else(|| self.call(at, stmt, p.clone())));
         }
         st.paths = after.iter().flatten().map(|x| x.1.clone()).collect();
-        if before.len() > 1 && st.is_crowded() {
+        let tested = as_call(stmt).is_some_and(|c| c.dst.is_some());
+        if tested && before.len() > 1 && st.is_crowded() {
             // What comes next may test how the call ended. How it got here is
             // older news.
             st.paths = same_ends(after.iter().flatten().cloned().collect());
         }
-        st.shrink();
+        // All ways a tested call ended are kept, even if they are large.
+        if !tested || st.paths.len() > MAX_PATHS {
+            st.shrink();
+        }
         let seen = Seen {
             before,
             after,
@@ -1233,7 +1257,7 @@ impl<'a, 's> Tracker<'a, 's> {
                 let named = |v: &Val| match v.sym {
                     Sym::At(q) | Sym::Addr(q) => from_caller(q),
                     Sym::Int(_) => true,
-                    Sym::NonZero | Sym::Other => false,
+                    Sym::NonZero | Sym::Negative | Sym::Other => false,
                 };
                 let all = *vals;
                 let renamed = |v: &Val| {
@@ -1337,7 +1361,7 @@ impl<'a, 's> Tracker<'a, 's> {
             Rel::Ne => false,
             _ => return true,
         };
-        let known = |v: &Val| !matches!(v.sym, Sym::Other | Sym::NonZero);
+        let known = |v: &Val| !matches!(v.sym, Sym::Other | Sym::NonZero | Sym::Negative);
         if !l.iter().chain(&r).all(known) {
             return true;
         }
@@ -1410,9 +1434,16 @@ fn need<'a>(all: &mut Vec<(What<'a>, ByPath)>, what: What<'a>, path: usize, vals
 fn same_ends(after: Vec<(End, Path)>) -> Vec<Path> {
     let mut ends: BTreeMap<End, State> = BTreeMap::new();
     let number = after.iter().map(|x| x.0).collect::<BTreeSet<_>>().len();
+    let places = after
+        .iter()
+        .map(|x| x.1.env.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let all = MAX_PATHS.min((MANY_PLACES / places).max(TOLD_PATHS));
     for (end, p) in after {
         let same = ends.entry(end).or_default();
-        same.add(p, (MAX_PATHS / number).max(1));
+        same.add(p, (all / number).max(1));
     }
     ends.into_values().flat_map(|x| x.paths).collect()
 }
@@ -1449,17 +1480,15 @@ fn compare<'a>(what: What<'a>, by_path: &ByPath, st: &State) -> Vec<Event<'a>> {
         let live = |v: &&Val| v.dead.is_none() && !p.is_null(v);
         // The same pointer, not freed on some of the paths merged here, is not
         // another source. Two that are not known are not the same.
-        let known = |v: &Val| !matches!(v.sym, Sym::Other | Sym::NonZero);
+        let known = |v: &Val| !matches!(v.sym, Sym::Other | Sym::NonZero | Sym::Negative);
         let same = |v: &Val, d: &Val| d.dead.is_some() && d.sym == v.sym;
         let freed = |v: &Val| known(v) && vals.iter().any(|d| same(v, d));
         let spared = vals.iter().filter(live).any(freed);
         let live = vals.iter().filter(live).any(|v| !freed(v));
-        let mut any = false;
         for d in vals.iter().filter_map(|v| v.dead.as_ref()) {
-            any = true;
             *deads.entry(*d).or_insert(true) &= live;
         }
-        alive |= live && !any || spared;
+        alive |= live || spared;
     }
     if deads.is_empty() {
         let What::Follows(expr) = what else {
@@ -1721,8 +1750,11 @@ impl Analysis for Tracker<'_, '_> {
                         ..
                     }]
                 );
+                let below = allowed.as_slice().iter().all(|(_, hi)| *hi < 0);
                 for v in left.iter_mut().filter(|v| !lone && !v.is_int()) {
-                    v.sym = Sym::NonZero;
+                    if v.sym != Sym::Negative {
+                        v.sym = if below { Sym::Negative } else { Sym::NonZero };
+                    }
                 }
                 left.sort_unstable();
                 left.dedup();

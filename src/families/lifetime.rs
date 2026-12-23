@@ -137,8 +137,9 @@ struct Matcher<'a, 'b> {
     followed: BTreeSet<String>,
     /// By the place in the code that makes them.
     assumptions: HashMap<(Point, String), String>,
-    /// The first strong use of what each call freed.
-    uses: BTreeMap<Point, UseCase<'a>>,
+    /// The first strong use of what each call freed. Globals are kept apart
+    /// (true), so that they do not hide what the caller itself holds.
+    uses: BTreeMap<(Point, bool), UseCase<'a>>,
     /// By the point that freed it.
     left: BTreeMap<(Point, String), Leftover>,
     /// Satisfied assumptions recorded: (use, call that spared the object).
@@ -466,12 +467,11 @@ impl<'a> Matcher<'a, '_> {
             };
             (u.confidence() < 0.7, line(u.at), inner)
         };
-        let better = self
-            .uses
-            .get(&new.dead.at)
-            .is_none_or(|old| rank(&new) < rank(old));
+        let shared = new.dead.via.is_some_and(|(_, p)| p.is_global());
+        let key = (new.dead.at, shared);
+        let better = self.uses.get(&key).is_none_or(|old| rank(&new) < rank(old));
         if better {
-            self.uses.insert(new.dead.at, new);
+            self.uses.insert(key, new);
         }
     }
 

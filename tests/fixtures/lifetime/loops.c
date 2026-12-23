@@ -163,3 +163,98 @@ void copy_all_uris(int argc, char **argv)
     free(host);
     free(path);
 }
+
+/* ---- the first element of a list, under another name ---- */
+
+struct entry {
+    struct entry *next;
+    int family;
+};
+
+int get(const char *name, struct entry **out);
+int open_one(int family);
+int use_one(int s, struct entry *e);
+
+/* Frees what it is given, but not if it fails early. */
+static int try_entry(int s, struct entry *e)
+{
+    int r;
+
+    if (s > 100)
+        return -1;
+    r = use_one(s, e);
+    free(e);
+    return r;
+}
+
+int reach(const char *name, const char *from, int wait)
+{
+    struct entry *all, *e;
+    int s = -1;
+
+    if (get(name, &all) != 0)
+        return -1;
+    for (e = all; e != NULL; e = e->next) {
+        s = open_one(e->family);
+        if (s < 0)
+            continue;
+        if (from) {
+            struct entry *own, *o;
+            if (get(from, &own) != 0) {
+                free(all);
+                return -1;
+            }
+            for (o = own; o != NULL; o = o->next)
+                if (use_one(s, o) == 0)
+                    break;
+            free(own);
+            if (o == NULL)
+                continue;
+        }
+        if (wait) {
+            int r = try_entry(s, e);
+            free(all); // EXPECT: lifetime
+            return r;
+        }
+        if (use_one(s, e) == 0)
+            break;
+    }
+    free(all);
+    return s;
+}
+
+int reach_safely(const char *name, const char *from, int wait)
+{
+    struct entry *all, *e;
+    int s = -1;
+
+    if (get(name, &all) != 0)
+        return -1;
+    for (e = all; e != NULL; e = e->next) {
+        s = open_one(e->family);
+        if (s < 0)
+            continue;
+        if (from) {
+            struct entry *own, *o;
+            if (get(from, &own) != 0) {
+                free(all);
+                return -1;
+            }
+            for (o = own; o != NULL; o = o->next)
+                if (use_one(s, o) == 0)
+                    break;
+            free(own);
+            if (o == NULL)
+                continue;
+        }
+        if (wait) {
+            int r = use_one(s, e);
+            free(all);
+            return r;
+        }
+        if (use_one(s, e) == 0)
+            break;
+    }
+    free(all);
+    return s;
+}
