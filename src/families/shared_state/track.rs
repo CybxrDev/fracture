@@ -374,9 +374,12 @@ impl<'a> Tracker<'a> {
                     m.is_some_and(|m| !m.locks.is_empty() || m.sets_up_lock.is_some())
                 }
             });
-        if !out.uses_locks {
+        let atomic = matches!(out.touches.first(), Some(Touch::Atomic));
+        let home_made = self.names.home_made(self.f);
+        if !out.uses_locks && !(atomic && home_made.is_some()) {
             return out;
         }
+        out.uses_locks = true;
         let mut found: Vec<Outcome> = vec![];
         let flow = Flow::run(self.program, self.f, self);
         flow.replay(self.program, self.f, self, |at, step, st| match step {
@@ -396,7 +399,24 @@ impl<'a> Tracker<'a> {
                 only.when = Ranges::all();
             }
             out.outcomes = found;
+        } else if let Some(action) = home_made {
+            // It uses locks or atomics and leaves nothing locked that can be
+            // seen, so the object it was given is the lock.
+            out.outcomes = self.as_lock(action);
         }
+        // Setting up a part of such a lock sets up all of it.
+        let func = self.program.func(self.f);
+        let whole: Vec<Place> = func
+            .params
+            .iter()
+            .filter(|p| {
+                let r = p.ty.elem.as_ref().and_then(|t| t.record.as_deref());
+                r.is_some_and(|r| self.names.is_home_made(r))
+            })
+            .map(|p| Place::var(Root::Param(p.name.as_str().into())).then(Proj::Deref))
+            .filter(|p| out.sets_up.iter().any(|l| l.is_within(p)))
+            .collect();
+        out.sets_up.extend(whole);
         out
     }
 
@@ -501,6 +521,37 @@ impl<'a> Tracker<'a> {
             effects: locks.map(|(l, h)| (l.clone(), h.clone())).collect(),
             unexpected: st.unexpected,
         }])
+    }
+
+    /// The effect of a lock operation on what the first parameter points to.
+    fn as_lock(&self, action: LockAction) -> Vec<Outcome> {
+        let func = self.program.func(self.f);
+        let Some(p) = func.params.first() else {
+            return vec![];
+        };
+        let lock = Place::var(Root::Param(p.name.as_str().into())).then(Proj::Deref);
+        let outcome = |when, h: Option<Hold>| Outcome {
+            when,
+            effects: h.into_iter().map(|h| (lock.clone(), h)).collect(),
+            unexpected: false,
+        };
+        let held = Hold::NONE.take(false).exported();
+        match action {
+            LockAction::Acquire => vec![outcome(Ranges::all(), held)],
+            LockAction::TryAcquire => {
+                let yes = i64::from(matches!(func.ret.s.as_str(), "bool" | "_Bool"));
+                let yes = Ranges::single(yes);
+                vec![outcome(yes.complement(), None), outcome(yes, held)]
+            }
+            _ => {
+                let at = Point {
+                    func: self.f,
+                    block: func.entry,
+                    stmt: 0,
+                };
+                vec![outcome(Ranges::all(), Hold::NONE.release(at).exported())]
+            }
+        }
     }
 
     /// A lock or object as callers would name it.

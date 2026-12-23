@@ -316,11 +316,14 @@ impl<'a> Rules<'a> {
             .filter(|(s, _)| self.is_paired(s))
             .collect();
         votes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        // Whoever holds a lock that every change holds is safe, even if most
+        // hold another one too.
+        let guards = self.held_by_all_changes(&visible);
         let mut best: Option<(usize, Rule)> = None;
         for (lock, _) in votes.into_iter().take(4) {
             // An exact relation is worth more than a name.
             let worth = if matches!(lock, Shape::Own(..)) { 2 } else { 1 };
-            if let Some(r) = self.judge(key, &visible, lock) {
+            if let Some(r) = self.judge(key, &visible, lock, &guards) {
                 let worth = r.count * worth;
                 if best.as_ref().is_none_or(|(w, _)| *w < worth) {
                     best = Some((worth, r));
@@ -328,6 +331,28 @@ impl<'a> Rules<'a> {
             }
         }
         best.map(|(_, r)| r)
+    }
+
+    /// Locks in the object itself that are held wherever it is changed.
+    fn held_by_all_changes(&self, uses: &[&'a Access]) -> BTreeSet<Shape> {
+        let changes: Vec<&'a Access> = uses
+            .iter()
+            .copied()
+            .filter(|a| a.mode == Mode::Write)
+            .collect();
+        let own = |s: &Shape| matches!(s, Shape::Own(d, _) if direct(d)) && self.is_paired(s);
+        let mut all: BTreeSet<Shape> = changes.iter().flat_map(|a| self.shapes(a)).collect();
+        all.retain(|s| {
+            let safe = |a: &&'a Access| self.holds(a, s) || self.check(a, s).is_none();
+            own(s) && changes.iter().any(|a| self.holds(a, s)) && changes.iter().all(safe)
+        });
+        all
+    }
+
+    /// The lock is held at this use, for certain.
+    fn holds(&self, a: &'a Access, lock: &Shape) -> bool {
+        let who = self.check(a, lock);
+        who.is_some_and(|(holders, misses)| !holders.is_empty() && misses.is_empty())
     }
 
     fn is_paired(&self, s: &Shape) -> bool {
@@ -367,7 +392,13 @@ impl<'a> Rules<'a> {
     }
 
     /// Checks every use against one lock.
-    fn judge(&self, key: &'a Key, uses: &[&'a Access], lock: Shape) -> Option<Rule<'a>> {
+    fn judge(
+        &self,
+        key: &'a Key,
+        uses: &[&'a Access],
+        lock: Shape,
+        guards: &BTreeSet<Shape>,
+    ) -> Option<Rule<'a>> {
         let mut rule = Rule {
             key,
             lock,
@@ -385,6 +416,10 @@ impl<'a> Rules<'a> {
             let Some((holders, misses)) = self.check(a, &rule.lock) else {
                 continue;
             };
+            let guarded = |a| guards.iter().any(|g| *g != rule.lock && self.holds(a, g));
+            if holders.is_empty() && !misses.is_empty() && guarded(a) {
+                continue;
+            }
             let misses = match !misses.is_empty() && self.only_asserted(a, uses) {
                 true if holders.is_empty() => continue,
                 true => vec![],
@@ -432,13 +467,18 @@ impl<'a> Rules<'a> {
             .then_some(rule)
     }
 
-    /// The value read only decides whether to abort, and nothing is done on the
-    /// strength of it.
-    fn only_asserted(&self, a: &Access, uses: &[&Access]) -> bool {
+    /// The value read only decides whether to abort.
+    pub fn is_asserted(&self, a: &Access) -> bool {
         let block = &self.program.func(a.at.func).blocks[a.at.block as usize];
         a.mode == Mode::Tested
             && a.at.stmt as usize >= block.stmts.len()
             && asserts(self.program, a.at.func, a.at.block)
+    }
+
+    /// The value read only decides whether to abort, and nothing is done on the
+    /// strength of it.
+    fn only_asserted(&self, a: &Access, uses: &[&Access]) -> bool {
+        self.is_asserted(a)
             && !uses.iter().any(|w| {
                 w.mode == Mode::Write
                     && w.at.func == a.at.func
@@ -484,7 +524,7 @@ impl<'a> Rules<'a> {
             Shape::Global(p) => Lock::At(p.clone()),
             Shape::Named(n) => Lock::Named(n.clone()),
         };
-        if !a.published && self.sets_up(a.at, &need) || self.is_doomed(a.at, &object) {
+        if self.sets_up(a.at, a.published, &need) || self.is_doomed(a.at, &object) {
             return None;
         }
         if let Lock::At(p) = &need {
@@ -553,7 +593,8 @@ impl<'a> Rules<'a> {
 
     /// The lock was initialised before, or is certain to be destroyed (or
     /// initialised) after this point, so nobody else is using the object.
-    fn sets_up(&self, at: Point, lock: &Lock) -> bool {
+    /// Once others can find the object, only the time before counts.
+    fn sets_up(&self, at: Point, published: bool, lock: &Lock) -> bool {
         let points: Vec<Point> = self
             .facts(at.func)
             .sets_up
@@ -564,7 +605,7 @@ impl<'a> Rules<'a> {
             })
             .map(|(x, _)| *x)
             .collect();
-        points.iter().any(|x| leads_to(self.program, *x, at))
+        !published && points.iter().any(|x| leads_to(self.program, *x, at))
             || self.always_reaches(at, &points, None)
     }
 
@@ -739,7 +780,7 @@ impl<'a> Rules<'a> {
             },
             named => named.clone(),
         };
-        if self.sets_up(h.at, &lock) {
+        if self.sets_up(h.at, false, &lock) {
             return exempt();
         }
         let missing = |p| Answer {

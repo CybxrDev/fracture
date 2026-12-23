@@ -2,9 +2,10 @@
 //! objects are named so that the same rule is recognised in every function.
 
 use crate::ir::TyKind;
+use crate::program::models::LockAction;
 use crate::program::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The function has not touched the lock: its callers may hold it.
@@ -188,6 +189,7 @@ impl Key {
 /// Splits places into object and field, and names locks.
 pub struct Names<'a> {
     program: &'a Program,
+    home_made: HashMap<FnIdx, LockAction>,
     locks: RefCell<HashMap<Place, Option<Arc<str>>>>,
 }
 
@@ -198,8 +200,21 @@ impl<'a> Names<'a> {
     pub fn new(program: &'a Program) -> Names<'a> {
         Names {
             program,
+            home_made: home_made(program),
             locks: RefCell::default(),
         }
+    }
+
+    /// What a function named like a lock operation should do to the lock its
+    /// first parameter points to.
+    pub fn home_made(&self, f: FnIdx) -> Option<LockAction> {
+        self.home_made.get(&f).copied()
+    }
+
+    /// Whether this is the kind of object such functions work on.
+    pub fn is_home_made(&self, record: &str) -> bool {
+        let mut all = self.home_made.keys();
+        all.any(|f| first_record(self.program, *f) == Some(record))
     }
 
     /// Whether step `n` of the path leads to another object: through a
@@ -325,6 +340,41 @@ impl<'a> Names<'a> {
         }
         Some(ty)
     }
+}
+
+/// The record the first parameter points to.
+pub fn first_record(program: &Program, f: FnIdx) -> Option<&str> {
+    let ty = &program.func(f).params.first()?.ty;
+    ty.elem.as_ref()?.record.as_deref()
+}
+
+/// Functions that come as `x_lock` and `x_unlock` for the same record. Whether
+/// they are locks is for their code to say: see `Tracker::summarize`.
+fn home_made(program: &Program) -> HashMap<FnIdx, LockAction> {
+    let mut by_name: BTreeMap<(&str, &str), Vec<FnIdx>> = BTreeMap::new();
+    for (f, func) in program.functions() {
+        if let Some(r) = first_record(program, f) {
+            by_name.entry((r, &func.name)).or_default().push(f);
+        }
+    }
+    let mut out = HashMap::new();
+    for ((record, name), unlock) in &by_name {
+        let Some(stem) = name.strip_suffix("unlock") else {
+            continue;
+        };
+        for (word, action) in [
+            ("lock", LockAction::Acquire),
+            ("trylock", LockAction::TryAcquire),
+        ] {
+            let name = format!("{stem}{word}");
+            let Some(lock) = by_name.get(&(*record, name.as_str())) else {
+                continue;
+            };
+            out.extend(lock.iter().map(|f| (*f, action)));
+            out.extend(unlock.iter().map(|f| (*f, LockAction::Release)));
+        }
+    }
+    out
 }
 
 fn show_steps(steps: &[Proj]) -> String {

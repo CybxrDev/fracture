@@ -24,6 +24,7 @@ use crate::program::*;
 use basics::leads_to;
 use infer::*;
 use locks::Names;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use track::*;
 
@@ -96,6 +97,8 @@ impl FamilyAnalysis for SharedState {
 struct Candidate {
     finding: Finding,
     extra: Vec<Evidence>,
+    /// The call made without the lock, and the lock.
+    call: Option<(Point, String)>,
 }
 
 struct Matcher<'a, 'b> {
@@ -203,12 +206,14 @@ impl Matcher<'_, '_> {
                 format!("{} `{}` as well", kind.does, worst.access.place),
             );
             // Forgetting one lock is one mistake, whatever it protects.
+            let call = worst.chain.first().map(|c| (*c, lock.clone()));
             match self.found.get_mut(&(f, blamed, lock.clone())) {
                 Some(old) if old.finding.confidence >= finding.confidence => old.extra.push(extra),
                 Some(old) => {
                     let last = old.finding.path.last().cloned();
                     old.extra.extend(last);
                     old.finding = finding;
+                    old.call = call;
                 }
                 None => {
                     self.found.insert(
@@ -216,6 +221,7 @@ impl Matcher<'_, '_> {
                         Candidate {
                             finding,
                             extra: vec![],
+                            call,
                         },
                     );
                 }
@@ -273,6 +279,13 @@ impl Matcher<'_, '_> {
                 };
             }
             if m.how == How::Never && here.any(|b| b.mode == Mode::Write && later(b)) {
+                if self.rules.is_asserted(a) {
+                    return Kind {
+                        does: "reads",
+                        factor: ("only read to assert something, then changed", 0.6),
+                        cwe: 367,
+                    };
+                }
                 return Kind {
                     does: "reads",
                     factor: (
@@ -414,7 +427,27 @@ impl Matcher<'_, '_> {
     }
 
     fn report(self) {
-        let mut all: Vec<Candidate> = self.found.into_values().collect();
+        let mut all: Vec<Candidate> = vec![];
+        let mut by_call: BTreeMap<(Point, String), usize> = BTreeMap::new();
+        for mut c in self.found.into_values() {
+            // One call that forgets a lock is one mistake, whoever needs it.
+            let known = c.call.clone().and_then(|k| match by_call.entry(k) {
+                Entry::Occupied(e) => Some(*e.get()),
+                Entry::Vacant(e) => {
+                    e.insert(all.len());
+                    None
+                }
+            });
+            let Some(old) = known.map(|i| &mut all[i]) else {
+                all.push(c);
+                continue;
+            };
+            if c.finding.confidence > old.finding.confidence {
+                std::mem::swap(&mut c, old);
+            }
+            old.extra.extend(c.finding.path.last().cloned());
+            old.extra.append(&mut c.extra);
+        }
         for c in &mut all {
             c.extra.sort_by(|a, b| a.loc.cmp(&b.loc));
             c.extra.truncate(6);

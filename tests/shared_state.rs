@@ -160,3 +160,26 @@ fn a_model_can_describe_foreign_locks() {
     let r = scan_with(&c, &["--model", toml.to_str().unwrap()]);
     assert_eq!(by(&r, "d").title, "`d` changes `s.n` without holding `s.g`");
 }
+
+#[test]
+fn one_forgotten_lock_is_one_finding() {
+    let r = scan("one_call.c");
+    let by_log = r.findings.iter().filter(|f| short(&f.violator) == "zone_log");
+    assert_eq!(by_log.count(), 1);
+}
+
+#[test]
+fn an_assertion_without_the_lock_counts_for_less() {
+    let r = scan("assertions.c");
+    let f = by(&r, "fetch_next");
+    assert!(factors(f).contains(&"only read to assert something, then changed"));
+    assert!(f.classification != Classification::StrongCandidate);
+}
+
+#[test]
+fn a_lock_every_change_holds_is_enough() {
+    let r = scan("home_made.c");
+    let about = |n: &str| r.findings.iter().any(|f| short(&f.violator) == n);
+    assert!(!about("zone_set_db") && !about("zone_clear_db"));
+    assert!(about("zone_renumber") && about("zone_forget_db"));
+}
