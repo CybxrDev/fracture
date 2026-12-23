@@ -8,6 +8,10 @@
 //! * Mismatch: a value that may be NULL reaches such a dereference, directly
 //!   or through calls that pass it on.
 //!
+//! * Within one function: a local that starts as NULL is followed where it may
+//!   not have been set yet. This is weak, unless the only thing that guards it
+//!   can be true before anything was set.
+//!
 //! NULLs that only appear when memory runs out are kept apart from ordinary
 //! ones ("not found"), because they matter much less. So are those for extreme
 //! input.
@@ -17,7 +21,9 @@ mod known;
 use super::{FamilyAnalysis, Store};
 use crate::contract::*;
 use crate::ir::*;
-use crate::program::expr::{dereferenced, short, show, stmt_exprs, strip_casts, term_expr};
+use crate::program::expr::{
+    const_int, dereferenced, short, show, stmt_exprs, strip_casts, term_expr,
+};
 use crate::program::models::NullKind;
 use crate::program::place::clobber;
 use crate::program::*;
@@ -867,6 +873,7 @@ impl FamilyAnalysis for Nullness {
             params: HashMap::new(),
             arguments: HashMap::new(),
             seen: BTreeSet::new(),
+            followed: BTreeSet::new(),
             found: vec![],
         };
         m.assume_params();
@@ -899,6 +906,8 @@ struct Matcher<'a, 'b> {
     arguments: HashMap<Param, Vec<(FnIdx, bool)>>,
     /// Handled already: (source call, target, parameter it reached).
     seen: BTreeSet<(Point, FnRef, Option<Param>)>,
+    /// Locals reported as possibly still NULL, and whether by a guard.
+    followed: BTreeSet<(FnIdx, Place, bool)>,
     found: Vec<Candidate>,
 }
 
@@ -983,6 +992,9 @@ impl<'a> Matcher<'a, '_> {
                 match (*s, u.to_param()) {
                     (Src::Call(b, s), _) => self.result_used(call(b, s), at, &u, mixed),
                     (Src::Null(None), Some(to)) => self.null_passed(at, to, mixed),
+                    (Src::Null(None), None) if u.callee.is_none() => {
+                        self.null_followed(at, u.ptr, st, mixed)
+                    }
                     _ => {}
                 }
             }
@@ -1149,6 +1161,136 @@ impl<'a> Matcher<'a, '_> {
                 provider: Some((call, at, t.func.clone())),
             });
         }
+    }
+
+    /// `at` follows a local pointer that may still be the NULL it was set to.
+    ///
+    /// Mostly the program knows by other means that it was set. It does not if
+    /// all it asks is whether some other variable that started as NULL, too,
+    /// equals a pointer from elsewhere: `if (last == b->pos) v->len += n;`. If
+    /// that pointer is NULL, neither variable was set.
+    fn null_followed(&mut self, at: Point, ptr: &Expr, st: &State, mixed: bool) {
+        let nulls = self.nulls;
+        let program = nulls.program;
+        let func = program.func(at.func);
+        let local = |p: &Place| p.path.is_empty() && matches!(p.root, Root::Local(_));
+        let Some(p) = Place::of(strip_casts(ptr)).filter(local) else {
+            return;
+        };
+        let is_null = |e: &Expr| matches!(strip_casts(e), Expr::Null) || const_int(e) == Some(0);
+        // The first place that sets a variable to NULL.
+        let set_null = |p: &Place| {
+            func.blocks.iter().zip(0u32..).find_map(|(b, block)| {
+                let stmt = b.stmts.iter().position(|s| match &s.kind {
+                    StmtKind::Assign { dst, src } => {
+                        Place::of(dst).as_ref() == Some(p) && is_null(src)
+                    }
+                    _ => false,
+                })?;
+                Some(Point {
+                    func: at.func,
+                    block,
+                    stmt: stmt as u32,
+                })
+            })
+        };
+        let Some(set) = set_null(&p) else { return };
+        // Both are set to NULL in one go.
+        let starts_null = |e: &Expr| {
+            let place = Place::of(strip_casts(e)).filter(|q| *q != p && local(q));
+            place.is_some_and(|q| set_null(&q).is_some_and(|x| x.block == set.block))
+        };
+        let foreign = |e: &Expr| {
+            let from = nulls.eval(at.func, e, st);
+            matches!(strip_casts(e), Expr::Field { .. } | Expr::Deref { .. })
+                && from.contains(&Src::Unknown)
+        };
+        let guards = known::equal_before(func, at);
+        let guard = guards.into_iter().find_map(|(l, r, b)| {
+            if starts_null(l) && foreign(r) {
+                Some((l, r, b))
+            } else if starts_null(r) && foreign(l) {
+                Some((r, l, b))
+            } else {
+                None
+            }
+        });
+
+        if !self.followed.insert((at.func, p, guard.is_some())) {
+            return;
+        }
+        let holder = self.id(at.func);
+        let (holder_name, name) = (short(holder), show(ptr));
+        let here = |at: Point, note: String| Evidence::new(program.loc(at), holder, note);
+        let subject = Subject::Object {
+            func: holder.into(),
+            path: name.clone(),
+        };
+        let mut assumption = Assumption::new(
+            Family::Nullness,
+            holder,
+            subject.clone(),
+            Predicate::NonNull,
+            format!("`{holder_name}` assumes that `{name}` was set before it is used"),
+            program.loc(at),
+        );
+        let used = here(at, format!("dereferences `{name}` without a check"));
+        assumption.evidence.push(used.clone());
+        let assumption = self.store.assume(assumption);
+        let start = here(set, format!("sets `{name}` to NULL"));
+        let mut guarantee = Guarantee::new(
+            Family::Nullness,
+            holder,
+            subject,
+            Predicate::MayBeNull,
+            format!("`{name}` starts as NULL"),
+        );
+        guarantee.evidence.push(start.clone());
+        let guarantee = self.store.guarantee(guarantee);
+        let mut path = vec![start];
+        let mut why = format!(
+            "`{name}` starts as NULL, and `{holder_name}` dereferences it where it may not have \
+             been set yet."
+        );
+        let mut factors = vec![("NULL constant", 0.9)];
+        match guard {
+            Some((other, value, b)) => {
+                let (other, value) = (show(other), show(value));
+                why += &format!(
+                    " It only compares `{other}`, which starts as NULL as well, with `{value}`. \
+                     If that is NULL, they are equal although nothing was set."
+                );
+                path.push(Evidence::new(
+                    &func.blocks[b as usize].term.loc,
+                    holder,
+                    format!("holds before anything was set if `{value}` is NULL"),
+                ));
+                factors.push(("guarded only by another variable that starts as NULL", 0.9));
+            }
+            None if mixed => factors.push(("it is set on other ways here", 0.5)),
+            None => {}
+        }
+        path.push(used);
+        let mut finding = Finding::new(
+            Family::Nullness,
+            &assumption,
+            vec![guarantee],
+            holder,
+            format!("`{holder_name}` uses `{name}`, which may still be NULL"),
+            why,
+        );
+        finding.cwe = Some(476);
+        finding.path = path;
+        for (name, value) in factors {
+            finding.factor(name, value);
+        }
+        if guard.is_some_and(|(_, value, b)| known::object_was_tested(func, value, b)) {
+            finding.factor("the object the value comes from was tested before", 0.6);
+        }
+        self.found.push(Candidate {
+            finding,
+            provider: None,
+        });
     }
 
     /// `at` passes a NULL constant to parameter `i` of `g`.

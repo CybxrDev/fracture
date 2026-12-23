@@ -151,3 +151,19 @@ fn a_pointer_that_also_leads_to_one_accepting_null_is_not_strong() {
     assert!(!strong("finish"));
     assert!(strong("flush"));
 }
+
+#[test]
+fn a_guard_that_holds_before_anything_is_set_is_strong() {
+    let found = scan(
+        "started_null",
+        include_str!("fixtures/nullness/started_null.c"),
+    );
+    let strong = |holder: &str| {
+        let title = format!("`{holder}` uses `iov`");
+        let f = found.iter().find(|f| f.title.starts_with(&title));
+        f.expect(holder).classification == Classification::StrongCandidate
+    };
+    assert!(strong("join"));
+    assert!(!strong("join_memory"));
+    assert!(!strong("length_of"));
+}

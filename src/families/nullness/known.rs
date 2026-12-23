@@ -134,6 +134,49 @@ fn copies(program: &Program, f: &FnRef) -> Option<u32> {
     None
 }
 
+/// Comparisons `a == b` that must have held on every way to `at`.
+pub fn equal_before(func: &Function, at: Point) -> Vec<(&Expr, &Expr, u32)> {
+    let mut out = vec![];
+    for (b, block) in (0u32..).zip(&func.blocks) {
+        let TermKind::Branch { cond, then, els } = &block.term.kind else {
+            continue;
+        };
+        let Expr::Bin { op, l, r } = strip_casts(cond) else {
+            continue;
+        };
+        let (held, other) = match op.as_str() {
+            "==" => (*then, *els),
+            "!=" => (*els, *then),
+            _ => continue,
+        };
+        // The other way must come back to the comparison first.
+        if held != other
+            && unavoidable(func, b, at.block)
+            && b != at.block
+            && between(func, other, b, at.block)
+        {
+            out.push((&**l, &**r, b));
+        }
+    }
+    out
+}
+
+/// Whether what the pointers in `e` lead to was looked at on the way to block
+/// `to`: for `c->buf->pos`, something else in `c->buf`.
+pub fn object_was_tested(func: &Function, e: &Expr, to: u32) -> bool {
+    let mut objects = vec![];
+    if let Expr::Field { base, .. } = strip_casts(e) {
+        if let Expr::Deref { e } = &**base {
+            objects.extend(Place::of(e));
+        }
+    }
+    objects.iter().any(|p| {
+        (0..func.blocks.len() as u32).any(|b| {
+            b != to && tests_content(&func.blocks[b as usize], p) && unavoidable(func, b, to)
+        })
+    })
+}
+
 /// Whether an integer passed to `target`, such as an index, was tested on the
 /// way to `call`. The function then has no reason to refuse it.
 pub fn index_was_tested(program: &Program, call: Point, target: &FnRef) -> bool {
