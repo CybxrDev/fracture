@@ -255,6 +255,12 @@ impl Domain {
         overlap(&self.ok, set) || self.unsure && overlap(set, &non_negatives())
     }
 
+    /// Whether it answers yes or no, apart from failures.
+    fn is_verdict(&self) -> bool {
+        let answers = Ranges::new([(0, 1)]);
+        !self.unsure && self.ok.contains(1) && self.ok.is_subset(&answers)
+    }
+
     /// Failure values whose set is open-ended ("some negative number").
     fn is_vague(set: &Ranges) -> bool {
         set.as_slice()
@@ -1585,12 +1591,14 @@ impl<'a> Matcher<'a, '_> {
                 let zero_fails = !reference.unknown
                     && !reference.returns.is_empty()
                     && reference.returns.is_subset(&own.fail);
-                let to_bool =
-                    reference.returns == Ranges::single(0) && own.fail.is_empty() && as_success;
+                // One yes-or-no answer made of another, errors besides.
+                let answers = own.fail.is_empty() || own.is_verdict() && d.is_verdict();
+                let to_bool = reference.returns == Ranges::single(0) && answers && as_success;
                 let (value, name) = if zero_fails && as_success {
                     (1.0, "the caller fails on 0 but succeeds on it")
-                } else if d.zero_is_normal {
-                    // `if (f())` is then the test for any trouble.
+                } else if d.zero_is_normal && !(to_bool && d.is_verdict() && !own.zero_is_normal) {
+                    // `if (f())` is then the test for any trouble. Unless the
+                    // caller shows that 0 is a no, also where that comes last.
                     return None;
                 } else if to_bool {
                     (0.9, "the caller turns it into true")
@@ -1628,7 +1636,12 @@ impl<'a> Matcher<'a, '_> {
             }
         }
         if Domain::is_vague(&s.lost) {
-            factor("its exact value is unknown".into(), 0.6);
+            // If 1 means yes and 0 no, being negative says it all.
+            let negative = s.lost.as_slice().iter().all(|(_, hi)| *hi < 0);
+            match s.kind == Kind::Truth && negative && d.is_verdict() {
+                true => factor("only known to be negative".into(), 0.95),
+                false => factor("its exact value is unknown".into(), 0.6),
+            }
         }
         let certainty = s.target.confidence * item.map_or(1.0, |i| i.confidence);
         if certainty < 1.0 {

@@ -41,3 +41,13 @@ fn a_status_beside_a_failure_is_weaker_than_a_second_failure() {
         Classification::StrongCandidate
     );
 }
+
+#[test]
+fn an_error_taken_for_yes_is_strong_without_its_number() {
+    let r = scan("verdicts.c");
+    assert_eq!(r.findings.len(), 2);
+    for f in &r.findings {
+        let strong = f.classification == Classification::StrongCandidate;
+        assert!(strong, "{} {:?}", f.title, f.factors);
+    }
+}
