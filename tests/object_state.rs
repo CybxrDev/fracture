@@ -193,3 +193,11 @@ fn scanning_twice_gives_the_same_result() {
         assert_eq!(ids(scan(case)), ids(scan(case)));
     }
 }
+
+#[test]
+fn closing_again_after_a_failure_is_not_strong() {
+    let r = scan("repeated_close.c");
+    let strong = |f: &Finding| f.classification == Classification::StrongCandidate;
+    assert!(!strong(by(&r, "close_stubbornly")));
+    assert!(strong(by(&r, "close_twice")));
+}

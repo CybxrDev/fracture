@@ -317,6 +317,8 @@ returns_null = "ordinary"
 [[fn]]
 names = ["inet_pton"]
 failure = [-1, 0]
+# -1 is for an address family it does not know.
+rejects = { arg = 0, value = -1 }
 success = [1]
 nonnull = [1, 2]
 

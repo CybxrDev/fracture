@@ -1457,8 +1457,14 @@ impl<'a> Matcher<'a, '_> {
             test: test.clone(),
             kind,
         };
+        let rejects = self.program().model(&t.func).and_then(|m| m.rejects);
+        let cannot = rejects.filter(|r| {
+            let arg = u.args.get(r.arg as usize);
+            arg.is_some_and(|a| !a.is_empty() && *a == Ranges::single(sample(a)))
+        });
+        let cannot = cannot.map_or_else(Ranges::empty, |r| Ranges::single(r.value));
         for part in u.parts(&d.failures_in(&t.programs, &u.args)) {
-            let lost = part.minus(&handed_on);
+            let lost = part.minus(&handed_on).minus(&cannot);
             if lost.is_empty() || !u.cell(sample(&lost)).contains(ANYTHING) {
                 continue;
             }

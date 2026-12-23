@@ -40,6 +40,8 @@ pub struct FnModel {
     /// Return values that mean success, where that is a small set.
     #[serde(deserialize_with = "ranges")]
     pub success: Ranges,
+    /// A failure value that only means that an argument is not supported.
+    pub rejects: Option<Rejects>,
     /// Pointer arguments that must not be NULL.
     pub nonnull: Vec<u32>,
     pub allocates: Vec<Allocates>,
@@ -100,6 +102,14 @@ pub enum NullKind {
     Extreme,
     /// On ordinary paths: not found, end of input, bad argument.
     Ordinary,
+}
+
+/// A constant argument is taken for supported: the call would never work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rejects {
+    pub arg: u32,
+    pub value: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -372,6 +382,7 @@ macro_rules! each_field {
     ($a:ident, $b:ident, $scalar:ident, $list:ident) => {
         $scalar!($a.returns_null, $b.returns_null);
         $scalar!($a.returns_arg, $b.returns_arg);
+        $scalar!($a.rejects, $b.rejects);
         $scalar!($a.decrements, $b.decrements);
         $scalar!($a.measures, $b.measures);
         $scalar!($a.sets_up_lock, $b.sets_up_lock);

@@ -188,6 +188,11 @@ impl HandleMatcher<'_, '_> {
                     if n.confidence < 1.0 {
                         factors.push(("certainty of the call targets", n.confidence));
                     }
+                    // `while (retry(close(fd)));`: only if it failed, perhaps.
+                    let looked_at = |at| self.t.program.call(at).is_some_and(|c| c.dst.is_some());
+                    if closed.at == at && n.closes && looked_at(at) {
+                        factors.push(("the same call is repeated, and its result is used", 0.6));
+                    }
                     if n.closes && n.kind.as_ref() != "fd" {
                         factors.push(("closing it twice is often harmless", 0.6));
                     }
