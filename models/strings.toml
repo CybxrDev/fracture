@@ -46,6 +46,11 @@ returns_null = "ordinary"
 nonnull = [0]
 flows = [{ from = 0 }]
 
+# The terminating 0 is part of the string.
+[[fn]]
+names = ["strchr", "strrchr", "index", "rindex", "wcschr"]
+always_found = { arg = 1, value = 0 }
+
 [[fn]]
 names = ["strchrnul"]
 returns_null = "never"
@@ -124,6 +129,22 @@ nonnull = [2]
 failure = [[-2147483648, -1]]
 flows = [{ from = 3, to = 0 }]
 sinks = [{ arg = 2, role = "format" }, { arg = 1, role = "size", buffer = 0 }]
+
+[[fn]]
+names = ["snprintf"]
+returns_wanted = { buffer = 0, size = 1, format = 2 }
+
+[[fn]]
+names = ["vsnprintf"]
+returns_wanted = { buffer = 0, size = 1 }
+
+[[fn]]
+names = ["strlcpy"]
+returns_wanted = { buffer = 0, size = 2, text = 1 }
+
+[[fn]]
+names = ["strlcat"]
+returns_wanted = { buffer = 0, size = 2 }
 
 [[fn]]
 names = ["asprintf", "vasprintf"]

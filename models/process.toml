@@ -64,6 +64,51 @@ names = ["setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setr
 failure = [-1]
 success = [0]
 
+# Which argument says what the process goes on as: the effective id.
+[[fn]]
+names = ["setuid", "seteuid"]
+drops = { what = "user", id = 0 }
+
+[[fn]]
+names = ["setreuid", "setresuid"]
+drops = { what = "user", id = 1 }
+
+[[fn]]
+names = ["setgid", "setegid"]
+drops = { what = "group", id = 0 }
+
+[[fn]]
+names = ["setregid", "setresgid"]
+drops = { what = "group", id = 1 }
+
+[[fn]]
+names = ["setgroups", "initgroups"]
+drops = { what = "groups" }
+
+[[fn]]
+names = ["chroot"]
+drops = { what = "files" }
+
+[[fn]]
+names = ["getuid"]
+reports_rights = { what = "user", real = true }
+
+[[fn]]
+names = ["geteuid"]
+reports_rights = { what = "user" }
+
+[[fn]]
+names = ["getgid"]
+reports_rights = { what = "group", real = true }
+
+[[fn]]
+names = ["getegid"]
+reports_rights = { what = "group" }
+
+[[fn]]
+names = ["getgroups"]
+reports_rights = { what = "groups" }
+
 # These return an id, a count or a priority, or a positive number.
 [[fn]]
 names = ["setsid", "nice", "getloadavg", "getgroups", "uname"]

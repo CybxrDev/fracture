@@ -416,7 +416,14 @@ impl<'a> Nulls<'a> {
                 }
             }
             FnRef::Lib(n) => {
-                let model = self.program.models.get(n).and_then(|m| m.returns_null);
+                let model = self.program.models.get(n);
+                if model.and_then(|m| m.always_found).is_some_and(|a| {
+                    let args = self.program.call(at).map_or(&[][..], |c| c.args);
+                    args.get(a.arg as usize).and_then(const_int) == Some(a.value)
+                }) {
+                    return Some(NullKind::Never);
+                }
+                let model = model.and_then(|m| m.returns_null);
                 let attr = self
                     .program
                     .decl(n)

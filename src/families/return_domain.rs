@@ -14,6 +14,10 @@
 //! cells; a failure value is lost if its cell is the open-ended "anything
 //! else" one. What the caller itself then returns decides doubtful cases.
 
+mod dropped;
+mod text;
+mod wanted;
+
 use super::{FamilyAnalysis, Store};
 use crate::contract::*;
 use crate::ir::*;
@@ -1000,6 +1004,10 @@ impl Use {
         !self.tests.is_empty() || !self.returned.is_empty() || !self.compared.is_empty()
     }
 
+    fn is_ignored(&self) -> bool {
+        !self.read && !self.checks() && self.counted.is_empty() && self.shared.is_empty()
+    }
+
     /// Splits a set of results into parts treated alike.
     fn parts(&self, set: &Ranges) -> Vec<Ranges> {
         let mut parts = vec![set.clone()];
@@ -1385,6 +1393,10 @@ impl FamilyAnalysis for ReturnDomain {
         for (f, _) in program.functions() {
             m.function(f);
         }
+        let Matcher { uses, store, .. } = m;
+        let shared = assignments(program);
+        dropped::run(program, &uses, &shared, store);
+        wanted::run(program, &shared, store);
     }
 }
 
@@ -1778,8 +1790,7 @@ impl<'a> Matcher<'a, '_> {
             func: provider.clone(),
         };
         if u.tests.is_empty() {
-            let unused = !u.read && !u.checks() && u.counted.is_empty() && u.shared.is_empty();
-            if unused && !u.failing && t.func.def().is_some() {
+            if u.is_ignored() && !u.failing && t.func.def().is_some() {
                 self.ignored(at, t, subject);
             }
             return;
@@ -1955,6 +1966,54 @@ impl<'a> Matcher<'a, '_> {
         out.reverse();
         out
     }
+}
+
+/// The variable a statement sets.
+fn written(s: &Stmt) -> Option<&Expr> {
+    match &s.kind {
+        StmtKind::Assign { dst, .. } | StmtKind::Call { dst: Some(dst), .. } => Some(dst),
+        _ => None,
+    }
+}
+
+fn points(program: &Program, f: FnIdx) -> impl Iterator<Item = (Point, &Stmt)> {
+    let blocks = (0u32..).zip(&program.func(f).blocks);
+    blocks.flat_map(move |(block, b)| {
+        let stmts = (0u32..).zip(&b.stmts);
+        stmts.map(move |(stmt, s)| {
+            let func = f;
+            (Point { func, block, stmt }, s)
+        })
+    })
+}
+
+/// How globals and fields are named everywhere: without the object, and an
+/// element like its table.
+fn shared_name(p: &Place) -> Option<Vec<Proj>> {
+    let element = |p: &&Proj| matches!(p, Proj::Index(_));
+    match (p.path.iter().rev().find(|p| !element(p)), &p.root) {
+        (Some(f @ Proj::Field { .. }), _) => Some(vec![f.clone()]),
+        (None, Root::Global(g)) => Some(vec![Proj::Field {
+            record: "".into(),
+            name: g.clone(),
+        }]),
+        _ => None,
+    }
+}
+
+/// Where globals and fields are set, anywhere, by [`shared_name`].
+type Assignments = HashMap<Vec<Proj>, Vec<Point>>;
+
+fn assignments(program: &Program) -> Assignments {
+    let mut out = Assignments::new();
+    for (f, _) in program.functions() {
+        for (at, s) in points(program, f) {
+            if let Some(name) = written(s).and_then(Place::of).and_then(|p| shared_name(&p)) {
+                out.entry(name).or_default().push(at);
+            }
+        }
+    }
+    out
 }
 
 /// Text for a set of integers: `-3 or -1`, `a negative value`.

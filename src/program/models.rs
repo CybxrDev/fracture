@@ -42,6 +42,16 @@ pub struct FnModel {
     pub success: Ranges,
     /// A failure value that only means that an argument is not supported.
     pub rejects: Option<Rejects>,
+    /// Never returns NULL if this argument has this value, whatever
+    /// `returns_null` says.
+    pub always_found: Option<ArgIs>,
+    /// The result is the length the whole text would have had, which can be
+    /// more than was written.
+    pub returns_wanted: Option<Wanted>,
+    /// Gives up rights. If it fails, the process keeps them.
+    pub drops: Option<Drops>,
+    /// Returns which rights the process has.
+    pub reports_rights: Option<Rights>,
     /// Pointer arguments that must not be NULL.
     pub nonnull: Vec<u32>,
     pub allocates: Vec<Allocates>,
@@ -110,6 +120,53 @@ pub enum NullKind {
 pub struct Rejects {
     pub arg: u32,
     pub value: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArgIs {
+    pub arg: u32,
+    pub value: i64,
+}
+
+/// The arguments of a function like `snprintf` or `strlcpy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wanted {
+    pub buffer: u32,
+    pub size: u32,
+    /// The format, directly followed by the values it prints.
+    pub format: Option<u32>,
+    /// The string that is copied.
+    pub text: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drops {
+    pub what: RightsKind,
+    /// The id to go on with. 0 is the superuser's, and -1 changes nothing.
+    pub id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rights {
+    pub what: RightsKind,
+    /// The real id: who started the process, whatever it was given since.
+    #[serde(default)]
+    pub real: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightsKind {
+    User,
+    Group,
+    /// The supplementary groups.
+    Groups,
+    /// Which part of the file system can be reached.
+    Files,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -383,6 +440,10 @@ macro_rules! each_field {
         $scalar!($a.returns_null, $b.returns_null);
         $scalar!($a.returns_arg, $b.returns_arg);
         $scalar!($a.rejects, $b.rejects);
+        $scalar!($a.always_found, $b.always_found);
+        $scalar!($a.returns_wanted, $b.returns_wanted);
+        $scalar!($a.drops, $b.drops);
+        $scalar!($a.reports_rights, $b.reports_rights);
         $scalar!($a.decrements, $b.decrements);
         $scalar!($a.measures, $b.measures);
         $scalar!($a.sets_up_lock, $b.sets_up_lock);
@@ -467,6 +528,13 @@ mod tests {
             m.get("sigaction").unwrap().registers[0].context,
             ContextKind::Signal
         );
+        // Entries for one function add up.
+        let snprintf = m.get("snprintf").unwrap();
+        assert_eq!(snprintf.returns_wanted.unwrap().size, 1);
+        assert!(snprintf.failure.contains(-1));
+        // The effective id is the second argument.
+        assert_eq!(m.get("setreuid").unwrap().drops.unwrap().id, Some(1));
+        assert!(m.get("getuid").unwrap().reports_rights.unwrap().real);
     }
 
     #[test]
