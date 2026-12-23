@@ -3,6 +3,7 @@
 //! [`Link`], so that [`super::trace`] can connect functions afterwards.
 
 use super::objects::{Objects, Slot};
+use super::reads::{exposed, Reads};
 use super::value::*;
 use crate::ir::*;
 use crate::program::expr::{const_int, short, show, strip_casts, walk};
@@ -97,6 +98,8 @@ pub struct Summary {
     fields: BTreeMap<(u32, Slot), Abs>,
     /// The fields of the caller's objects that any of this is made of.
     needs: BTreeSet<(u32, Slot)>,
+    /// If it does nothing but read.
+    pub reads: Option<Reads>,
 }
 
 /// What a call hands to a function.
@@ -1096,6 +1099,8 @@ impl<'a> Taint<'a> {
         };
         let program = self.program;
         let f = at.func;
+        let earlier = self.read_before(at, args, st);
+        let read = earlier.clone().or_else(|| self.new_read(at, args, st));
         let targets: Vec<&Target> = match program.calls().site(at) {
             Some(s) => s.callees().take(MAX_TARGETS).collect(),
             None => vec![],
@@ -1398,6 +1403,9 @@ impl<'a> Taint<'a> {
         }
         let Some(dst) = dst else { return };
         let mut a = result.unwrap_or_else(Abs::unknown);
+        if let Some(r) = &earlier {
+            a = st.load(&r.value).abs;
+        }
         if let Some(ty) = self.program.type_of(f, dst).and_then(int_type) {
             a.val = a.val.each(|b| {
                 if b.lo <= -INF || b.hi >= INF {
@@ -1408,9 +1416,13 @@ impl<'a> Taint<'a> {
                 }
             });
         }
+        self.written(at, dst, st);
         if let Some(p) = Place::of(dst) {
             self.store(at, &p, a, st);
             st.aliases.kill(&p);
+            if let Some(r) = read.filter(|r| earlier.is_none() || st.reads.contains(r)) {
+                self.holds_read(at, dst, &r, st);
+            }
             if let Some(s) = measured {
                 st.measures.set(p, s);
             }
@@ -1876,6 +1888,7 @@ impl<'a> Taint<'a> {
                 .map(|i| shared.writes.contains(&(f, i)) || shared.outs.contains_key(&(f, i)))
                 .collect(),
             vets: params.map(|i| shared.vets.contains(&(f, i))).collect(),
+            reads: Reads::of(self.program, f, self.summaries),
         }
     }
 
@@ -2223,12 +2236,15 @@ impl Analysis for Taint<'_> {
             measures: PlaceMap::default(),
             params: params.into(),
             built: self.built.clone(),
+            reads: vec![],
+            exposed: Arc::new(exposed(self.program, f)),
             facts: self.objects.of(f).clone(),
             argv,
         }
     }
 
     fn stmt(&self, at: Point, stmt: &Stmt, st: &mut State) {
+        self.outdate(at, stmt, st);
         match &stmt.kind {
             StmtKind::Assign { dst, src } => {
                 let ty = self.program.type_of(at.func, dst);

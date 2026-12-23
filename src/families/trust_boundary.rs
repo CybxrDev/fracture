@@ -19,6 +19,7 @@
 
 mod argv;
 mod objects;
+mod reads;
 mod taint;
 mod trace;
 mod value;

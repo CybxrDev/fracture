@@ -2,6 +2,7 @@
 //! from, the interval it lies in, and which comparisons it has passed.
 
 use super::objects::{Facts, Named, Slot, MAX_DEPTH};
+use super::reads::Read;
 use crate::ir::{Expr, Ty, TyKind};
 use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -373,6 +374,10 @@ pub struct State {
     /// Structures that hold pointers. They are not an image of bytes from
     /// outside: the program filled in each field itself.
     pub built: Arc<HashSet<String>>,
+    /// Earlier calls whose result is still what calling again would give.
+    pub reads: Vec<Arc<Read>>,
+    /// Variables that can be written without being named.
+    pub exposed: Arc<HashSet<Root>>,
     /// Which objects the places belong to.
     pub facts: Arc<Facts>,
     /// In `main`: its second parameter and where it is.
@@ -601,6 +606,7 @@ impl State {
 
     fn merge(&mut self, other: &Self, widen: bool) -> bool {
         let mut changed = self.aliases.join(&other.aliases);
+        changed |= self.join_reads(other);
         changed |= self
             .defs
             .join_with(&other.defs, |a, b| (a == b).then(|| a.cloned()).flatten());
@@ -613,6 +619,7 @@ impl State {
             l.abs
         };
         let mut news = vec![];
+        let kept = |p: &Place| self.reads.iter().any(|r| r.value == *p);
         for (p, mine) in self.vals.iter() {
             let theirs = other.vals.get(p);
             // Comparing is cheaper than joining, and most are the same.
@@ -634,7 +641,8 @@ impl State {
             }
         }
         for (p, theirs) in other.vals.iter() {
-            if self.vals.get(p).is_none() {
+            let gone = other.reads.iter().any(|r| r.value == *p) && !kept(p);
+            if self.vals.get(p).is_none() && !gone {
                 let mut new = missing(p);
                 new.join(theirs);
                 news.push((p.clone(), new));
@@ -659,6 +667,7 @@ impl Domain for State {
     }
 
     fn forget(&mut self, var: &Place) {
+        self.forget_reads(var);
         self.vals.kill(var);
         self.aliases.kill(var);
         self.defs.kill(var);

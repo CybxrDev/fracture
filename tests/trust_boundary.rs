@@ -196,3 +196,12 @@ fn each_reader_is_shown_the_writer_next_to_it() {
         assert_eq!(f.path[0].func.rsplit("::").next(), Some(writer));
     }
 }
+
+#[test]
+fn a_repeated_read_has_the_bound_of_the_first_and_no_more() {
+    let r = scan("repeated_reads.c");
+    let f = held_by(&r, "below_the_header");
+    assert!(has_factor(f, "only the upper side is checked"), "{f:?}");
+    let f = held_by(&r, "received_again");
+    assert!(has_factor(f, "no bound at all"), "{f:?}");
+}
