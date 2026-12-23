@@ -148,3 +148,23 @@ fn every_way_of_registering_counts_as_installed() {
     assert!(hup.path[0].note.contains("SIGHUP"));
     assert!(hup.path[1].func.ends_with("install"));
 }
+
+#[test]
+fn a_jump_out_of_a_timeout_shows_what_it_cuts_off() {
+    let r = scan("jump_queue.c");
+    let found = about(&r, "too_slow");
+    assert_eq!(found.len(), 1);
+    let f = found[0];
+    assert!(
+        f.title.contains("run by signal handler `tick`"),
+        "{}",
+        f.title
+    );
+    assert!(f.title.contains("`realloc`"), "{}", f.title);
+    let notes: Vec<&str> = f.path.iter().map(|e| e.note.as_str()).collect();
+    assert!(notes[0].starts_with("saves the state"), "{notes:?}");
+    assert!(
+        notes.last().unwrap().starts_with("jumps back to `collect`"),
+        "{notes:?}"
+    );
+}

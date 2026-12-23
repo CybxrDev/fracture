@@ -8,10 +8,14 @@
 //! * Mismatch: a call path from the handler to one that is not. There is one
 //!   finding per handler and [`Class`] of danger.
 //!
+//! A handler that jumps out of the interrupted code is a mismatch of its own:
+//! see [`jump`].
+//!
 //! Such a call only does harm if it interrupts code using the same state, so
 //! [`window`] works out where the handler can run, and a finding is strong
 //! only if ordinary code uses that state there.
 
+mod jump;
 mod window;
 
 use super::{FamilyAnalysis, Store};
@@ -214,9 +218,10 @@ impl FamilyAnalysis for SignalContext {
             return;
         }
         let checker = Checker::new(program, handlers.keys().filter_map(|h| h.def()));
-        for (h, registrations) in handlers {
-            checker.check(h, &registrations, store);
+        for (h, registrations) in &handlers {
+            checker.check(h, registrations, store);
         }
+        jump::run(&checker, handlers.keys().copied(), store);
     }
 }
 

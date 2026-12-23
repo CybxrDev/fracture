@@ -58,6 +58,10 @@ pub struct FnModel {
     pub signal_safe: Option<bool>,
     /// Why it is unsafe in a signal handler.
     pub signal_hazards: Vec<Hazard>,
+    /// Saves the state in argument 0 for a later jump back, or jumps back.
+    pub jump: Option<Jump>,
+    /// Asks for a signal after the time in this argument; 0 cancels it.
+    pub alarm: Option<u32>,
     /// Builds a set of signals.
     pub signal_set: Option<SetOp>,
     /// Changes which signals are blocked.
@@ -96,6 +100,13 @@ pub enum NullKind {
     Extreme,
     /// On ordinary paths: not found, end of input, bad argument.
     Ordinary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Jump {
+    Save,
+    Back,
 }
 
 /// The function gives the caller ownership of a resource.
@@ -367,6 +378,8 @@ macro_rules! each_field {
         $scalar!($a.atomic, $b.atomic);
         $scalar!($a.raises, $b.raises);
         $scalar!($a.signal_safe, $b.signal_safe);
+        $scalar!($a.jump, $b.jump);
+        $scalar!($a.alarm, $b.alarm);
         $scalar!($a.signal_set, $b.signal_set);
         $scalar!($a.signal_mask, $b.signal_mask);
         $list!($a.nonnull, $b.nonnull);

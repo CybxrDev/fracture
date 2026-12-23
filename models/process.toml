@@ -5,6 +5,18 @@ names = ["exit", "_exit", "_Exit", "abort", "quick_exit", "pthread_exit", "longj
 noreturn = true
 
 [[fn]]
+names = ["setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp"]
+jump = "save"
+
+[[fn]]
+names = ["longjmp", "_longjmp", "siglongjmp"]
+jump = "back"
+
+[[fn]]
+names = ["alarm", "ualarm"]
+alarm = 0
+
+[[fn]]
 names = ["getenv", "secure_getenv"]
 returns_null = "ordinary"
 nonnull = [0]

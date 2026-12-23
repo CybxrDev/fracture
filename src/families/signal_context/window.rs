@@ -353,7 +353,7 @@ impl<'a> Pass<'a> {
         let (Some(call), Some(site)) = (p.call(at), p.calls().site(at)) else {
             return vec![];
         };
-        let sure = site.callees().count() == 1 && !self.flows.avoidable(at);
+        let sure = site.callees().count() == 1;
         let mut out = vec![];
         for t in site.callees() {
             if let Some(g) = t.func.def() {
@@ -526,8 +526,13 @@ impl<'a> Pass<'a> {
         let mut installs = vec![];
         flow.replay(self.program(), f, self, |at, step, st| match step {
             Step::Stmt(_) => {
-                let here = self.installs(at, st);
-                installs.extend(here.into_iter().filter(Install::depends_on_caller));
+                let here = self.installs(at, st).into_iter();
+                // Callers see a call as one step, so they must be told what
+                // some ways through it leave out. Here the flow knows.
+                installs.extend(here.filter(Install::depends_on_caller).map(|mut i| {
+                    i.always &= !self.flows.avoidable(at);
+                    i
+                }));
             }
             Step::Term(t) if matches!(t.kind, TermKind::Return { .. }) => {
                 out = Some(match out {
