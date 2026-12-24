@@ -6,6 +6,7 @@
   bench/run score [ID...]     print the table; --markdown for docs/benchmarks.md
   --set heldout               use bench/heldout.toml: code nobody tunes on, results kept apart
   --set heldout2              the same with bench/heldout2.toml, the second such set
+  --set heldout3              the same with bench/heldout3.toml, the third
   -j N                        releases handled at the same time (default 2)
 
 A flaw counts as found ("yes") when a finding of the expected family names one expected holder
@@ -20,7 +21,8 @@ import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, sub
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "bench/work"
-RESULTS = {"targets": WORK / "results", "heldout": WORK / "results-heldout", "heldout2": WORK / "results-heldout2"}
+RESULTS = {"targets": WORK / "results", "heldout": WORK / "results-heldout", "heldout2": WORK / "results-heldout2",
+           "heldout3": WORK / "results-heldout3"}
 LIMIT = 300  # seconds for one scan: more than that is a defect
 FRACTURE = ROOT / "target/release/fracture"
 SANDBOX = ROOT / "scripts/sandboxed"

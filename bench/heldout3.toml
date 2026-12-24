@@ -1,0 +1,362 @@
+# Scoring data for bench/run --set heldout3 only. The engine must never read this file.
+# Fields as in targets.toml.
+
+[[target]]
+id = "socat-handlers"
+cve = "CVE-2015-1379"
+family = "signal-context"
+fit = "good"
+
+[target.vulnerable]
+version = "1.7.2.4"
+url = "https://snapshot.debian.org/archive/debian/20140624T222113Z/pool/main/s/socat/socat_1.7.2.4.orig.tar.bz2"
+sha256 = "4b7739901c6fad1e460f3e5b1868fb4c2a1427febbba7a510cd2e42fd4941e09"
+
+[target.fixed]
+version = "1.7.3.0"
+url = "https://snapshot.debian.org/archive/debian/20150523T095744Z/pool/main/s/socat/socat_1.7.3.0.orig.tar.bz2"
+sha256 = "0767e850c0329b9fdf711c6cd468565cbbb28786ba1a8a1cbd5531d4016b3e04"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-openssl --disable-readline'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that a signal handler logs a message through functions that are not async-signal-safe.
+holder = [
+  { function = "socat_signal", file = "socat.c", line = 1407 },
+  { function = "childdied", file = "xiosigchld.c", line = 70 },
+  { function = "xiosigaction_hasread", file = "xio-socket.c", line = 1107 },
+  { function = "socatsignalpass", file = "xiosignal.c", line = 50 },
+  { function = "signal_kill_pid", file = "xioshutdown.c", line = 13 },
+]
+provider = [
+  { function = "msg", file = "error.c", line = 186 },
+  { function = "_msg", file = "error.c", line = 268 },
+]
+
+[[target]]
+id = "matio-mat4-name"
+cve = "CVE-2019-17533"
+family = "object-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "1.5.17"
+url = "https://github.com/tbeu/matio/releases/download/v1.5.17/matio-1.5.17.tar.gz"
+sha256 = "5e455527d370ab297c4abe5a2ab4d599c93ac7c1a0c85d841cc5c22f8221c400"
+
+[target.fixed]
+version = "1.5.18"
+url = "https://github.com/tbeu/matio/releases/download/v1.5.18/matio-1.5.18.tar.gz"
+sha256 = "5fad71a63a854d821cc6f4e8c84da837149dd5fb57e1e2baeffd85fa0f28fe25"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --with-hdf5=no'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that the `name` read from a version 4 file is used as a string although nothing ends it with a zero.
+holder = [
+  { function = "Mat_GetDir", file = "src/mat.c", line = 600 },
+  { function = "Mat_VarReadInfo", file = "src/mat.c", line = 2343 },
+  { function = "Mat_VarPrint", file = "src/mat.c", line = 1918 },
+]
+provider = [
+  { function = "Mat_VarReadNextInfo4", file = "src/mat4.c", line = 758 },
+]
+
+[[target]]
+id = "libarchive-umask"
+cve = "CVE-2023-30571"
+family = "shared-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "3.8.9"
+url = "https://github.com/libarchive/libarchive/releases/download/v3.8.9/libarchive-3.8.9.tar.gz"
+sha256 = "f5a6539059cf5e597dbeda37bfa4874b1e8dea063c8d93bf85a2b44af90a5bd4"
+
+[target.fixed]
+version = "3.8.10"
+url = "https://github.com/libarchive/libarchive/releases/download/v3.8.10/libarchive-3.8.10.tar.gz"
+sha256 = "a1bffbe5152cfe869751179e7b16648c87c461cb8c46eee75062efbe164cc57c"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --without-xml2 --without-expat --without-openssl'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that the umask of the whole process is set to zero for a moment while other threads may create files.
+holder = [
+  { function = "_archive_write_disk_header", file = "libarchive/archive_write_disk_posix.c", line = 582 },
+  { function = "archive_write_disk_new", file = "libarchive/archive_write_disk_posix.c", line = 2005 },
+]
+provider = [
+  { function = "umask", file = "libc", line = 0 },
+]
+
+[[target]]
+id = "libnbd-copy-error"
+cve = "CVE-2022-0485"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "1.10.3"
+url = "https://download.libguestfs.org/libnbd/1.10-stable/libnbd-1.10.3.tar.gz"
+sha256 = "d9b4a527ca74c4fbb1ff4bf61ba1539116b659e8079c170244cf803a2e4b0776"
+
+[target.fixed]
+version = "1.10.4"
+url = "https://download.libguestfs.org/libnbd/1.10-stable/libnbd-1.10.4.tar.gz"
+sha256 = "a201b49e3ace42c1a0a509355fabf0fbe90bfad242674418afc4127459ca423d"
+
+[target.build]
+configure = '''LIBXML2_CFLAGS=-I$(xcrun --show-sdk-path)/usr/include/libxml2 LIBXML2_LIBS=-lxml2 ./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --disable-ocaml --disable-python --disable-golang --disable-fuse --without-gnutls'''
+build = '''make -k -j2 -C common/utils; make -k -j2 -C lib; make -k -j2 -C copy; make -k -j2 -C info'''
+
+[target.expected]
+# Counts if it says that a completion callback ignores the error handed to it, so that a failed read or write passes for a good one.
+holder = [
+  { function = "finished_read", file = "copy/multi-thread-copying.c", line = 375 },
+  { function = "free_command", file = "copy/multi-thread-copying.c", line = 544 },
+]
+provider = [
+  { function = "nbd_internal_abort_commands", file = "lib/states.c", line = 732 },
+]
+
+[[target]]
+id = "shapelib-split"
+cve = "CVE-2022-0699"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "1.5.0"
+url = "https://download.osgeo.org/shapelib/shapelib-1.5.0.tar.gz"
+sha256 = "1fc0a480982caef9e7b9423070b47750ba34cd0ba82668f2e638fab1d07adae1"
+
+[target.fixed]
+version = "1.6.0"
+url = "https://download.osgeo.org/shapelib/shapelib-1.6.0.tar.gz"
+sha256 = "19528b24377241705637320c367943031ad5088665d1fb0e1eaa52a71264a6c4"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared'''
+build = '''make -k -j2; make -k -j2 -C contrib'''
+
+[target.expected]
+# Counts if it says that `copy`, freed after the loop, is freed again when the last reallocation fails.
+holder = [
+  { function = "split", file = "contrib/shpsort.c", line = 267 },
+]
+provider = [
+  { function = "split", file = "contrib/shpsort.c", line = 267 },
+]
+
+[[target]]
+id = "pupnp-node-compare"
+cve = "CVE-2026-57486"
+family = "nullness"
+fit = "good"
+
+[target.vulnerable]
+version = "2.0.1"
+url = "https://github.com/pupnp/pupnp/releases/download/release-2.0.1/libupnp-2.0.1.tar.bz2"
+sha256 = "0887c4d54a12aabf0ffeea04a8ab72202730300ea51828c0ed540ffdedbaaf48"
+
+[target.fixed]
+version = "2.0.2"
+url = "https://github.com/pupnp/pupnp/releases/download/release-2.0.2/libupnp-2.0.2.tar.bz2"
+sha256 = "4a79edb812397e38b85bb95344a7fda4a17f54fbf53fdb828cc23ddb7e695f77"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --disable-samples'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that fields which may be NULL in a new attribute node (value, namespace, prefix, local name) go to strcmp unchecked.
+holder = [
+  { function = "ixmlNode_compare", file = "ixml/src/node.c", line = 519 },
+]
+provider = [
+  { function = "ixmlDocument_createAttributeEx", file = "ixml/src/document.c", line = 263 },
+  { function = "ixmlAttr_init", file = "ixml/src/attr.c", line = 37 },
+]
+
+[[target]]
+id = "lcms2-cube-size"
+cve = "CVE-2026-41254"
+family = "trust-boundary"
+fit = "partial"
+
+[target.vulnerable]
+version = "2.18"
+url = "https://github.com/mm2/Little-CMS/releases/download/lcms2.18/lcms2-2.18.tar.gz"
+sha256 = "ee67be3566f459362c1ee094fde2c159d33fa0390aa4ed5f5af676f9e5004347"
+
+[target.fixed]
+version = "2.19"
+url = "https://github.com/mm2/Little-CMS/releases/download/lcms2.19/lcms2-2.19.tar.gz"
+sha256 = "49e7e134e4299733dd0eda434fa468997a28ab3d33fa397c642b03644f552216"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --without-jpeg --without-tiff'''
+build = '''make -k -j2 -C src'''
+
+[target.expected]
+# Counts if it says that the grid sizes from a profile are multiplied into an allocation size that can wrap.
+holder = [
+  { function = "CubeSize", file = "src/cmslut.c", line = 461 },
+]
+provider = [
+  { function = "ReadCLUT", file = "src/cmstypes.c", line = 2599 },
+  { function = "Type_MPEclut_Read", file = "src/cmstypes.c", line = 4618 },
+]
+
+[[target]]
+id = "neomutt-imap-open"
+cve = "CVE-2020-28896"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "20200925"
+url = "https://github.com/neomutt/neomutt/archive/refs/tags/20200925/neomutt-20200925.tar.gz"
+sha256 = "dcec98ea2454d7695ff92184c33a0051c2b3c46320f81f7889c4580c943140dd"
+
+[target.fixed]
+version = "20201120"
+url = "https://github.com/neomutt/neomutt/archive/refs/tags/20201120/neomutt-20201120.tar.gz"
+sha256 = "48191d4f17cb1e5fd094ca92c581e1bb9599f058c122cc0e35df4e1c0cb53f47"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --ssl --with-ssl=/opt/homebrew/opt/openssl@3 --disable-idn --disable-nls --disable-doc'''
+build = '''make -k -j2'''
+drop = ["autosetup", "docs", "test"]
+
+[target.expected]
+# Counts if it says that the failure of opening the connection is ignored and the login goes on.
+holder = [
+  { function = "imap_login", file = "imap/imap.c", line = 1832 },
+]
+provider = [
+  { function = "imap_open_connection", file = "imap/imap.c", line = 734 },
+]
+
+[[target]]
+id = "mujs-regexp-source"
+cve = "CVE-2021-33796"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "1.1.1"
+url = "https://mujs.com/downloads/mujs-1.1.1.tar.gz"
+sha256 = "bf8c1407fa434b473cffc1668eb0191ea447196653c90f175b1d893fabf2c95c"
+
+[target.fixed]
+version = "1.1.2"
+url = "https://mujs.com/downloads/mujs-1.1.2.tar.gz"
+sha256 = "b5543a90b29a91dd4c44c0865df880da80e912397453936b7c77edc3686b80a5"
+
+[target.build]
+build = '''for f in js*.c pp.c regexp.c utf.c utftype.c main.c; do cc -std=c99 -I. -c -o /dev/null $f; done'''
+
+[target.expected]
+# Counts if it says that the source text of a regular expression is pushed without a copy and freed with its object.
+holder = [
+  { function = "jsR_hasproperty", file = "jsrun.c", line = 498 },
+]
+provider = [
+  { function = "jsG_freeobject", file = "jsgc.c", line = 37 },
+]
+
+[[target]]
+id = "libmobi-index-tags"
+cve = "CVE-2022-29788"
+family = "nullness"
+fit = "good"
+
+[target.vulnerable]
+version = "0.10"
+url = "https://github.com/bfabiszewski/libmobi/releases/download/v0.10/libmobi-0.10.tar.gz"
+sha256 = "5d6783259f89d33c0e0d176e33854ab9931088b87b6a00bfe882ba07747d0e68"
+
+[target.fixed]
+version = "0.11"
+url = "https://github.com/bfabiszewski/libmobi/releases/download/v0.11/libmobi-0.11.tar.gz"
+sha256 = "6a7cbfb2b8f00849f02af3d913a694a0d7c7e7acb6b801625373f32e57db8051"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-shared'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that `tagvalues` is read although it is NULL for an index entry without values.
+holder = [
+  { function = "mobi_trie_insert_infl", file = "src/index.c", line = 1054 },
+]
+provider = [
+  { function = "mobi_parse_index_entry", file = "src/index.c", line = 340 },
+]
+
+[[target]]
+id = "rtl433-rfraw"
+cve = "CVE-2025-34450"
+family = "trust-boundary"
+fit = "good"
+
+[target.vulnerable]
+version = "25.02"
+url = "https://github.com/merbanan/rtl_433/archive/refs/tags/25.02/rtl_433-25.02.tar.gz"
+sha256 = "5a409ea10e6d3d7d4aa5ea91d2d6cc92ebb2d730eb229c7b37ade65458223432"
+
+[target.fixed]
+version = "25.12"
+url = "https://github.com/merbanan/rtl_433/archive/refs/tags/25.12/rtl_433-25.12.tar.gz"
+sha256 = "d283ec7a41a02d398e8918b20b65df3bf684cf4478371830662004005dadcdd2"
+
+[target.build]
+configure = '''cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX=$PWD/.sandbox/prefix -DENABLE_RTLSDR=OFF -DENABLE_SOAPYSDR=OFF -DENABLE_OPENSSL=OFF -DBUILD_DOCUMENTATION=OFF -DBUILD_TESTING=OFF'''
+
+[target.expected]
+# Counts if it says that the length of the input text decides how many pulses are written into the fixed arrays.
+holder = [
+  { function = "parse_rfraw", file = "src/rfraw.c", line = 92 },
+]
+provider = [
+  { function = "rfraw_parse", file = "src/rfraw.c", line = 177 },
+  { function = "hexstr_get_nibble", file = "src/rfraw.c", line = 16 },
+]
+
+[[target]]
+id = "libcomps-unite"
+cve = "CVE-2019-3817"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "0.1.9"
+url = "https://github.com/rpm-software-management/libcomps/archive/refs/tags/libcomps-0.1.9.tar.gz"
+sha256 = "9a5e2545a9742f30eba2764ec95fb6124e9adce2386822979df4adca1e515fdf"
+
+[target.fixed]
+version = "0.1.10"
+url = "https://github.com/rpm-software-management/libcomps/archive/refs/tags/libcomps-0.1.10.tar.gz"
+sha256 = "096db842b80ef575d74a66bc620dcc919a6d3e5135d969f933bfe58bc2f04a86"
+
+[target.build]
+build = '''cd libcomps/src; for f in *.c; do cc -std=c99 -I. -I$(xcrun --show-sdk-path)/usr/include/libxml2 -c -o /dev/null $f; done'''
+
+[target.expected]
+# Counts if it says that `pair` is written at the start of a round of the loop although the round before may have freed it.
+holder = [
+  { function = "comps_objmrtree_unite", file = "libcomps/src/comps_objmradix.c", line = 281 },
+  { function = "comps_mrtree_unite", file = "libcomps/src/comps_mradix.c", line = 174 },
+]
+provider = [
+  { function = "comps_objmrtree_unite", file = "libcomps/src/comps_objmradix.c", line = 281 },
+  { function = "comps_mrtree_unite", file = "libcomps/src/comps_mradix.c", line = 174 },
+]
