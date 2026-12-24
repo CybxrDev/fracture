@@ -13,6 +13,10 @@ allocates = [{ kind = "heap" }]
 sinks = [{ arg = 0, role = "alloc_size" }, { arg = 1, role = "alloc_size" }]
 
 [[fn]]
+names = ["calloc"]
+clears = true
+
+[[fn]]
 names = ["realloc"]
 returns_null = "allocation"
 allocates = [{ kind = "heap" }]

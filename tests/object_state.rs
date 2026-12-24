@@ -201,3 +201,69 @@ fn closing_again_after_a_failure_is_not_strong() {
     assert!(!strong(by(&r, "close_stubbornly")));
     assert!(strong(by(&r, "close_twice")));
 }
+
+/// Findings about fields that the maker of an object left out, by field.
+fn unset(fixture: &str) -> std::collections::BTreeMap<String, f64> {
+    let r = scan(fixture);
+    let field = |f: &Finding| match &r.assumption(&f.assumption).unwrap().subject {
+        Subject::Shared { path } => path.clone(),
+        s => panic!("not about a field: {s:?}"),
+    };
+    let out = r.findings.iter().map(|f| (field(f), f.confidence));
+    out.collect()
+}
+
+#[test]
+fn a_field_never_set_is_strong_and_shows_the_whole_way() {
+    let r = scan("unset_next.c");
+    let f = by(&r, "load");
+    assert!(f.confidence >= 0.9, "{}", f.confidence);
+    assert_eq!(f.cwe, Some(908));
+    let a = r.assumption(&f.assumption).unwrap();
+    assert_eq!(short(&a.holder), "find");
+    // Made, given away, read.
+    let lines: Vec<u32> = f.path.iter().map(|s| s.loc.line).collect();
+    assert_eq!(lines, [25, 29, 42]);
+    let g = r.guarantee(&f.guarantees[0]).unwrap();
+    assert_eq!(short(&g.provider), "load");
+}
+
+#[test]
+fn makers_that_set_the_field_are_recorded_as_keeping_the_rule() {
+    let r = scan("unset_next.c");
+    let subject = Subject::Shared {
+        path: "good.next".into(),
+    };
+    let a = r.assumptions.iter().find(|a| a.subject == subject).unwrap();
+    assert_eq!(a.status, Status::Satisfied);
+    let g = r.guarantees.iter().find(|g| g.subject == subject).unwrap();
+    assert_eq!(short(&g.provider), "gload");
+}
+
+#[test]
+fn fields_left_out_on_some_paths_are_strong_without_an_excuse() {
+    let found = unset("unset_branch.c");
+    let fields: Vec<&str> = found.keys().map(|k| k.as_str()).collect();
+    assert_eq!(fields, ["conn.timeout", "job.args", "msg.len", "rule.min"]);
+    assert!(found.values().all(|c| *c >= 0.7), "{found:?}");
+    // Set on the other paths: less sure than never set at all.
+    assert!(found["conn.timeout"] < found["msg.len"]);
+}
+
+#[test]
+fn a_setter_or_a_test_makes_an_unset_field_weak() {
+    let found = unset("unset_later.c");
+    let strong = found.iter().filter(|x| *x.1 >= 0.7);
+    let strong: Vec<&str> = strong.map(|x| x.0.as_str()).collect();
+    assert_eq!(strong, ["part.y", "plain.y"]);
+    assert!(found["part.y"] < found["plain.y"]);
+    for weak in [
+        "entry.stamp",
+        "row.owner",
+        "sock.done",
+        "tree.left",
+        "tree.right",
+    ] {
+        assert!(found[weak] < 0.7, "{weak}: {}", found[weak]);
+    }
+}

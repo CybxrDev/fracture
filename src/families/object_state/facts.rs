@@ -302,7 +302,8 @@ impl Origins {
         p
     }
 
-    fn made_by(&self, p: &Place) -> &[Point] {
+    /// The calls whose results the variable may hold.
+    pub fn made_by(&self, p: &Place) -> &[Point] {
         self.calls.get(&p.root).map_or(&[], |c| c)
     }
 }
@@ -311,6 +312,10 @@ impl Origins {
 pub struct Collector<'a> {
     pub program: &'a Program,
     pub names: &'a Names,
+    /// For a close look at single functions: a test of a field is an event
+    /// like other reads, repeated events are kept, and a field handed to a
+    /// function does not count as looked at.
+    pub tests: bool,
 }
 
 /// How an expression is evaluated.
@@ -472,11 +477,17 @@ impl<'a> Collector<'a> {
             // Compared with something that is not constant, or after a cast.
             if let Some(p) = Place::of(strip_casts(e)) {
                 let p = o.canon(p);
-                if self.names.split(&p).is_none() {
-                    out.push(Fact {
+                match self.names.split(&p) {
+                    None => out.push(Fact {
                         base: p,
                         what: Known::Looked(Topic::Value),
-                    });
+                    }),
+                    // A copy of the field, in a variable.
+                    Some((base, x)) if self.tests => out.push(Fact {
+                        base,
+                        what: Known::Looked(Topic::Field(x, None)),
+                    }),
+                    Some(_) => {}
                 }
             }
         };
@@ -565,6 +576,9 @@ impl<'a> Collector<'a> {
                         Mode::Follow => here.push((i, Act::Event(Key::Follow(x), base))),
                         Mode::Read if !written => here.push((i, Act::Event(Key::Read(x), base))),
                         Mode::Test => {
+                            if self.tests {
+                                here.push((i, Act::Event(Key::Read(x), base.clone())));
+                            }
                             let what = Known::Looked(Topic::Field(x, None));
                             let id = fact(&mut out.facts, Fact { base, what });
                             here.push((i, Act::Gen(id)));
@@ -582,7 +596,8 @@ impl<'a> Collector<'a> {
                     }
                     let args: Vec<Arg> = call.args.iter().map(|a| self.arg(f, o, a)).collect();
                     // A field's value handed over to be judged elsewhere.
-                    for p in args.iter().filter_map(|a| a.value.as_ref()) {
+                    let judged = args.iter().filter(|_| !self.tests);
+                    for p in judged.filter_map(|a| a.value.as_ref()) {
                         if let Some((base, x)) = self.names.split(p) {
                             let what = Known::Looked(Topic::Field(x, None));
                             let id = fact(&mut out.facts, Fact { base, what });
@@ -605,7 +620,8 @@ impl<'a> Collector<'a> {
                             let what = Known::Set(x);
                             let id = fact(&mut out.facts, Fact { base, what });
                             here.push((i, Act::Gen(id)));
-                        } else if p.path.is_empty() || Place::of(dst).is_some_and(|d| d == p) {
+                        } else if Place::of(dst).is_some_and(|d| d == p) {
+                            // Not `q = p`, where `q` is another name for `p`.
                             // `*p = v` replaces the object; `p = v` leaves it.
                             let whole = !p.path.is_empty();
                             here.push((i, Act::Kill(p.clone())));
@@ -627,6 +643,8 @@ impl<'a> Collector<'a> {
                     self.uses(f, o, e, Mode::Test, &mut |base, x, mode| {
                         if mode == Mode::Follow {
                             here.push((i, Act::Event(Key::Follow(x), base)));
+                        } else if mode == Mode::Test && self.tests {
+                            here.push((i, Act::Event(Key::Read(x), base)));
                         }
                     });
                     if let TermKind::Return { .. } = b.term.kind {
@@ -830,6 +848,21 @@ impl<'a> Collector<'a> {
             }
         }
 
+        // Settings: global numbers that something is tested for.
+        let setting = |p: &Place| {
+            let Root::Global(g) = &p.root else {
+                return false;
+            };
+            let global = self.program.global(g);
+            p.path.is_empty() && global.is_some_and(|g| g.ty.kind == TyKind::Int)
+        };
+        let settings: Vec<&Root> = match self.tests {
+            true => {
+                let facts = out.facts.iter().filter(|x| setting(&x.base));
+                facts.map(|x| &x.base.root).collect()
+            }
+            false => vec![],
+        };
         let mut events = vec![];
         let mut calls = vec![];
         let mut seen: HashSet<(Key, Place, KnownFacts)> = HashSet::new();
@@ -858,9 +891,24 @@ impl<'a> Collector<'a> {
                 };
                 match a {
                     Act::Event(key, base) => {
-                        let near = |p: &Place| p.is_within(base) || contains(p, base);
-                        let known = known(&st, &near, &[&base.root]);
-                        if seen.insert((*key, base.clone(), known.clone())) {
+                        // What holds the pointer to the object, and what that
+                        // is a field of.
+                        let holds = |p: &Place| match &base.path[..] {
+                            [rest @ .., Proj::Deref] => {
+                                let outer = rest.split_last().map(|x| x.1);
+                                p.path == rest || Some(&p.path[..]) == outer
+                            }
+                            _ => false,
+                        };
+                        let near = |p: &Place| {
+                            p.is_within(base)
+                                || contains(p, base)
+                                || self.tests && (holds(p) || setting(p))
+                        };
+                        let mut roots = settings.clone();
+                        roots.push(&base.root);
+                        let known = known(&st, &near, &roots);
+                        if self.tests || seen.insert((*key, base.clone(), known.clone())) {
                             events.push(Event {
                                 key: *key,
                                 at,
@@ -874,8 +922,12 @@ impl<'a> Collector<'a> {
                         for a in args {
                             all.extend(a.object.iter().chain(&a.value));
                         }
-                        let near = |p: &Place| all.iter().any(|a| p.is_within(a) || contains(p, a));
-                        let roots: Vec<&Root> = all.iter().map(|p| &p.root).collect();
+                        let near = |p: &Place| {
+                            all.iter().any(|a| p.is_within(a) || contains(p, a))
+                                || self.tests && setting(p)
+                        };
+                        let mut roots = settings.clone();
+                        roots.extend(all.iter().map(|p| &p.root));
                         let known = known(&st, &near, &roots);
                         calls.push(CallRec {
                             at,

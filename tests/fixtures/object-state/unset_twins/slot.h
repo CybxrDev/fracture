@@ -1,0 +1,1 @@
+struct slot { void *priv; };

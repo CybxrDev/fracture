@@ -9,14 +9,17 @@
 //!   2. most uses of the object establish something first, and one does not
 //!      ([`beliefs`]);
 //!   3. a field works as a state machine, and code moves it on, or does what
-//!      others do only in some states, without a look at it ([`machines`]).
+//!      others do only in some states, without a look at it ([`machines`]);
+//!   4. a new object is stored or handed back, one field was not set on the
+//!      way, and other code reads that field ([`unset`]).
 //!
-//! [`facts`] collects what the last two are read from.
+//! [`facts`] collects what the last three are read from.
 
 mod beliefs;
 mod facts;
 mod handles;
 mod machines;
+mod unset;
 
 use super::{FamilyAnalysis, Store};
 use crate::contract::*;
@@ -41,6 +44,7 @@ impl FamilyAnalysis for ObjectState {
         let collector = Collector {
             program,
             names: &names,
+            tests: false,
         };
         let traits = summarize(program, |f, done| collector.summarize(f, done));
 
@@ -83,6 +87,7 @@ impl FamilyAnalysis for ObjectState {
             m.rule(r);
         }
         m.report();
+        unset::run(&judge, store);
     }
 }
 

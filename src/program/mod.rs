@@ -85,6 +85,8 @@ pub struct Program {
     decls: BTreeMap<String, FnDecl>,
     globals: BTreeMap<String, Global>,
     records: HashMap<String, Record>,
+    /// Records that have other fields in some other file.
+    ambiguous: HashSet<String>,
     /// Per function: where each temporary is first assigned.
     temps: Vec<HashMap<Box<str>, (u32, u32)>>,
     returns: Vec<bool>,
@@ -219,6 +221,12 @@ impl Program {
 
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.records.values()
+    }
+
+    /// Whether files disagree on what is in the record: two that are private
+    /// to their files can have the same name. [`Program::record`] gives one.
+    pub fn is_ambiguous(&self, record: &str) -> bool {
+        self.ambiguous.contains(record)
     }
 
     pub fn record(&self, name: &str) -> Option<&Record> {
@@ -438,6 +446,7 @@ pub struct Linker {
     decls: BTreeMap<String, FnDecl>,
     globals: BTreeMap<String, Global>,
     records: HashMap<String, Record>,
+    ambiguous: HashSet<String>,
 }
 
 impl Linker {
@@ -497,6 +506,12 @@ impl Linker {
                 });
             if old.fields.is_empty() {
                 *old = r;
+            } else if !r.fields.is_empty() {
+                let names =
+                    |r: &Record| r.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+                if names(old) != names(&r) {
+                    self.ambiguous.insert(r.name);
+                }
             }
         }
     }
@@ -545,6 +560,7 @@ impl Linker {
             decls: self.decls,
             globals: self.globals,
             records: self.records,
+            ambiguous: self.ambiguous,
             temps: vec![],
             calls: CallGraph::default(),
         };

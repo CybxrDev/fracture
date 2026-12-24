@@ -53,7 +53,8 @@ void link_reset(struct link *l) { memset(l, 0, sizeof *l); emit(l, 9); }
 
 /* most callers prepare the object by a call */
 void load_key(struct link *l) { l->key = "k"; }
-int sign(struct link *l) { return l->key[0]; }
+/* and link_new does not set it either */
+int sign(struct link *l) { return l->key[0]; } // EXPECT: object-state
 int d1(struct link *l) { load_key(l); return sign(l); }
 int d2(struct link *l) { load_key(l); l->count++; return sign(l); }
 int d3(struct link *l) { load_key(l); return sign(l) + 1; }

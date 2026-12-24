@@ -55,6 +55,8 @@ pub struct FnModel {
     /// Pointer arguments that must not be NULL.
     pub nonnull: Vec<u32>,
     pub allocates: Vec<Allocates>,
+    /// The memory it returns is all zero.
+    pub clears: bool,
     pub frees: Vec<Frees>,
     /// Handles this function opens, needs open, or closes, beyond what
     /// `allocates` and `frees` say. An integer argument is the handle itself;
@@ -495,6 +497,7 @@ impl FnModel {
         self.failure = self.failure.union(&b.failure);
         self.success = self.success.union(&b.success);
         self.noreturn |= b.noreturn;
+        self.clears |= b.clears;
         self.joins_thread |= b.joins_thread;
         self.once |= b.once;
         each_field!(self, b, set_if_some, extend);
@@ -504,6 +507,7 @@ impl FnModel {
         set_if_nonempty!(self.failure, b.failure);
         set_if_nonempty!(self.success, b.success);
         self.noreturn |= b.noreturn;
+        self.clears |= b.clears;
         self.joins_thread |= b.joins_thread;
         self.once |= b.once;
         each_field!(self, b, set_if_some, set_if_nonempty);
