@@ -348,14 +348,23 @@ impl Analysis for Args<'_> {
                         self.at_least(r, l, 0, st);
                     }
                     Rel::Ne => {
-                        let d = self.linear(l).zip(self.linear(r));
-                        if let Some(Linear {
-                            argc: 1,
-                            var: None,
-                            c,
-                        }) = d.and_then(|(a, b)| self.sum(a, b, -1))
-                        {
-                            st.argc = st.argc.minus(&Ranges::single(-c));
+                        for (l, r) in [(l, r), (r, l)] {
+                            let d = self.linear(l).zip(self.linear(r));
+                            let d = d.and_then(|(a, b)| self.sum(a, b, -1));
+                            match d {
+                                Some(Linear {
+                                    argc: 1,
+                                    var: None,
+                                    c,
+                                }) => st.argc = st.argc.minus(&Ranges::single(-c)),
+                                // `i <= argc`, and now they differ.
+                                Some(Linear {
+                                    argc: 1,
+                                    var: Some((-1, v)),
+                                    c,
+                                }) if st.ahead(&v) == Some(-c) => st.ahead.set(v, 1 - c),
+                                _ => {}
+                            }
                         }
                     }
                 }

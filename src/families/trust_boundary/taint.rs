@@ -577,6 +577,13 @@ impl<'a> Taint<'a> {
         }
         let part = decode_step(op, &a, &b);
         let mut val = arithmetic(op, &a.val, &b.val, ty);
+        let shared = a.val.sources().any(|(s, _)| b.val.0.contains_key(s));
+        // `x >> (32 - n)` keeps the top `n` bits: the program chose how many.
+        let top_bits = matches!(strip_casts(r), Expr::Bin { op, l, r }
+            if op == "-" && const_int(l) == ty.map(|t| i64::from(t.0)) && const_int(r).is_none());
+        if op == ">>" && top_bits && !shared && ty.is_some_and(|t| !t.1) {
+            val = Val::plain(0, INF);
+        }
         let mixed = |v: &Val| v.hull().0 != v.hull().1;
         if op == "^" && ty.is_some_and(|t| t.0 > 8) && mixed(&a.val) && mixed(&b.val) {
             // Hashing or encryption: nobody means a size or an index by it.
@@ -2141,6 +2148,11 @@ pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
                 continue;
             }
             let mut own = (x.lo, x.hi);
+            // `x % n` is below `n`, which has nothing to do with `x`.
+            let positive = own.0 >= 0 && !x.neg || min == 0;
+            if op == "%" && left && !fixed && !other.0.contains_key(s) && positive {
+                continue;
+            }
             // What a negative number became is reduced like any other.
             let reduced = match op {
                 ">>" | "/" => left && fixed && o.0 > 0,

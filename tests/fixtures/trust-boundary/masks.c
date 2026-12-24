@@ -68,3 +68,22 @@ void rest(const unsigned char *p, unsigned char *out, int block) {
     int n = (int)get32(p);
     memset(out, 0, n - block); // EXPECT: trust-boundary
 }
+
+// A remainder is below what it was divided by, which the program chose.
+uint32_t slot(const unsigned char *p, const uint32_t *table, uint32_t slots) {
+    return table[get32(p) % slots];
+}
+
+uint32_t signed_slot(const unsigned char *p, const uint32_t *table, int slots) {
+    int32_t x = (int32_t)get32(p);
+    return table[x % slots]; // EXPECT: trust-boundary
+}
+
+// The top `bits` bits of a hash. Shifted by less, it can be anything.
+uint32_t top_bits(const unsigned char *p, const uint32_t *table, int bits) {
+    return table[(get32(p) * 2654435761U) >> (32 - bits)];
+}
+
+uint32_t low_shift(const unsigned char *p, const uint32_t *table, int bits) {
+    return table[get32(p) >> bits]; // EXPECT: trust-boundary
+}
