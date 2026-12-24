@@ -129,7 +129,67 @@ pub struct Taint<'a> {
     pub shared: &'a RefCell<Shared>,
     /// See [`State::built`].
     pub built: Arc<HashSet<String>>,
+    /// Arrays nobody writes to: their content is the program's own.
+    pub tables: &'a HashSet<Arc<str>>,
     pub objects: &'a Objects,
+}
+
+/// Global arrays that are constant, or defined here and only ever read
+/// element by element.
+pub fn tables(program: &Program) -> HashSet<Arc<str>> {
+    /// Notes arrays used in any other way. `read`: only an element of `e` is
+    /// looked at.
+    fn uses(e: &Expr, read: bool, out: &mut HashSet<Arc<str>>) {
+        match e {
+            Expr::Var {
+                scope: Scope::Global,
+                name,
+            } if !read => {
+                out.insert(name.as_str().into());
+            }
+            Expr::Index { base, idx } => {
+                uses(base, read, out);
+                uses(idx, true, out);
+            }
+            Expr::Field { base, .. } => uses(base, read, out),
+            Expr::Deref { e } => uses(e, true, out),
+            Expr::Un { e, .. } | Expr::Cast { e, .. } => uses(e, read, out),
+            Expr::Addr { e } => uses(e, false, out),
+            Expr::Bin { l, r, .. } => {
+                uses(l, read, out);
+                uses(r, read, out);
+            }
+            _ => {}
+        }
+    }
+    let mut used = HashSet::new();
+    for (f, func) in program.functions() {
+        // An element that is a number is read; anything else may be kept.
+        let number = |e: &Expr| {
+            let t = program.type_of(f, e);
+            t.is_some_and(|t| matches!(t.kind, TyKind::Int | TyKind::Float))
+        };
+        for b in &func.blocks {
+            for s in &b.stmts {
+                match &s.kind {
+                    StmtKind::Assign { dst, src } => {
+                        uses(dst, false, &mut used);
+                        uses(src, number(src), &mut used);
+                    }
+                    StmtKind::Call { dst, args, .. } => {
+                        dst.iter().for_each(|d| uses(d, false, &mut used));
+                        args.iter().for_each(|a| uses(a, number(a), &mut used));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let array = |g: &&Global| g.ty.kind == TyKind::Array;
+    let fixed =
+        |g: &&Global| g.ty.s.starts_with("const ") || !g.is_extern && !used.contains(g.id.as_str());
+    let all = program.globals().filter(array).filter(fixed);
+    all.map(|g| g.id.as_str().into()).collect()
 }
 
 /// The structures that hold pointers, directly or in one of their parts.
@@ -242,8 +302,16 @@ impl<'a> Taint<'a> {
         let room = near.size.as_ref().map(|z| z.hull().0);
         for (s, b) in v.sources() {
             let fits = b.lo >= 0 && !b.neg && room.is_some_and(|r| b.hi <= r);
+            let mut bounds = b.clone();
+            if near.size.as_ref().is_some_and(|z| z.0.contains_key(s)) {
+                // Room was made for this many. For a negative number there
+                // would have been none to be had.
+                bounds.lo = bounds.lo.max(0);
+                bounds.hi = bounds.hi.max(0);
+                bounds.neg = false;
+            }
             let link = Link {
-                bounds: b.clone(),
+                bounds,
                 trusted: fits || b.check(|c| self.good_check(c, s, near)).is_some(),
                 confidence,
             };
@@ -417,6 +485,8 @@ impl<'a> Taint<'a> {
             let shared = self.shared.borrow();
             l.outer.0.retain(|s, _| shared.origins.contains_key(s));
         }
+        let table = |s: &Src| matches!(s, Src::GlobalMem(g) if self.tables.contains(g));
+        l.outer.0.retain(|s, _| !table(s));
         l
     }
 
@@ -577,6 +647,18 @@ impl<'a> Taint<'a> {
         }
         let part = decode_step(op, &a, &b);
         let mut val = arithmetic(op, &a.val, &b.val, ty);
+        if let (Some(k), true) = (st.gap(strip_casts(l), strip_casts(r)), op == "-") {
+            val = val.each(|b| b.hi = b.hi.min(k).max(b.lo));
+        }
+        if let (Some(k), true) = (st.gap(strip_casts(r), strip_casts(l)), op == "-") {
+            // `r <= l`, so nothing negative comes out.
+            if k <= 0 {
+                val = val.each(|b| {
+                    (b.lo, b.neg) = (b.lo.max(-k), false);
+                    b.hi = b.hi.max(b.lo);
+                });
+            }
+        }
         let shared = a.val.sources().any(|(s, _)| b.val.0.contains_key(s));
         // `x >> (32 - n)` keeps the top `n` bits: the program chose how many.
         let top_bits = matches!(strip_casts(r), Expr::Bin { op, l, r }
@@ -830,6 +912,7 @@ impl<'a> Taint<'a> {
         let f = at.func;
         let limit = self.eval(at, large, st);
         let less = Num::from(strict);
+        self.learn_rest(at, small, large, less, st);
         let mut info = self.describe(at, large, st);
         if let Expr::Bin { op, l, r } = strip_casts(large) {
             if op == "-" && !self.is_pointer(f, l) {
@@ -893,6 +976,40 @@ impl<'a> Taint<'a> {
             }
         }
         self.learn(at, small, (-INF, (hi - less).min(INF)), Some(id), st, 0);
+    }
+
+    /// Remembers how far two variables are apart. After
+    /// `for (i = 0; i < n - K; i += K)`, at most `K` are left: `n - K <= i`
+    /// and `n <= i + K` say so.
+    fn learn_rest(&self, at: Point, small: &Expr, large: &Expr, less: Num, st: &mut State) {
+        let variable = |e: &Expr| {
+            let p = Place::of(e).filter(|_| !matches!(e, Expr::Cast { .. }));
+            p.is_some_and(|p| p.is_precise()) && !self.is_pointer(at.func, e)
+        };
+        if variable(small) && variable(large) {
+            st.learn_gap(small, large, -less);
+            return;
+        }
+        let split = |e: &Expr, sign: &str| match strip_casts(e) {
+            Expr::Bin { op, l, r } if op == sign => {
+                Some((strip_casts(l).clone(), Num::from(const_int(r)?)))
+            }
+            _ => None,
+        };
+        let (a, b, k) = match (split(small, "-"), split(large, "+")) {
+            (Some((a, k)), None) => {
+                // `n - K` below zero would be a huge number.
+                if self.eval(at, small, st).val.0.values().any(|b| b.neg) {
+                    return;
+                }
+                (a, strip_casts(large).clone(), k)
+            }
+            (None, Some((b, k))) => (strip_casts(small).clone(), b, k),
+            _ => return,
+        };
+        if k > 0 && variable(&a) && variable(&b) {
+            st.learn_gap(&a, &b, k - less);
+        }
     }
 
     fn note_check(&self, at: Point, side: u32, c: Check) {
@@ -1084,7 +1201,11 @@ impl<'a> Taint<'a> {
             _ => None,
         };
         let from = self.program.type_of(at.func, src).and_then(int_type);
-        if let (Some(b), Some((8, _)), true) = (buffer, from, ty.0 > 8) {
+        let table = buffer.is_some_and(|b| {
+            let p = Place::of(strip_offset(b));
+            p.is_some_and(|p| matches!(&p.root, Root::Global(g) if self.tables.contains(g)))
+        });
+        if let (Some(b), Some((8, _)), true, false) = (buffer, from, ty.0 > 8, table) {
             let mem = self.eval(at, b, st).mem;
             return Abs::int(self.decoded(at, &mem, ty));
         }
@@ -2246,6 +2367,7 @@ impl Analysis for Taint<'_> {
             aliases: Aliases::default(),
             defs: PlaceMap::default(),
             measures: PlaceMap::default(),
+            gaps: vec![],
             params: params.into(),
             built: self.built.clone(),
             reads: vec![],

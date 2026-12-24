@@ -205,3 +205,34 @@ fn a_repeated_read_has_the_bound_of_the_first_and_no_more() {
     let f = held_by(&r, "received_again");
     assert!(has_factor(f, "no bound at all"), "{f:?}");
 }
+
+#[test]
+fn a_position_that_grows_with_the_input() {
+    let r = scan("growing.c");
+    let f = held_by(&r, "word");
+    assert_eq!(f.cwe, Some(787));
+    assert_eq!(f.classification, Classification::StrongCandidate);
+    assert!(f.title.contains("its 64 elements"), "{}", f.title);
+    // The other writer shows that the limit is known: it is a guarantee, but
+    // not one for this write.
+    let f = held_by(&r, "take");
+    assert!(has_factor(f, "the position is compared elsewhere"));
+    assert!(f.guarantees.len() > 1);
+    let limited = r.assumptions.iter().find(|a| a.holder == "word_limited");
+    assert_eq!(limited.unwrap().status, Status::Satisfied);
+}
+
+#[test]
+fn limits_that_do_not_limit() {
+    let r = scan("below_zero.c");
+    assert_eq!(held_by(&r, "pairs").cwe, Some(191));
+    let r = scan("late_check.c");
+    let f = held_by(&r, "cells");
+    assert_eq!(f.cwe, Some(190));
+    assert_eq!(f.classification, Classification::StrongCandidate);
+    // Nobody is known to choose the number: not enough for a strong finding.
+    let r = scan("entries.c");
+    let f = held_by(&r, "name_of");
+    assert_eq!(f.cwe, Some(131));
+    assert_eq!(f.classification, Classification::PotentialIssue);
+}

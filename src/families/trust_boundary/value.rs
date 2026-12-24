@@ -12,6 +12,9 @@ pub type Num = i128;
 /// Stands for "no limit"; far outside every integer type.
 pub const INF: Num = 1 << 70;
 
+/// Differences known at one place. More are not needed.
+const MAX_GAPS: usize = 8;
+
 /// Slot of [`Src::Call`] for the strings `main` gets.
 pub const ARGV: u32 = u32::MAX;
 
@@ -370,6 +373,9 @@ pub struct State {
     pub defs: PlaceMap<Arc<Expr>>,
     /// Variables holding the length of the string in a place.
     pub measures: PlaceMap<Place>,
+    /// `(a, b, k)`: `a - b` is at most `k`. A loop that handles whole blocks
+    /// of `k` leaves such a rest.
+    pub gaps: Vec<(Expr, Expr, Num)>,
     pub params: Arc<[Arc<str>]>,
     /// Structures that hold pointers. They are not an image of bytes from
     /// outside: the program filled in each field itself.
@@ -570,15 +576,48 @@ impl State {
         }
         let hit = |q: &Place| locations.iter().any(|l| q.is_within(l));
         self.measures.retain(|_, q| !hit(q));
-        self.defs.retain(|_, e| {
+        let reads = |e: &Expr| {
             let mut reads = false;
             expr::walk(e, &mut |x| {
                 if let Expr::Var { .. } | Expr::Field { .. } | Expr::Deref { .. } = x {
                     reads |= Place::of(x).is_some_and(|q| hit(&q));
                 }
             });
-            !reads
+            reads
+        };
+        self.defs.retain(|_, e| !reads(e));
+        self.gaps.retain(|(a, b, _)| !reads(a) && !reads(b));
+    }
+
+    /// The most that `a - b` can be, if a comparison told.
+    pub fn gap(&self, a: &Expr, b: &Expr) -> Option<Num> {
+        let known = self.gaps.iter().find(|g| g.0 == *a && g.1 == *b);
+        known.map(|g| g.2)
+    }
+
+    /// Learns that `a - b` is at most `k`.
+    pub fn learn_gap(&mut self, a: &Expr, b: &Expr, k: Num) {
+        if let Some(g) = self.gaps.iter_mut().find(|g| g.0 == *a && g.1 == *b) {
+            g.2 = g.2.min(k);
+        } else {
+            if self.gaps.len() == MAX_GAPS {
+                self.gaps.remove(0);
+            }
+            self.gaps.push((a.clone(), b.clone(), k));
+        }
+    }
+
+    /// Keeps what both paths know.
+    fn join_gaps(&mut self, other: &Self) -> bool {
+        let old = self.gaps.clone();
+        self.gaps.retain_mut(|(a, b, k)| match other.gap(a, b) {
+            Some(o) => {
+                *k = o.max(*k);
+                true
+            }
+            None => false,
         });
+        self.gaps != old
     }
 
     /// Whether nothing is known about a place unless it is recorded.
@@ -607,6 +646,7 @@ impl State {
     fn merge(&mut self, other: &Self, widen: bool) -> bool {
         let mut changed = self.aliases.join(&other.aliases);
         changed |= self.join_reads(other);
+        changed |= self.join_gaps(other);
         changed |= self
             .defs
             .join_with(&other.defs, |a, b| (a == b).then(|| a.cloned()).flatten());
@@ -672,6 +712,8 @@ impl Domain for State {
         self.aliases.kill(var);
         self.defs.kill(var);
         self.measures.kill(var);
+        let about = |e: &Expr| Place::of(e).is_some_and(|p| p.is_within(var));
+        self.gaps.retain(|(a, b, _)| !about(a) && !about(b));
     }
 }
 

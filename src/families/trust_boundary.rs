@@ -16,10 +16,21 @@
 //! [`taint`] follows values inside one function and records what passes
 //! between functions, by argument, result or structure field. [`trace`] then
 //! connects sources to uses, which need not share a call path.
+//!
+//! Some assumptions about bounds are not about one value but about a shape of
+//! code: room for one more element in every round of a loop ([`growth`]), a
+//! count that is not 0, a check that comes in time, `sizeof` as a number of
+//! elements ([`limits`]). They are found first, and decided in [`shapes`] once
+//! it is known what is untrusted.
 
 mod argv;
+mod growth;
+mod limits;
+mod loops;
 mod objects;
+mod probe;
 mod reads;
+mod shapes;
 mod taint;
 mod trace;
 mod value;
@@ -32,6 +43,7 @@ use crate::program::models::SinkRole;
 use crate::program::*;
 use argv::Reached;
 use objects::Objects;
+use shapes::Shapes;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use taint::{label, node, Check, Near, Node, Shared, Summary, Taint};
@@ -136,7 +148,9 @@ impl FamilyAnalysis for TrustBoundary {
     fn run(&self, program: &Program, store: &mut Store) {
         let shared = RefCell::new(Shared::default());
         let built = taint::built(program);
+        let tables = taint::tables(program);
         let objects = Objects::new(program);
+        let mut shapes = Shapes::of(program);
         // A function is analysed again whenever something it uses has changed,
         // so what its last round finds is final, unless a recursion is cut off
         // before it settles.
@@ -145,6 +159,7 @@ impl FamilyAnalysis for TrustBoundary {
         let summaries = summarize::<Summary>(program, |f, done| {
             let taint = Taint {
                 built: built.clone(),
+                tables: &tables,
                 program,
                 summaries: done,
                 shared: &shared,
@@ -152,11 +167,15 @@ impl FamilyAnalysis for TrustBoundary {
             };
             let uses = &mut found[f.0 as usize];
             uses.clear();
-            taint.summarize(f, |at, step, st| collect(&taint, at, step, st, uses))
+            taint.summarize(f, |at, step, st| {
+                shapes.probe.pass(&taint, at, st);
+                collect(&taint, at, step, st, uses)
+            })
         });
         let uses: Vec<Use> = found.into_iter().flatten().collect();
         let taint = Taint {
             built,
+            tables: &tables,
             program,
             summaries: &summaries,
             shared: &shared,
@@ -166,7 +185,7 @@ impl FamilyAnalysis for TrustBoundary {
             let all = u.val.sources().map(|(s, _)| node(u.at.func, s));
             all.collect()
         };
-        let used = uses.iter().flat_map(names).collect();
+        let used = uses.iter().flat_map(names).chain(shapes.used()).collect();
         let reached = trace(program, &objects, &shared.borrow(), &used);
         let judge = Judge {
             taint: &taint,
@@ -196,6 +215,7 @@ impl FamilyAnalysis for TrustBoundary {
         for f in problems.into_values() {
             store.report(f);
         }
+        judge.shapes(&shapes, store);
         for (f, func) in program.functions() {
             if argv::is_main(func) {
                 for u in argv::check(program, f) {
@@ -691,16 +711,7 @@ impl Judge<'_> {
         a.evidence.push(Evidence::new(loc, &func.id, used.clone()));
         let assumption = store.assume(a);
 
-        let (mut reach, via) = self.closest(f, &source);
-        let steps = self.steps(f, &source, via);
-        if let Some((n, at)) = steps.first() {
-            if let Some(r) = self.reached.get(n) {
-                reach.text.clone_from(&r.text);
-                reach.origin = *at;
-            }
-        }
-        let mut path = self.path(&steps);
-        let origin = self.origin(&reach, path.first(), store);
+        let (reach, mut path, origin) = self.way(f, &source, store);
         let Some(w) = worst else {
             let mut guarantees = vec![origin];
             if let Some(id) = safe.and_then(|s| s.1) {
@@ -716,12 +727,7 @@ impl Judge<'_> {
             path.push(self.check_evidence(id, what));
         }
         path.push(Evidence::new(loc, &func.id, used));
-        let input = match reach.kind.as_str() {
-            "decoded" => "a value decoded from a buffer".to_string(),
-            "network" => "a value from the network".to_string(),
-            "command line" => "a value from the command line".to_string(),
-            kind => format!("a value from {kind} input"),
-        };
+        let input = input_text(&reach.kind);
         let but = match &w.reason {
             Reason::Missing if over_read => {
                 " Nothing compares it with the amount of input received.".to_string()
@@ -838,6 +844,22 @@ impl Judge<'_> {
             finding.factor(name, value);
         }
         Some((source, finding))
+    }
+
+    /// How data got from outside to what `f` finds under the name `source`: the
+    /// likeliest start, the steps, and who let it in.
+    fn way(&self, f: FnIdx, source: &Node, store: &mut Store) -> (Reach, Vec<Evidence>, String) {
+        let (mut reach, via) = self.closest(f, source);
+        let steps = self.steps(f, source, via);
+        if let Some((n, at)) = steps.first() {
+            if let Some(r) = self.reached.get(n) {
+                reach.text.clone_from(&r.text);
+                reach.origin = *at;
+            }
+        }
+        let path = self.path(&steps);
+        let origin = self.origin(&reach, path.first(), store);
+        (reach, path, origin)
     }
 
     /// How `n` got its data. A field is shared by all objects of its type; if
@@ -988,6 +1010,16 @@ impl Judge<'_> {
             }
         }
         out
+    }
+}
+
+/// Input of some kind, in words.
+fn input_text(kind: &str) -> String {
+    match kind {
+        "decoded" => "a value decoded from a buffer".to_string(),
+        "network" => "a value from the network".to_string(),
+        "command line" => "a value from the command line".to_string(),
+        kind => format!("a value from {kind} input"),
     }
 }
 
