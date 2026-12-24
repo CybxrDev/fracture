@@ -8,6 +8,9 @@
 //! * Mismatch: a call path from the handler to one that is not. There is one
 //!   finding per handler and [`Class`] of danger.
 //!
+//! What a handler calls may leave out the unsafe part while a flag is raised
+//! that the handler sets: see [`guard`].
+//!
 //! A handler that jumps out of the interrupted code is a mismatch of its own:
 //! see [`jump`].
 //!
@@ -15,6 +18,7 @@
 //! [`window`] works out where the handler can run, and a finding is strong
 //! only if ordinary code uses that state there.
 
+mod guard;
 mod jump;
 mod window;
 
@@ -25,6 +29,7 @@ use crate::program::expr::{short, term_expr, walk};
 use crate::program::flow::successors;
 use crate::program::models::{ContextKind, FnModel, Hazard, LockAction};
 use crate::program::*;
+use guard::Guard;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use window::{Installed, Windows};
 
@@ -158,7 +163,13 @@ struct Unsafe<'a> {
     model: &'a FnModel,
     path: Vec<Point>,
     certainty: f64,
+    /// A flag the handler raises can keep it from getting here.
+    put_off: bool,
 }
+
+/// Weight of an unsafe call that a flag raised by the handler puts off, unless
+/// something else is the case too.
+const PUT_OFF: f64 = 0.6;
 
 impl Unsafe<'_> {
     fn weight(&self) -> f64 {
@@ -175,7 +186,8 @@ impl Unsafe<'_> {
     }
 
     fn rank(&self) -> f64 {
-        self.weight() * self.certainty
+        let put_off = if self.put_off { PUT_OFF } else { 1.0 };
+        self.weight() * self.certainty * put_off
     }
 }
 
@@ -427,6 +439,7 @@ impl<'a> Checker<'a> {
                 model,
                 path: vec![],
                 certainty: 1.0,
+                put_off: false,
             });
             return (found.into_iter().collect(), !known);
         };
@@ -436,14 +449,36 @@ impl<'a> Checker<'a> {
                 .or_insert_with(|| live_sites(p, at.func))
                 .contains(&at)
         };
-        // A longer path without guesses is better than a short guessed one.
-        let certain = p
-            .calls()
-            .reach(start, |s, t| t.via != Via::Signature && is_live(s.at));
-        let all = p.calls().reach(start, |s, _| is_live(s.at));
+        let guard = Guard::new(p, start);
+        let mut open: BTreeMap<FnIdx, HashSet<u32>> = BTreeMap::new();
+        let mut runs = |at: Point, raised: bool| {
+            is_live(at)
+                && match at.func == start {
+                    true => guard.covers(at) == raised,
+                    false if !raised => true,
+                    false => {
+                        let open = open.entry(at.func).or_insert_with(|| guard.open(at.func));
+                        open.contains(&at.block)
+                    }
+                }
+        };
+        // A longer path without guesses is better than a short guessed one, and
+        // one without a raised flag better than either.
+        let mut reach = |raised, guess| {
+            let follow =
+                |s: &CallSite, t: &Target| (guess || t.via != Via::Signature) && runs(s.at, raised);
+            p.calls().reach(start, follow)
+        };
+        let ways = [
+            (false, reach(false, false)),
+            (false, reach(false, true)),
+            (true, reach(true, false)),
+            (true, reach(true, true)),
+        ];
+        let functions: BTreeSet<&FnRef> = ways.iter().flat_map(|w| w.1.functions()).collect();
         let mut found = vec![];
         let mut unknown = false;
-        for f in all.functions() {
+        for f in functions {
             match f {
                 FnRef::Def(g) => {
                     let mut sites = p.calls().sites_in(*g).iter();
@@ -454,14 +489,16 @@ impl<'a> Checker<'a> {
                     let Some((model, class)) = unsafe_model(f) else {
                         continue;
                     };
-                    let path = certain.path_to(f).or_else(|| all.path_to(f));
-                    let (path, certainty) = path.expect("the function was reached");
+                    let mut paths = ways.iter().filter_map(|w| Some((w.0, w.1.path_to(f)?)));
+                    let (raised, (path, certainty)) = paths.next().expect("it was reached");
+                    let put_off = raised && path[1..].iter().any(|at| guard.puts_off(*at));
                     found.push(Unsafe {
                         func: f.clone(),
                         class,
                         model,
                         path,
                         certainty,
+                        put_off,
                     });
                 }
             }
@@ -566,6 +603,9 @@ impl<'a> Checker<'a> {
         finding.factor(format!("`{bad}` {}", class.does()), main.weight());
         if main.certainty < 1.0 {
             finding.factor("certainty of the call targets", main.certainty);
+        }
+        if main.put_off {
+            finding.factor("a flag the handler raises can put this off", PUT_OFF);
         }
         match self.exposure(handler, main) {
             Exposure::Same(u) => {

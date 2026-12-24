@@ -18,7 +18,7 @@ mod dropped;
 mod text;
 mod wanted;
 
-use super::{FamilyAnalysis, Store};
+use super::{one_cause, FamilyAnalysis, Store};
 use crate::contract::*;
 use crate::ir::*;
 use crate::program::expr::{const_int, short, stmt_exprs, strip_casts, term_expr, walk};
@@ -1681,6 +1681,22 @@ impl<'a> Matcher<'a, '_> {
             format!("{good} of {total} other callers deal with it"),
             value,
         );
+        if s.target.func.def().is_some() {
+            // `!= 0` tells a failure from success, even where it is not known
+            // what else the function returns.
+            let told = |u: &Use| u.handles(&d, v) || v != 0 && !u.cell(v).contains(0);
+            let callers = self.values.program.calls().callers(&s.target.func).iter();
+            let others = callers.filter(|c| **c != at);
+            let others = others.filter_map(|c| Some((c, self.uses.get(c)?)));
+            let (tell, miss): (Vec<_>, Vec<_>) = others
+                .filter(|(_, u)| u.checks())
+                .partition(|(_, u)| told(u));
+            let holders = miss.iter().map(|(c, _)| c.func).chain([at.func]);
+            let holders: BTreeSet<FnIdx> = holders.collect();
+            if let Some((name, value)) = one_cause(holders.len(), tell.len() as u32, total) {
+                factor(name, value);
+            }
+        }
         Some(out)
     }
 

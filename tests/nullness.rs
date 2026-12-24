@@ -167,3 +167,16 @@ fn a_guard_that_holds_before_anything_is_set_is_strong() {
     assert!(!strong("join_memory"));
     assert!(!strong("length_of"));
 }
+
+#[test]
+fn a_check_nearly_nobody_makes_is_not_strong() {
+    let found = scan("habits", include_str!("fixtures/nullness/habits.c"));
+    assert_eq!(found.len(), 15, "{found:#?}");
+    for f in found {
+        let strong = f.classification == Classification::StrongCandidate;
+        let habit = f.factors.iter().any(|x| x.name.contains("do the same"));
+        assert_eq!(habit, f.violator.contains("trusts"), "{f:#?}");
+        assert!(!habit || !strong, "{f:#?}");
+        assert!(!f.violator.contains("forgets") || strong, "{f:#?}");
+    }
+}

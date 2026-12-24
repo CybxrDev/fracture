@@ -18,7 +18,7 @@
 
 mod known;
 
-use super::{FamilyAnalysis, Store};
+use super::{one_cause, FamilyAnalysis, Store};
 use crate::contract::*;
 use crate::ir::*;
 use crate::program::expr::{
@@ -26,6 +26,7 @@ use crate::program::expr::{
 };
 use crate::program::models::NullKind;
 use crate::program::place::clobber;
+use crate::program::pure::{Earlier, Pure};
 use crate::program::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -79,6 +80,8 @@ struct State {
     /// Integers that decide which branches can be taken.
     ints: consts::Ints,
     cause: Option<Cause>,
+    /// Calls made before that would give the same again.
+    earlier: Earlier,
 }
 
 impl Domain for State {
@@ -96,6 +99,7 @@ impl Domain for State {
             (telling || !all.contains(&Src::Unknown)).then_some(all)
         });
         changed |= consts::join(&mut self.ints, &other.ints);
+        changed |= self.earlier.join(&other.earlier);
         if self.cause.is_some() && self.cause != other.cause {
             self.cause = None;
             changed = true;
@@ -107,6 +111,7 @@ impl Domain for State {
         self.vals.kill(var);
         self.ints.kill(var);
         self.aliases.kill(var);
+        self.earlier.forget(var);
     }
 }
 
@@ -281,7 +286,8 @@ type Context = (FnIdx, Args);
 
 /// Summaries for calls with known integer arguments. A flag often decides
 /// whether a function can return NULL, or a length whether it uses a pointer.
-struct Contexts {
+struct Contexts<'a> {
+    pure: Pure<'a>,
     /// Component of the call graph each function is in.
     component: Vec<usize>,
     /// The function being summarised at the top. Summaries of its component
@@ -297,13 +303,14 @@ struct Contexts {
 const MAX_CONTEXTS: u32 = 32;
 const MAX_DEPTH: u32 = 5;
 
-impl Contexts {
-    fn new(program: &Program) -> Contexts {
+impl<'a> Contexts<'a> {
+    fn new(program: &'a Program) -> Contexts<'a> {
         let mut component = vec![0; program.len()];
         for (i, scc) in program.calls().bottom_up().iter().enumerate() {
             scc.iter().for_each(|f| component[f.0 as usize] = i);
         }
         Contexts {
+            pure: Pure::new(program),
             component,
             current: Cell::new(None),
             depth: Cell::new(0),
@@ -323,7 +330,7 @@ impl Contexts {
 struct Nulls<'a> {
     program: &'a Program,
     summaries: &'a Summaries<Rc<Summary>>,
-    contexts: &'a Contexts,
+    contexts: &'a Contexts<'a>,
     /// What the function being analysed is called with.
     given: Args,
     /// What the calls seen so far pass.
@@ -336,7 +343,7 @@ impl<'a> Nulls<'a> {
     fn new(
         program: &'a Program,
         summaries: &'a Summaries<Rc<Summary>>,
-        contexts: &'a Contexts,
+        contexts: &'a Contexts<'a>,
     ) -> Self {
         Nulls {
             program,
@@ -539,6 +546,13 @@ impl<'a> Nulls<'a> {
         }
     }
 
+    /// A pointer with these sources is not NULL.
+    fn found(&self, st: &mut State, srcs: &[Src]) {
+        if let [Src::Call(block, stmt)] = *srcs {
+            st.earlier.found((block, stmt));
+        }
+    }
+
     /// Whether `e` is an integer parameter.
     fn is_size(&self, f: FnIdx, e: &Expr) -> bool {
         let Expr::Var {
@@ -707,6 +721,7 @@ impl Analysis for Nulls<'_> {
             vals,
             ints,
             cause: None,
+            earlier: Earlier::default(),
         }
     }
 
@@ -718,11 +733,15 @@ impl Analysis for Nulls<'_> {
         for u in self.uses(at, Step::Stmt(stmt)) {
             if let Some(p) = Place::of(u.ptr).filter(Place::is_precise) {
                 // Only where something was at stake, to keep states small.
-                if self.eval(at.func, u.ptr, st) != [Src::Unknown] {
+                let srcs = self.eval(at.func, u.ptr, st);
+                if srcs != [Src::Unknown] {
+                    self.found(st, &srcs);
                     self.learn(st, &p, &[Src::NonNull]);
                 }
             }
         }
+        let pure = &self.contexts.pure;
+        pure.outdate(at, stmt, &mut st.earlier);
         let (dst, value, ints) = match &stmt.kind {
             StmtKind::Assign { dst, src } => {
                 let ints = consts::eval(self.program, at.func, src, &st.ints, &st.aliases);
@@ -746,6 +765,7 @@ impl Analysis for Nulls<'_> {
                 st.vals.retain(|p, _| !written(p));
                 st.ints.retain(|p, _| !written(p));
                 st.aliases.forget_all(written);
+                let again = pure.call(at, args, &mut st.earlier);
                 let Some(dst) = dst else { return };
                 let same_as = match targets {
                     [t] => self.program.model(&t.func).and_then(|m| m.returns_arg),
@@ -757,6 +777,7 @@ impl Analysis for Nulls<'_> {
                 });
                 let value = match same_as.and_then(|i| args.get(i as usize)) {
                     Some(a) => self.eval(at.func, a, st),
+                    None if is_pointer && again => vec![Src::NonNull],
                     None if is_pointer => vec![Src::Call(at.block, at.stmt)],
                     None => vec![Src::Unknown],
                 };
@@ -822,6 +843,7 @@ impl Analysis for Nulls<'_> {
             if before.iter().all(|s| s.is_null()) {
                 return false;
             }
+            self.found(st, &before);
             self.learn(st, &p, &[Src::NonNull]);
             return true;
         }
@@ -1522,6 +1544,10 @@ impl<'a> Matcher<'a, '_> {
     fn report(self) {
         let calls = self.nulls.program.calls();
         let tested = self.nulls.tested.borrow();
+        let mut holders: HashMap<FnRef, BTreeSet<FnIdx>> = HashMap::new();
+        for (call, _, f) in self.found.iter().filter_map(|c| c.provider.as_ref()) {
+            holders.entry(f.clone()).or_default().insert(call.func);
+        }
         for Candidate {
             mut finding,
             provider,
@@ -1540,6 +1566,14 @@ impl<'a> Matcher<'a, '_> {
                 };
                 let name = format!("{checked} of {total} other callers check for NULL");
                 finding.factor(name, value);
+                // Whether a lookup finds something its callers often know. That
+                // making something works, nobody knows.
+                let pure = &self.nulls.contexts.pure;
+                let lookup = f.def().is_some_and(|g| pure.only_reads(g));
+                let ours = holders.get(&f).filter(|_| lookup);
+                if let Some((name, value)) = ours.and_then(|h| one_cause(h.len(), checked, total)) {
+                    finding.factor(name, value);
+                }
                 if known::repeated_and_checked(self.nulls.program, call, at, &f, &tested) {
                     finding.factor("a later call for the same object is checked", 0.6);
                 }

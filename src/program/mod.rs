@@ -9,6 +9,7 @@
 //! * [`flow`]: forward dataflow with facts on branch edges.
 //! * [`consts`]: integers known on a path.
 //! * [`summary`]: bottom-up per-function summaries.
+//! * [`pure`]: functions that only read, called twice.
 //! * [`models`]: library knowledge.
 //! * [`expr`], [`ranges`]: small helpers.
 
@@ -20,6 +21,7 @@ pub mod flow;
 pub mod models;
 pub mod place;
 pub mod programs;
+pub mod pure;
 pub mod ranges;
 mod shortcut;
 pub mod summary;

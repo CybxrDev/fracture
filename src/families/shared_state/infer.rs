@@ -449,6 +449,23 @@ impl<'a> Rules<'a> {
         if matches!(rule.lock, Shape::Named(_)) && users.len() < MIN_FUNCTIONS {
             return None;
         }
+        // The same goes for a lock of the whole program. If the data is one
+        // object of the whole program too, helpers may leave the lock to those
+        // who call them, but not to somebody further away.
+        if matches!(rule.lock, Shape::Global(_)) {
+            let is_one = |a: &&Access| !a.place.is_indirect() && a.place.is_global();
+            let one = rule.held.iter().all(is_one);
+            held.retain(|(h, user, _)| h == user || one && self.calls_directly(*h, *user));
+            let near: BTreeSet<FnIdx> = held.iter().map(|(h, ..)| *h).collect();
+            let mut changes = rule.held.iter().filter(|a| a.mode == Mode::Write);
+            if near.len() < MIN_FUNCTIONS
+                || (held.len() as f64) < MIN_SHARE * (held.len() + rule.missed) as f64
+                || !changes.any(|a| held.iter().any(|(_, user, _)| *user == a.at.func))
+                || self.holds_another(&rule)
+            {
+                return None;
+            }
+        }
         // Reading a field while busy with something else that has a lock does
         // not make it the field's lock.
         let elsewhere = match &rule.lock {
@@ -465,6 +482,25 @@ impl<'a> Rules<'a> {
             && functions.len() >= MIN_FUNCTIONS
             && share >= MIN_SHARE)
             .then_some(rule)
+    }
+
+    fn calls_directly(&self, caller: FnIdx, f: FnIdx) -> bool {
+        let callers = self.callers.get(&f).into_iter().flatten();
+        callers.into_iter().any(|c| c.func == caller)
+    }
+
+    /// Most of those who have the lock from their callers take another one of
+    /// the whole program themselves.
+    fn holds_another(&self, rule: &Rule) -> bool {
+        let Shape::Global(lock) = &rule.lock else {
+            return false;
+        };
+        let other = |a: &&&Access| {
+            let mut locks = held(&a.locks).into_keys();
+            locks.any(|l| l != lock && l.is_global() && self.is_paired(&Shape::Global(l.clone())))
+                && !held(&a.locks).into_keys().any(|l| l == lock)
+        };
+        2 * rule.held.iter().filter(other).count() > rule.held.len()
     }
 
     /// The value read only decides whether to abort.

@@ -97,3 +97,13 @@ fn text_without_a_limit_is_strong_and_short_text_is_weak() {
     // Kept in a field: the path starts where the length was made.
     assert_eq!(by("deliver").path[0].func, "prepare");
 }
+
+#[test]
+fn a_code_nearly_everybody_misses_is_weaker() {
+    let r = scan("habits.c");
+    assert_eq!(r.findings.len(), 15, "{:#?}", r.findings);
+    for f in r.findings {
+        let habit = f.factors.iter().any(|x| x.name.contains("do the same"));
+        assert_eq!(habit, f.violator.contains("misses"), "{f:#?}");
+    }
+}

@@ -94,6 +94,9 @@ impl FamilyAnalysis for Lifetime {
     }
 }
 
+/// More functions than this hardly all use what the same one freed.
+const FEW_HOLDERS: usize = 4;
+
 /// What was found in one function.
 struct Found<'a> {
     callees: Vec<u32>,
@@ -206,6 +209,12 @@ impl<'a> Matcher<'a, '_> {
             }
         }
         (freed, kept)
+    }
+
+    /// Whether `g` is another name for `free`: it always frees its argument `q`.
+    fn is_free(&self, g: FnIdx, q: Spot) -> bool {
+        let q_is_argument = q.kind() == Kind::Param && q.derefs() == 0;
+        q_is_argument && self.results(g, q).1.is_empty()
     }
 
     /// "when it returns -1", or that this does not decide it.
@@ -554,8 +563,25 @@ impl<'a> Matcher<'a, '_> {
 
     fn report(mut self) {
         let mut explained: BTreeSet<Point> = BTreeSet::new();
-        for (_, u) in std::mem::take(&mut self.uses) {
+        // Who is said to use what one function freed. More likely that
+        // function is misunderstood than all who call it are wrong. One that
+        // always frees its argument leaves nothing to misunderstand.
+        let mut holders: BTreeMap<(FnIdx, Spot), BTreeSet<FnIdx>> = BTreeMap::new();
+        for u in self.uses.values() {
+            let via = u.dead.via.filter(|(g, q)| !self.is_free(*g, *q));
+            if let Some(via) = via {
+                holders.entry(via).or_default().insert(u.at.func);
+            }
+        }
+        for (_, mut u) in std::mem::take(&mut self.uses) {
             explained.extend(self.free_steps(&u.dead).iter().map(|d| d.at));
+            let many = u.dead.via.and_then(|via| holders.get(&via));
+            let many = many.map_or(0, BTreeSet::len);
+            if many > FEW_HOLDERS {
+                let value = (FEW_HOLDERS as f64 / many as f64).sqrt().max(0.6);
+                u.factors
+                    .push(("many functions seem to do the same", value));
+            }
             self.report_use(u);
         }
         for (_, l) in std::mem::take(&mut self.left) {

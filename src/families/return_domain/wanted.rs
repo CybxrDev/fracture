@@ -9,7 +9,8 @@
 //!   project function that hands such a result on.
 //! * Satisfied: an upper limit on the result was tested on the way, whatever
 //!   it is; or the text is seen to fit, see [`Texts`]; or the size was
-//!   computed from the lengths of the parts.
+//!   computed from the lengths of the parts, or from what the same text wanted
+//!   the first time.
 //! * Mismatch: the result reaches a use without any of these.
 //!
 //! The result is followed through sums and differences (`n += snprintf(..)`,
@@ -53,6 +54,9 @@ struct Value {
     base: Option<Option<Place>>,
     /// Contains a measured length: a size made of it is made to fit.
     measured: bool,
+    /// Lengths to which something was added. A size that is more than a text
+    /// wanted is made to fit that text.
+    roomy: BTreeSet<Len>,
 }
 
 impl Value {
@@ -63,7 +67,14 @@ impl Value {
     fn merge(&mut self, other: &Value) {
         self.plus.extend(&other.plus);
         self.minus.extend(&other.minus);
+        self.roomy.extend(&other.roomy);
         self.measured |= other.measured;
+    }
+
+    fn on_either_path(&mut self, other: &Value) {
+        let roomy = self.roomy.intersection(&other.roomy).copied().collect();
+        self.merge(other);
+        self.roomy = roomy;
     }
 
     fn without(&mut self, gone: &BTreeSet<Len>) {
@@ -93,10 +104,11 @@ impl Domain for State {
                 // On the other path the pointer is what it is.
                 let mut v = a.or(b)?.clone();
                 v.base = v.base.map(|_| None);
+                v.roomy.clear();
                 return Some(v);
             };
             let mut v = x.clone();
-            v.merge(y);
+            v.on_either_path(y);
             if x.base != y.base {
                 v.base = Some(None);
             }
@@ -379,6 +391,50 @@ impl<'a> Track<'a> {
         Point { func, block, stmt }
     }
 
+    /// Whether the call at `at` makes the same text as the one `len` is from.
+    fn same_text(&self, len: Len, at: Point) -> bool {
+        let Len::Call(block, stmt) = len else {
+            return false;
+        };
+        let other = self.point((block, stmt));
+        let (Some(a), Some(b)) = (self.program().call(at), self.program().call(other)) else {
+            return false;
+        };
+        let wanted = |at: Point| self.calls.get(&(at.block, at.stmt)).map(|w| w.wanted);
+        let Some(w) = wanted(at).filter(|w| wanted(other) == Some(*w)) else {
+            return false;
+        };
+        a.args.len() == b.args.len()
+            && a.args.iter().zip(b.args).zip(0u32..).all(|((x, y), i)| {
+                i == w.buffer || i == w.size || x == y || self.is_va_list(x) && self.is_va_list(y)
+            })
+    }
+
+    /// Whether `e` is a `va_list` of this function, or one it made a copy of.
+    fn is_va_list(&self, e: &Expr) -> bool {
+        let Some(list) = Place::of(strip_casts(e)) else {
+            return false;
+        };
+        let stmts = self.program().func(self.f).blocks.iter();
+        stmts.flat_map(|b| &b.stmts).any(|s| {
+            let StmtKind::Call {
+                callee: Callee::Direct { func },
+                args,
+                ..
+            } = &s.kind
+            else {
+                return false;
+            };
+            let mut named = false;
+            if func == "va_start" || func == "va_copy" {
+                for a in args {
+                    walk(a, &mut |x| named |= Place::of(x).as_ref() == Some(&list));
+                }
+            }
+            named
+        })
+    }
+
     /// Marks the calls whose text fits, also if several share one buffer.
     fn find_fitting(&mut self) {
         let program = self.program();
@@ -483,6 +539,7 @@ impl<'a> Track<'a> {
                 if op == "-" {
                     std::mem::swap(&mut other.plus, &mut other.minus);
                     other.measured = false;
+                    other.roomy.clear();
                     // The distance of two pointers.
                     if self.is_pointer(l) && self.is_pointer(r) {
                         v.base = None;
@@ -496,6 +553,11 @@ impl<'a> Track<'a> {
                     _ => None,
                 };
                 v.base = pointer.map(|p| self.base(p, st));
+                let more = |e: &Expr| op == "+" && const_int(e).is_some_and(|n| n > 0);
+                if more(l) || more(r) {
+                    let lens = v.plus.iter().chain(&other.plus);
+                    v.roomy.extend(lens.copied().collect::<Vec<_>>());
+                }
                 v.merge(&other);
                 v
             }
@@ -742,6 +804,21 @@ impl<'a> Track<'a> {
         }
     }
 
+    /// A function that is given a length, and the object that holds the pointer
+    /// to the buffer, puts a buffer there that is long enough.
+    fn make_room(&self, call: &Stmt, args: &[Expr], st: &mut State) {
+        let vals = args.iter().map(|a| self.eval(a, st));
+        let mut told: BTreeSet<Len> = vals.flat_map(|v| v.plus).collect();
+        let objects = clobber(call, true);
+        told.retain(|l| {
+            let buffer = st.buffers.get(l);
+            buffer.is_some_and(|b| objects.iter().any(|o| b.is_within(o)))
+        });
+        for v in st.vals.values_mut() {
+            v.without(&told);
+        }
+    }
+
     /// Forgets lengths for which an upper limit is known.
     fn limit(&self, lens: BTreeSet<Len>, st: &mut State) {
         if lens.is_empty() {
@@ -828,8 +905,10 @@ impl Analysis for Track<'_> {
                         || buffer.is_some_and(|b| const_int(b) == Some(0));
                     let base = buffer.and_then(|b| self.base(b, st));
                     value.measured = true;
-                    if let (false, Some(base)) = (only_measures || size_is.measured || w.fits, base)
-                    {
+                    let enough = size_is.measured
+                        || size_is.minus.is_empty()
+                            && size_is.roomy.iter().any(|l| self.same_text(*l, at));
+                    if let (false, Some(base)) = (only_measures || enough || w.fits, base) {
                         value.measured = false;
                         value.plus.insert(len);
                         st.buffers.insert(len, base);
@@ -843,6 +922,9 @@ impl Analysis for Track<'_> {
                 let targets = program.calls().site(at);
                 let targets = targets.map_or(&[][..], |s| &s.targets);
                 let project = targets.iter().any(|t| t.func.def().is_some());
+                if project {
+                    self.make_room(stmt, args, st);
+                }
                 for p in clobber(stmt, project) {
                     for l in st.aliases.locations(&p) {
                         st.vals.kill(&l);

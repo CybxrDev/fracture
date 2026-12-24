@@ -1361,6 +1361,16 @@ impl<'a, 's> Tracker<'a, 's> {
             Rel::Ne => false,
             _ => return true,
         };
+        // `p = q == own ? malloc(n) : realloc(q, n);` and then the same test
+        // again: what was freed there is not `own`.
+        let differs = |v: &Val| {
+            v.dead
+                .is_some_and(|d| self.differed_before(t.lhs, t.rhs, d.at))
+        };
+        let gone = |vals: &[Val]| !vals.is_empty() && vals.iter().all(differs);
+        if equal && (gone(&l) || gone(&r)) {
+            return false;
+        }
         let known = |v: &Val| !matches!(v.sym, Sym::Other | Sym::NonZero | Sym::Negative);
         if !l.iter().chain(&r).all(known) {
             return true;
@@ -1394,6 +1404,41 @@ impl<'a, 's> Tracker<'a, 's> {
             }
         }
         true
+    }
+
+    /// Whether every way to `at` last passed a test that showed `l` and `r` to
+    /// be different.
+    fn differed_before(&self, l: &Expr, r: &Expr, at: Point) -> bool {
+        let func = self.program.func(at.func);
+        // Whether `at` can be reached from a block without passing `by`.
+        let reaches = |from: u32, by: u32| {
+            let mut seen = HashSet::from([by]);
+            let mut todo = vec![from];
+            while let Some(b) = todo.pop() {
+                if b == at.block {
+                    return true;
+                }
+                if seen.insert(b) {
+                    todo.extend(flow::successors(&func.blocks[b as usize].term.kind));
+                }
+            }
+            false
+        };
+        func.blocks.iter().zip(0u32..).any(|(block, b)| {
+            let TermKind::Branch { cond, then, els } = &block.term.kind else {
+                return false;
+            };
+            let Expr::Bin { op, l: x, r: y } = strip_casts(cond) else {
+                return false;
+            };
+            let same = (&**x, &**y) == (l, r) || (&**x, &**y) == (r, l);
+            let equal = match op.as_str() {
+                "==" => *then,
+                "!=" => *els,
+                _ => return false,
+            };
+            same && b != at.block && !reaches(equal, b) && !reaches(func.entry, b)
+        })
     }
 
     /// Whether `value` tested here is a reference count, and of what.

@@ -392,3 +392,99 @@ void name(int fd, unsigned i)
 
 	write(fd, buf, n); // EXPECT: return-domain
 }
+
+/* A second try, with as much room as the first one asked for. */
+struct text {
+	char *start, *end;
+	size_t size;
+};
+
+static void make_room(struct text *t, size_t size)
+{
+	size_t used = t->end - t->start;
+	char *p = realloc(t->start, size);
+
+	if (!p)
+		abort();
+	t->start = p;
+	t->end = p + used;
+	t->size = size;
+}
+
+int append(struct text *t, const char *fmt, va_list ap)
+{
+	int left = t->size - (t->end - t->start), n;
+	va_list again;
+
+	va_copy(again, ap);
+	n = vsnprintf(t->end, left, fmt, ap);
+	if (n >= left) {
+		left = ++n - left;
+		make_room(t, t->size + left);
+		n = vsnprintf(t->end, n, fmt, again);
+	}
+	if (n > 0)
+		t->end += n;
+	va_end(again);
+	return n;
+}
+
+void finish(struct text *t)
+{
+	*t->end = '\0';
+}
+
+/* The second try has no more room than the first. */
+struct line {
+	char *start, *stop;
+	size_t size;
+};
+
+int append_in_vain(struct line *t, const char *fmt, va_list ap)
+{
+	int left = t->size - (t->stop - t->start), n;
+	va_list again;
+
+	va_copy(again, ap);
+	n = vsnprintf(t->stop, left, fmt, ap);
+	if (n >= left) {
+		memmove(t->start, t->stop, 1);
+		n = vsnprintf(t->stop, left, fmt, again);
+	}
+	if (n > 0)
+		t->stop += n;
+	va_end(again);
+	*t->stop = '\0'; // EXPECT: return-domain
+	return n;
+}
+
+/* Room for one text is not room for another. */
+char *asks_for_another(const char *first, const char *second)
+{
+	char small[16], *p;
+	int n = snprintf(small, sizeof(small), "%s", first);
+
+	if (n < 0)
+		return NULL;
+	p = malloc(n + 1);
+	if (!p)
+		return NULL;
+	n = snprintf(p, n + 1, "%s", second);
+	p[n] = '\0'; // EXPECT: return-domain
+	return p;
+}
+
+char *asks_again(const char *first)
+{
+	char small[16], *p;
+	int n = snprintf(small, sizeof(small), "%s", first);
+
+	if (n < 0)
+		return NULL;
+	p = malloc(n + 1);
+	if (!p)
+		return NULL;
+	n = snprintf(p, n + 1, "%s", first);
+	p[n] = '\0';
+	return p;
+}

@@ -176,3 +176,13 @@ fn going_on_after_a_failure_that_freed_is_strong() {
         assert!(f.confidence >= 0.7, "{caller}: {}", f.confidence);
     }
 }
+
+#[test]
+fn what_many_functions_seem_to_do_wrong_is_not_strong() {
+    let r = scan("many_holders.c");
+    assert_eq!(r.findings.len(), 15);
+    for f in &r.findings {
+        let strong = f.classification == Classification::StrongCandidate;
+        assert_eq!(strong, !f.violator.contains("many"), "{f:#?}");
+    }
+}

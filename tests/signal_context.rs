@@ -168,3 +168,11 @@ fn a_jump_out_of_a_timeout_shows_what_it_cuts_off() {
         "{notes:?}"
     );
 }
+
+#[test]
+fn a_flag_that_can_put_it_off_makes_it_weaker() {
+    let r = scan("flag.c");
+    assert!(about(&r, "says_so").is_empty());
+    assert!(one(&r, "puts_it_off").confidence < 0.7);
+    assert!(one(&r, "says_so_too_late").confidence >= 0.7);
+}

@@ -22,6 +22,18 @@ pub trait FamilyAnalysis {
     fn run(&self, program: &Program, store: &mut Store);
 }
 
+/// Many functions that all break one rule about a function of the project
+/// share one cause: more likely the rule is misunderstood here than by all of
+/// them. `holders` break it. Of `total` other uses `good` keep to it: if that
+/// is half of them, the rule stands. Returns a factor for each finding.
+fn one_cause(holders: usize, good: u32, total: u32) -> Option<(String, f64)> {
+    const FEW: usize = 3;
+    (holders > FEW && 2 * good < total).then(|| {
+        let name = format!("{holders} functions do the same, and few others do not");
+        (name, f64::max(0.6, (FEW as f64 / holders as f64).sqrt()))
+    })
+}
+
 /// Every implemented family, in the order they run.
 pub fn all() -> Vec<Box<dyn FamilyAnalysis>> {
     vec![
