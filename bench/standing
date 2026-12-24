@@ -1,0 +1,25 @@
+#!/usr/bin/env python3.13
+"""bench/standing ENGINE: place of every known CVE among all findings, from what bench/compare cached for that binary.
+Also draws two strong findings per project (seed 4) into build/sample4.json, for judging by hand."""
+import sys,json,pathlib,hashlib,random,tomllib,collections
+ROOT=pathlib.Path(__file__).resolve().parent.parent; E=ROOT/sys.argv[1]; key=hashlib.sha1(E.read_bytes()).hexdigest()[:12]
+D=ROOT/"build/compare"/key/"all"; short=lambda s:(s or "").split("::")[-1]
+def load(res,arch):
+    p=D/f"{res}-{arch}.json"
+    return sorted(json.loads(p.read_text())["findings"],key=lambda f:-f["confidence"]) if p.exists() else None
+pool=collections.defaultdict(list); n=top5=top20=0
+for s,res in {"targets":"results","heldout":"results-heldout","heldout2":"results-heldout2","heldout3":"results-heldout3"}.items():
+    for t in tomllib.loads((ROOT/f"bench/{s}.toml").read_text())["target"]:
+        F=load(res,t["vulnerable"]["url"].split("/")[-1].split(".tar")[0])
+        if F is None: print(s,t["cve"],"not in quick set"); continue
+        H={h["function"] for h in t["expected"]["holder"]}; P={h["function"] for h in t["expected"].get("provider",[])}
+        hit=None
+        for i,f in enumerate(F,1):
+            N={short(e["func"]) for e in f["path"]}|{short(f.get("violator"))}
+            if f["family"]==t["family"] and N&H and (not P or N&P or any(p in f["title"] for p in P)): hit=(i,round(f["confidence"],2)); break
+        print(s,t["cve"],t["id"],t["family"],hit,"strong",sum(f["confidence"]>=.7 for f in F)); n+=1; top5+=bool(hit and hit[0]<=5); top20+=bool(hit and hit[0]<=20)
+        pool[t["vulnerable"]["url"].split("/")[-1]]=[f for f in F if f["confidence"]>=.7]
+print("targets",n,"top5",top5,"top20",top20)
+# Two strong findings from each project, so that no project fills the sample.
+r=random.Random(4); S=[(k,f) for k in sorted(pool) for f in r.sample(pool[k],min(2,len(pool[k])))]; r.shuffle(S)
+json.dump(S[:30],open(ROOT/"build/sample4.json","w")); print("sample",len(S))
