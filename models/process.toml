@@ -64,6 +64,10 @@ names = ["setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setr
 failure = [-1]
 success = [0]
 
+[[fn]]
+names = ["fork", "vfork", "setuid", "setgid", "seteuid", "setegid", "setreuid", "setregid", "setresuid", "setresgid", "setgroups", "initgroups"]
+scarce = true
+
 # Which argument says what the process goes on as: the effective id.
 [[fn]]
 names = ["setuid", "seteuid"]

@@ -16,7 +16,7 @@
 
 use super::{points, shared_name, written, Assignments, Use};
 use crate::contract::*;
-use crate::families::Store;
+use crate::families::{Store, NEEDS_FAILURE};
 use crate::ir::*;
 use crate::program::expr::{const_int, short, strip_casts};
 use crate::program::models::{Drops, FnModel, RightsKind, SinkRole};
@@ -365,9 +365,10 @@ impl Dropped<'_> {
         finding.factor("nothing shows whether the process had rights to lose", 0.9);
         if id == Id::Real {
             finding.factor("the real user is refused only under a process limit", 0.9);
-        }
-        if drops.what == RightsKind::Groups {
+        } else if drops.what == RightsKind::Groups {
             finding.factor("without rights to lose this call always fails", 0.85);
+        } else if model.is_some_and(|m| m.scarce) {
+            finding.factor("only if a system call fails", NEEDS_FAILURE);
         }
         if !way.is_empty() {
             finding.factor("the rights are used in a caller", 0.9);

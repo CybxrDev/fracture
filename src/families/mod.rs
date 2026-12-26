@@ -60,6 +60,10 @@ pub struct Store {
     index: HashMap<String, usize>,
 }
 
+/// For findings that need an allocation or a system call to fail: just enough
+/// to rank them below equal ones that input alone can cause.
+pub const NEEDS_FAILURE: f64 = 0.92;
+
 impl Store {
     /// Adds an assumption and returns its id.
     pub fn assume(&mut self, mut a: Assumption) -> String {

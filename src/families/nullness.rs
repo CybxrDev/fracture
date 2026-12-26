@@ -21,7 +21,7 @@
 mod fields;
 mod known;
 
-use super::{one_cause, FamilyAnalysis, Store};
+use super::{one_cause, FamilyAnalysis, Store, NEEDS_FAILURE};
 use crate::contract::*;
 use crate::ir::*;
 use crate::program::expr::{
@@ -68,6 +68,8 @@ impl Src {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Cause {
     OutOfMemory,
+    /// The same of a callee that returns NULL for other reasons as well.
+    NoObject,
     /// This parameter was NULL: the caller's own doing.
     NullParam(u32),
     /// An integer parameter was zero or negative, as in an allocator that
@@ -137,6 +139,8 @@ struct Summary {
     /// The ways it returns NULL that matter: none is worse in every respect
     /// than another.
     null: Vec<Rc<Why>>,
+    /// Running out of memory is one of them, whether kept or not.
+    allocates: bool,
     /// Some returned value could not be judged.
     unsure: bool,
     /// By parameter index: unchecked dereferences of that parameter, chosen
@@ -260,6 +264,7 @@ fn kind_factor(kind: NullKind) -> f64 {
         NullKind::Never => 0.0,
         NullKind::Allocation => 0.45,
         NullKind::Extreme => 0.6,
+        NullKind::Failure => 0.9 * NEEDS_FAILURE,
         NullKind::Ordinary => 0.9,
     }
 }
@@ -455,6 +460,16 @@ impl<'a> Nulls<'a> {
         site.callees().filter_map(|t| self.nullable(at, t)).max()
     }
 
+    /// Running out of memory is among the reasons a target returns NULL.
+    fn allocates(&self, at: Point) -> bool {
+        let site = self.program.calls().site(at);
+        let mut targets = site.into_iter().flat_map(|s| s.callees());
+        targets.any(|t| match &t.func {
+            FnRef::Def(g) => self.summary(at, *g).allocates,
+            FnRef::Lib(_) => self.nullable(at, t) == Some(NullKind::Allocation),
+        })
+    }
+
     fn eval(&self, f: FnIdx, e: &Expr, st: &State) -> Vec<Src> {
         match e {
             Expr::Null => vec![Src::Null(st.cause)],
@@ -642,11 +657,13 @@ impl<'a> Nulls<'a> {
                 steps: 0,
                 programs: self.program.programs(at.func).clone(),
             };
+            out.allocates |= kind == NullKind::Allocation;
             keep(&mut out.null, why);
         };
         match s {
             Src::NonNull => {}
             Src::Null(Some(Cause::OutOfMemory)) => null(out, NullKind::Allocation, None, 1.0),
+            Src::Null(Some(Cause::NoObject)) => null(out, NullKind::Failure, None, 1.0),
             Src::Null(Some(Cause::NoSize)) => null(out, NullKind::Extreme, None, 1.0),
             Src::Null(None) => null(out, NullKind::Ordinary, None, 1.0),
             Src::NullOther => null(out, NullKind::Ordinary, None, 0.9),
@@ -664,6 +681,7 @@ impl<'a> Nulls<'a> {
                 let site = self.program.calls().site(call);
                 let targets: Vec<&Target> = site.map_or(vec![], |s| s.callees().collect());
                 let mut known = false;
+                out.allocates |= self.allocates(call);
                 for t in &targets {
                     let Some(kind) = self.nullable(call, t) else {
                         continue;
@@ -874,8 +892,12 @@ impl Analysis for Nulls<'_> {
                     block,
                     stmt,
                 };
-                (self.nullable_call(call) == Some(NullKind::Allocation))
-                    .then_some(Cause::OutOfMemory)
+                match self.nullable_call(call) {
+                    Some(NullKind::Allocation) => Some(Cause::OutOfMemory),
+                    Some(NullKind::Failure) => Some(Cause::NoObject),
+                    Some(NullKind::Extreme) if self.allocates(call) => Some(Cause::NoObject),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -1139,6 +1161,7 @@ impl<'a> Matcher<'a, '_> {
             let when = match kind {
                 NullKind::Allocation => " when memory runs out",
                 NullKind::Extreme => " for extreme or empty input",
+                NullKind::Failure => " when an allocation fails",
                 _ => "",
             };
             let (title, why) = match to_param {
@@ -1180,6 +1203,7 @@ impl<'a> Matcher<'a, '_> {
             let name = match kind {
                 NullKind::Allocation => "NULL only when memory runs out",
                 NullKind::Extreme => "NULL only for extreme or empty input",
+                NullKind::Failure => "NULL only after an allocation failed",
                 _ => "NULL on ordinary paths",
             };
             finding.factor(name, kind_factor(kind));
@@ -1453,6 +1477,10 @@ impl<'a> Matcher<'a, '_> {
             NullKind::Never => (Predicate::NonNull, "never returns NULL"),
             NullKind::Allocation => (Predicate::MayBeNull, "returns NULL when memory runs out"),
             NullKind::Extreme => (Predicate::MayBeNull, "returns NULL for extreme input"),
+            NullKind::Failure => (
+                Predicate::MayBeNull,
+                "returns NULL when an allocation fails",
+            ),
             NullKind::Ordinary => (Predicate::MayBeNull, "may return NULL"),
         };
         let statement = format!("`{}` {what}", short(&name));

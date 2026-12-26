@@ -232,7 +232,8 @@ pub struct Path {
     /// Freeing it through one leaves the pointer in the other alive.
     apart: Rc<Table<Apart, ()>>,
     /// `p = copy ? dup(q) : q`: a variable and a block it only points into if
-    /// an argument or a global had these values. Kept where the ways merge.
+    /// an argument or a global had these values, or a local variable, such
+    /// as `must_free`, has them now. Kept where the ways merge.
     only: Rc<Table<(Spot, Spot), When>>,
     /// Objects of the caller whose whole content was replaced, so that what
     /// the caller knows about their members no longer holds.
@@ -262,6 +263,11 @@ fn moved(k: Spot, mine: Option<Vals>, theirs: Option<Vals>) -> impl Iterator<Ite
     };
     let blocks = mine.map_or(&[][..], Vals::blocks).iter().copied();
     blocks.filter(move |b| !holds(*b)).map(move |b| (k, b))
+}
+
+/// A variable of the function's own, which may say what another one holds.
+fn is_flag(k: Spot) -> bool {
+    k.is_var() && k.kind() == Kind::Local
 }
 
 /// A variable missing from a path was never assigned on it.
@@ -361,16 +367,36 @@ impl Path {
             self.env.retain(|k, _| !within(k, l));
             self.keep_apart(|(a, b, _)| !within(a, l) && !within(b, l));
             self.keep_only(|(k, _)| !within(k, l));
+            self.forget_flag(l);
         } else {
             self.env.remove(l);
             self.keep_apart(|(a, b, _)| a != l && b != l);
             self.keep_only(|(k, _)| k != l);
+            self.forget_flag(l);
+        }
+    }
+
+    /// A local variable changes: what was known if it had some value is not
+    /// any more.
+    fn forget_flag(&mut self, l: Spot) {
+        let about = |w: &When| w.iter().any(|(k, _)| *k == l);
+        if is_flag(l) && self.only.values().any(about) {
+            Rc::make_mut(&mut self.only).retain_mut(|_, w| {
+                w.retain(|(k, _)| *k != l);
+                !w.is_empty()
+            });
         }
     }
 
     /// The function ends: its variables hold nothing any more.
     pub fn forget_locals(&mut self) {
         self.keep_only(|(k, _)| outlives(k));
+        if !self.only.is_empty() {
+            Rc::make_mut(&mut self.only).retain_mut(|_, w| {
+                w.retain(|(k, _)| from_caller(*k));
+                !w.is_empty()
+            });
+        }
     }
 
     /// The same for what a variable holds under a condition.
@@ -380,8 +406,8 @@ impl Path {
         }
     }
 
-    /// `p` was found to be in `r` at the start: variables no longer hold what
-    /// they only hold otherwise.
+    /// `p` was found to be in `r`, at the start or, for a local variable, now:
+    /// variables no longer hold what they only hold otherwise.
     fn rule_out(&mut self, p: Spot, r: &Ranges) {
         let excluded = |w: &When| w.iter().any(|(k, x)| *k == p && !x.meets(r));
         let gone = self.only.iter().filter(|(_, w)| excluded(w));
@@ -404,14 +430,31 @@ impl Path {
             (Some(a), Some(b)) => !a.meets(b),
             _ => false,
         });
+        // And local variables that hold different numbers.
+        let flags = differ.iter().filter(|(k, a, b)| {
+            let (true, Some(a), Some(b)) = (is_flag(*k), a, b) else {
+                return false;
+            };
+            a.iter().all(Val::is_int) && b.iter().all(|x| x.is_int() && !a.contains(x))
+        });
         let before = self.only.values().chain(other.only.values()).flatten();
-        let telling: BTreeSet<Spot> = told.map(|x| x.0).chain(before.map(|x| x.0)).collect();
+        let mut telling: Vec<Spot> = told
+            .map(|x| x.0)
+            .chain(flags.map(|x| x.0))
+            .chain(before.map(|x| x.0))
+            .collect();
+        telling.sort_unstable();
+        telling.dedup();
         if telling.is_empty() {
             return self.only.clone();
         }
         let known = |p: &Path| -> When {
+            let value = |k: Spot| match is_flag(k) {
+                true => p.number(k),
+                false => p.ranges.get(k).copied(),
+            };
             let all = telling.iter();
-            all.filter_map(|k| Some((*k, *p.ranges.get(*k)?))).collect()
+            all.filter_map(|k| Some((*k, value(*k)?))).collect()
         };
         let (mine, theirs) = (known(self), known(other));
         let mut out = Table::default();
@@ -424,14 +467,17 @@ impl Path {
         };
         let changed = differ.iter().copied();
         let changed = changed.filter(|(k, ..)| k.is_var() && !telling.contains(k));
-        let changed = changed.flat_map(|(k, a, b)| {
-            let blocks = [a, b].into_iter().flatten().flat_map(Vals::blocks);
-            let start = (a.is_none() || b.is_none()).then_some(k);
-            let blocks: BTreeSet<Spot> = blocks.copied().chain(start).collect();
-            blocks.into_iter().map(move |b| (k, b))
+        // What both hold, neither can lose for being on the other way.
+        let changed = changed.flat_map(|(k, a, b)| moved(k, a, b).chain(moved(k, b, a)));
+        let starts = differ.iter().filter(|(k, a, b)| {
+            k.is_var() && !unset(*k) && a.is_none() != b.is_none() && !telling.contains(k)
         });
+        let starts = starts.map(|(k, ..)| (*k, *k));
         let known = self.only.keys().chain(other.only.keys());
-        for (k, b) in known.chain(changed).collect::<BTreeSet<_>>() {
+        let mut pairs: Vec<(Spot, Spot)> = known.chain(changed).chain(starts).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        for (k, b) in pairs {
             let when = match (on(self, &mine, k, b), on(other, &theirs, k, b)) {
                 (Some(mut a), Some(b)) => {
                     either(&mut a, &b);
@@ -444,6 +490,17 @@ impl Path {
             }
         }
         Rc::new(out)
+    }
+
+    /// The numbers a local variable may hold, if that is a few constants.
+    fn number(&self, k: Spot) -> Option<Limits> {
+        let vals = self.env.get(k)?;
+        let ints = vals.iter().map(|v| match v.sym {
+            Sym::Int(i) => Some((i, i)),
+            _ => None,
+        });
+        let ints: Option<Vec<(i64, i64)>> = ints.collect();
+        Some(Ranges::new(ints?).into())
     }
 
     /// Drops the pairs for which `keep` is false. The list is often shared
@@ -510,6 +567,13 @@ impl Path {
         self.write(l, vals);
         self.apart = pairs;
         self.only = only;
+        if is_flag(l) && !self.only.is_empty() {
+            let all = self.read(l);
+            let all = all.iter().map(|v| self.range(v).into_owned());
+            if let Some(r) = all.reduce(|a, b| a.union(&b)) {
+                self.rule_out(l, &r);
+            }
+        }
     }
 
     pub fn range(&self, v: &Val) -> Cow<'static, Ranges> {
@@ -691,6 +755,7 @@ impl Path {
             // The variable holds it only under some condition.
             if let [l] = through {
                 let more = self.only.get((*l, block)).into_iter().flatten();
+                let more = more.filter(|(k, _)| from_caller(*k));
                 more.for_each(|(k, r)| and(&mut when, *k, *r));
             }
             if before.is_some() {

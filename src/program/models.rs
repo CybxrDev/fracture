@@ -40,6 +40,8 @@ pub struct FnModel {
     /// Return values that mean success, where that is a small set.
     #[serde(deserialize_with = "ranges")]
     pub success: Ranges,
+    /// Fails only if the system lacks something or refuses, whatever the input.
+    pub scarce: bool,
     /// A failure value that only means that an argument is not supported.
     pub rejects: Option<Rejects>,
     /// Never returns NULL if this argument has this value, whatever
@@ -120,6 +122,9 @@ pub enum NullKind {
     Allocation,
     /// Only for extreme input, such as a time billions of years away.
     Extreme,
+    /// On ordinary paths, but only after an allocation there has failed.
+    #[serde(skip)]
+    Failure,
     /// On ordinary paths: not found, end of input, bad argument.
     Ordinary,
 }
@@ -543,6 +548,7 @@ impl FnModel {
         self.success = self.success.union(&b.success);
         self.noreturn |= b.noreturn;
         self.clears |= b.clears;
+        self.scarce |= b.scarce;
         self.joins_thread |= b.joins_thread;
         self.once |= b.once;
         each_field!(self, b, set_if_some, extend);
@@ -553,6 +559,7 @@ impl FnModel {
         set_if_nonempty!(self.success, b.success);
         self.noreturn |= b.noreturn;
         self.clears |= b.clears;
+        self.scarce |= b.scarce;
         self.joins_thread |= b.joins_thread;
         self.once |= b.once;
         each_field!(self, b, set_if_some, set_if_nonempty);

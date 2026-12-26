@@ -23,7 +23,7 @@ mod text;
 mod unread;
 mod wanted;
 
-use super::{one_cause, FamilyAnalysis, Store};
+use super::{one_cause, FamilyAnalysis, Store, NEEDS_FAILURE};
 use crate::contract::*;
 use crate::ir::*;
 use crate::program::expr::{const_int, short, stmt_exprs, strip_casts, term_expr, walk};
@@ -1657,6 +1657,9 @@ impl<'a> Matcher<'a, '_> {
                 }
             }
         }
+        if self.needs_failure(s.target, v, &u.args) {
+            factor("only if a system call fails".into(), NEEDS_FAILURE);
+        }
         if Domain::is_vague(&s.lost) {
             // If 1 means yes and 0 no, being negative says it all.
             let negative = s.lost.as_slice().iter().all(|(_, hi)| *hi < 0);
@@ -1883,6 +1886,22 @@ impl<'a> Matcher<'a, '_> {
     }
 
     /// The statements that hand `v` up to the caller of `t`, origin first.
+    /// Whether `v` only comes from library calls that fail for want of
+    /// something the system gives, however it was handed on.
+    fn needs_failure(&self, t: &Target, v: i64, args: &[Ranges]) -> bool {
+        let program = self.program();
+        let scarce = |f: &FnRef| match f {
+            FnRef::Lib(n) => program.models.get(n).is_some_and(|m| m.scarce),
+            FnRef::Def(_) => false,
+        };
+        let Some(g) = t.func.def() else {
+            return scarce(&t.func);
+        };
+        let items = self.values.domains.get(g).items.iter();
+        let mut ways = items.filter(|i| i.vals.contains(v) && i.possible(args));
+        ways.clone().next().is_some() && ways.all(|i| i.via.as_ref().is_some_and(scarce))
+    }
+
     fn origin(&self, t: &Target, v: i64, args: &[Ranges]) -> Vec<Evidence> {
         let program = self.program();
         let mut out = vec![];

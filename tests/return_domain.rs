@@ -107,3 +107,12 @@ fn a_code_nearly_everybody_misses_is_weaker() {
         assert_eq!(habit, f.violator.contains("misses"), "{f:#?}");
     }
 }
+
+#[test]
+fn what_needs_a_system_call_to_fail_ranks_below_what_a_peer_can_cause() {
+    let r = scan("needs_failure.c");
+    let by = |name: &str| r.findings.iter().find(|f| f.violator == name).unwrap();
+    let (fork, recv) = (by("in_parent"), by("has_more"));
+    assert!(fork.confidence < recv.confidence, "{:?}", fork.factors);
+    assert_eq!(fork.classification, Classification::StrongCandidate);
+}

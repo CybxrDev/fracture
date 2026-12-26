@@ -180,3 +180,20 @@ fn a_check_nearly_nobody_makes_is_not_strong() {
         assert!(!f.violator.contains("forgets") || strong, "{f:#?}");
     }
 }
+
+/// The findings of a fixture, each under the function it is blamed on.
+fn of_fixture(name: &str) -> std::collections::BTreeMap<String, Finding> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nullness");
+    let source = std::fs::read_to_string(file.join(name)).unwrap();
+    let all = scan(name, &source).into_iter();
+    all.map(|f| (f.violator.rsplit("::").next().unwrap().to_string(), f))
+        .collect()
+}
+
+#[test]
+fn what_needs_an_allocation_to_fail_ranks_below_what_needs_only_input() {
+    let found = of_fixture("needs_failure.c");
+    let (add, resize) = (&found["add"], &found["resize"]);
+    assert!(add.confidence < resize.confidence, "{:?}", add.factors);
+    assert_eq!(add.classification, Classification::StrongCandidate);
+}
