@@ -176,6 +176,29 @@ pub fn related(vals: &[&Val]) -> bool {
         })
 }
 
+/// Values that parameters and globals must have had at the start for something
+/// to happen: `if (all) free(x->name);`.
+pub type When = Vec<(Spot, Limits)>;
+
+/// What is needed for either of two things to happen.
+pub fn either(a: &mut When, b: &When) {
+    a.retain_mut(|(k, r)| {
+        let Some((_, other)) = b.iter().find(|x| x.0 == *k) else {
+            return false;
+        };
+        *r = r.union(other).into();
+        !r.is_all()
+    });
+}
+
+/// What is needed if both must hold.
+fn and(a: &mut When, k: Spot, r: Limits) {
+    match a.iter_mut().find(|x| x.0 == k) {
+        Some((_, old)) => *old = old.intersect(&r).into(),
+        None => a.push((k, r)),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Freed {
     pub dead: Dead,
@@ -192,6 +215,9 @@ pub struct Path {
     pub ranges: Table<Spot, Limits>,
     /// Blocks that were freed, by the pointer to them.
     pub freed: Table<Spot, Freed>,
+    /// What had to hold for a block of the caller to be freed. Merged ways
+    /// keep this, while `ranges` only has what holds on all of them.
+    when: Table<Spot, Rc<When>>,
     /// Values that came out of decrementing a count, with the object holding
     /// the count (`None`: a variable).
     pub counters: Table<Spot, Option<Spot>>,
@@ -204,6 +230,9 @@ pub struct Path {
     /// (smaller first) that may each point into a block, never both at once.
     /// Freeing it through one leaves the pointer in the other alive.
     apart: Rc<Table<Apart, ()>>,
+    /// `p = copy ? dup(q) : q`: a variable and a block it only points into if
+    /// an argument or a global had these values. Kept where the ways merge.
+    only: Rc<Table<(Spot, Spot), When>>,
     /// Objects of the caller whose whole content was replaced, so that what
     /// the caller knows about their members no longer holds.
     pub wiped: Table<Spot, ()>,
@@ -330,10 +359,90 @@ impl Path {
         if l.may_overlap() {
             self.env.retain(|k, _| !within(k, l));
             self.keep_apart(|(a, b, _)| !within(a, l) && !within(b, l));
+            self.keep_only(|(k, _)| !within(k, l));
         } else {
             self.env.remove(l);
             self.keep_apart(|(a, b, _)| a != l && b != l);
+            self.keep_only(|(k, _)| k != l);
         }
+    }
+
+    /// The function ends: its variables hold nothing any more.
+    pub fn forget_locals(&mut self) {
+        self.keep_only(|(k, _)| outlives(k));
+    }
+
+    /// The same for what a variable holds under a condition.
+    fn keep_only(&mut self, keep: impl Fn((Spot, Spot)) -> bool) {
+        if !self.only.keys().all(&keep) {
+            Rc::make_mut(&mut self.only).retain(|x, _| keep(x));
+        }
+    }
+
+    /// `p` was found to be in `r` at the start: variables no longer hold what
+    /// they only hold otherwise.
+    fn rule_out(&mut self, p: Spot, r: &Ranges) {
+        let excluded = |w: &When| w.iter().any(|(k, x)| *k == p && x.intersect(r).is_empty());
+        let gone = self.only.iter().filter(|(_, w)| excluded(w));
+        let gone: Vec<(Spot, Spot)> = gone.map(|x| x.0).collect();
+        for (k, block) in gone {
+            let left = self.read(k).to_vec().into_iter();
+            let left: Vec<Val> = left.filter(|v| v.block() != Some(block)).collect();
+            if !left.is_empty() {
+                self.env.insert(k, left.into());
+            }
+        }
+    }
+
+    /// Under what conditions variables hold what they do if the two merge.
+    fn only_on_both(&self, other: &Path) -> Rc<Table<(Spot, Spot), When>> {
+        // Arguments and globals that tell which way was taken, or did before.
+        let told =
+            both(&self.ranges, &other.ranges).filter(|(k, ..)| k.is_var() && from_caller(*k));
+        let told = told.filter(|(_, a, b)| match (a, b) {
+            (Some(a), Some(b)) => a.intersect(b).is_empty(),
+            _ => false,
+        });
+        let before = self.only.values().chain(other.only.values()).flatten();
+        let telling: BTreeSet<Spot> = told.map(|x| x.0).chain(before.map(|x| x.0)).collect();
+        if telling.is_empty() {
+            return self.only.clone();
+        }
+        let known = |p: &Path| -> When {
+            let all = telling.iter();
+            all.filter_map(|k| Some((*k, *p.ranges.get(*k)?))).collect()
+        };
+        let (mine, theirs) = (known(self), known(other));
+        let mut out = Table::default();
+        let on = |p: &Path, told: &When, k: Spot, b: Spot| -> Option<When> {
+            p.holds(k, b).then(|| {
+                let mut when = p.only.get((k, b)).cloned().unwrap_or_default();
+                told.iter().for_each(|(q, r)| and(&mut when, *q, *r));
+                when
+            })
+        };
+        let changed = self.differ(other).into_iter();
+        let changed = changed.filter(|(k, ..)| k.is_var() && !telling.contains(k));
+        let changed = changed.flat_map(|(k, a, b)| {
+            let blocks = [a, b].into_iter().flatten().flat_map(Vals::blocks);
+            let start = (a.is_none() || b.is_none()).then_some(k);
+            let blocks: BTreeSet<Spot> = blocks.copied().chain(start).collect();
+            blocks.into_iter().map(move |b| (k, b))
+        });
+        let known = self.only.keys().chain(other.only.keys());
+        for (k, b) in known.chain(changed).collect::<BTreeSet<_>>() {
+            let when = match (on(self, &mine, k, b), on(other, &theirs, k, b)) {
+                (Some(mut a), Some(b)) => {
+                    either(&mut a, &b);
+                    a
+                }
+                (a, b) => a.or(b).unwrap_or_default(),
+            };
+            if !when.is_empty() {
+                out.insert((k, b), when);
+            }
+        }
+        Rc::new(out)
     }
 
     /// Drops the pairs for which `keep` is false. The list is often shared
@@ -364,6 +473,11 @@ impl Path {
             (other != to).then(|| pair(other, to, block))
         });
         let new: Vec<_> = theirs.collect();
+        let only = self.only.iter().filter(|((k, _), _)| *k == from);
+        let only: Vec<_> = only.map(|((_, b), w)| ((to, b), w.clone())).collect();
+        for (x, w) in only {
+            Rc::make_mut(&mut self.only).insert(x, w);
+        }
         for x in new {
             if !self.apart.contains(x) {
                 Rc::make_mut(&mut self.apart).insert(x, ());
@@ -391,9 +505,10 @@ impl Path {
                 }
             }
         }
-        let pairs = std::mem::take(&mut self.apart);
+        let (pairs, only) = (self.apart.clone(), self.only.clone());
         self.write(l, vals);
         self.apart = pairs;
+        self.only = only;
     }
 
     pub fn range(&self, v: &Val) -> Ranges {
@@ -442,6 +557,9 @@ impl Path {
         if new.is_empty() {
             return false;
         }
+        if !self.only.is_empty() {
+            self.rule_out(p, &new);
+        }
         if new == Ranges::single(0) {
             let this = Sym::At(p);
             for vals in self.env.values_mut() {
@@ -485,6 +603,26 @@ impl Path {
         self.counted.retain(|o, _| !o.is_some_and(old));
         self.spared.retain(|k, _| !old(k));
         self.keep_apart(|(a, b, block)| ![a, b, block].into_iter().any(old));
+        self.keep_only(|(k, block)| !old(k) && !old(block));
+    }
+
+    /// What this way has found out about the arguments and globals, with
+    /// `more` that must hold for what is done to `block` now.
+    pub fn conditions(&self, block: Spot, more: &[(Spot, Limits)]) -> When {
+        let mut out: When = vec![];
+        let told = self.ranges.iter().filter(|(k, _)| k.is_var());
+        for (k, r) in told.map(|(k, r)| (k, *r)).chain(more.iter().copied()) {
+            // That a pointer which is followed is not NULL goes without saying.
+            if from_caller(k) && !block.starts_with(k) {
+                and(&mut out, k, r);
+            }
+        }
+        out
+    }
+
+    /// What had to hold for this block to be freed.
+    pub fn freed_when(&self, block: Spot) -> When {
+        self.when.get(block).map_or(vec![], |w| w.to_vec())
     }
 
     /// Whether freeing this block now is the end of a reference count.
@@ -498,7 +636,14 @@ impl Path {
     /// Marks every copy of a pointer into `block` as pointing to freed
     /// memory. `partial`: it may also still be alive. `through`: where the
     /// pointer that was freed is kept, if known.
-    pub fn kill_block(&mut self, block: Spot, mut dead: Dead, partial: bool, through: &[Spot]) {
+    pub fn kill_block(
+        &mut self,
+        block: Spot,
+        mut dead: Dead,
+        partial: bool,
+        through: &[Spot],
+        when: &[(Spot, Limits)],
+    ) {
         dead.counted |= self.is_counted(block);
         if !partial {
             // What was in there no longer matters.
@@ -536,6 +681,25 @@ impl Path {
             dead,
             partial: partial || handed_over,
         };
+        let before = self.freed.get(block).map(|f| f.partial);
+        if from_caller(block) && before != Some(false) {
+            let mut when = self.conditions(block, when);
+            // The variable holds it only under some condition.
+            if let [l] = through {
+                let more = self.only.get((*l, block)).into_iter().flatten();
+                more.for_each(|(k, r)| and(&mut when, *k, *r));
+            }
+            if before.is_some() {
+                either(&mut when, &self.freed_when(block));
+            }
+            match when.is_empty() {
+                true => self.when.remove(block),
+                false => {
+                    self.when.insert(block, when.into());
+                    None
+                }
+            };
+        }
         self.freed.insert_new(block, new);
     }
 
@@ -898,6 +1062,7 @@ impl Path {
     fn merge(&mut self, other: &Path) -> bool {
         let mut changed = false;
         let apart = self.apart_on_both(other);
+        let only = self.only_on_both(other);
         // What is known about a value says nothing about paths without it.
         let same = self.ranges == other.ranges;
         let (mine, theirs) = match same {
@@ -999,6 +1164,24 @@ impl Path {
         }
         self.env = Table::sorted(env);
 
+        for (k, o) in other.when.iter() {
+            if !self.freed.contains(k) {
+                self.when.insert(k, o.clone());
+            }
+        }
+        self.when.retain_mut(|k, mine| {
+            if !other.freed.contains(k) {
+                return true;
+            }
+            let theirs = other.when.get(k);
+            if theirs != Some(mine) {
+                let mut all = mine.to_vec();
+                either(&mut all, theirs.map_or(&vec![], |w| &**w));
+                changed |= all != **mine;
+                *mine = all.into();
+            }
+            !mine.is_empty()
+        });
         for (k, o) in other.freed.iter() {
             match self.freed.get(k) {
                 Some(f) => {
@@ -1043,6 +1226,10 @@ impl Path {
         changed |= self.wiped.len() != before;
         if apart != self.apart {
             self.apart = apart;
+            changed = true;
+        }
+        if only != self.only {
+            self.only = only;
             changed = true;
         }
         changed

@@ -429,6 +429,22 @@ impl<'a> Tracker<'a> {
         Some(out)
     }
 
+    /// What a call passes for a parameter of `g`, if the argument itself tells.
+    fn passed(&self, g: FnIdx, p: &Place, args: &[Expr]) -> Option<Ranges> {
+        let Root::Param(n) = &p.root else { return None };
+        if !p.path.is_empty() {
+            return None;
+        }
+        let arg = args.get(self.program.param_index(g, n)? as usize)?;
+        match strip_casts(arg) {
+            Expr::Null => Some(Ranges::single(0)),
+            Expr::Addr { .. } | Expr::Str { .. } | Expr::Func { .. } => {
+                Some(Ranges::single(0).complement())
+            }
+            _ => const_int(arg).map(Ranges::single),
+        }
+    }
+
     /// Handles that must be open for the call at `at`.
     pub fn needs(&self, at: Point) -> Vec<Need> {
         let (Some(call), Some(site)) = (self.program.call(at), self.program.calls().site(at))
@@ -460,6 +476,14 @@ impl<'a> Tracker<'a> {
                 let Some(place) = self.translate(at.func, g, p, call.args) else {
                     continue;
                 };
+                let told = |(p, r): &(Place, Ranges)| {
+                    let passed = self.passed(g, p, call.args)?;
+                    Some(!passed.intersect(r).is_empty())
+                };
+                // The caller passes what rules it out.
+                if e.guards.iter().any(|x| told(x) == Some(false)) {
+                    continue;
+                }
                 let guards = e.guards.iter();
                 let guards = guards.filter_map(|(p, r)| {
                     Some((self.translate(at.func, g, p, call.args)?, r.clone()))
@@ -550,7 +574,10 @@ impl<'a> Tracker<'a> {
                 continue;
             };
             let key = (spot, n.closes);
-            let known = out.effects.get(&key).map(|e| e.guards.len());
+            let known = out
+                .effects
+                .get(&key)
+                .map(|e| (e.guards.len(), e.via.is_some()));
             if p.closed(&n.place).is_some() || known.is_none() && out.effects.len() >= MAX_SPOTS {
                 continue;
             }
@@ -569,8 +596,9 @@ impl<'a> Tracker<'a> {
                     guards.push((q, r.clone()));
                 }
             }
-            // The least conditional one says most.
-            if known.is_some_and(|k| k <= guards.len()) {
+            // The least conditional one says most, and then the one that does
+            // it here: the other may be this one again, reached by recursion.
+            if known.is_some_and(|k| k <= (guards.len(), n.via.is_some())) {
                 continue;
             }
             let effect = Effect {
@@ -720,10 +748,13 @@ impl<'a> Tracker<'a> {
         for g in known {
             for o in &self.done.get(*g).outcomes {
                 let translate = |p: &Place| self.translate(at.func, *g, p, call.args);
-                let possible = o
-                    .vals
-                    .iter()
-                    .all(|(q, r, same)| !same || translate(q).is_none_or(|q| path.allows(&q, r)));
+                let possible = o.vals.iter().all(|(q, r, same)| {
+                    !same
+                        || match self.passed(*g, q, call.args) {
+                            Some(v) => !v.intersect(r).is_empty(),
+                            None => translate(q).is_none_or(|q| path.allows(&q, r)),
+                        }
+                });
                 if !possible {
                     continue;
                 }

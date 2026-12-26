@@ -143,6 +143,9 @@ pub struct Given {
     pub pool: bool,
     /// Where the type was chosen.
     pub origin: Option<Point>,
+    /// What it is instead if the caller passes NULL for this parameter:
+    /// `if (from != NULL) memcpy(new, from, size);`.
+    pub without: BTreeMap<u32, Obj>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -192,6 +195,8 @@ pub struct Path {
     objs: BTreeMap<Key, Obj>,
     holds: PlaceMap<Held>,
     ints: Ints,
+    /// Pointer parameters found to be NULL.
+    missing: BTreeSet<u32>,
 }
 
 impl Path {
@@ -216,6 +221,9 @@ impl Path {
             }
             Some(all)
         });
+        let before = self.missing.len();
+        self.missing.retain(|i| o.missing.contains(i));
+        changed |= self.missing.len() != before;
         changed | consts::join(&mut self.ints, &o.ints)
     }
 
@@ -555,6 +563,7 @@ impl<'a> World<'a> {
                         obj,
                         pool: true,
                         origin: None,
+                        without: BTreeMap::new(),
                     });
                 }
             }
@@ -736,6 +745,7 @@ impl<'a> Maker<'a> {
                         obj,
                         pool: false,
                         origin: None,
+                        without: BTreeMap::new(),
                     })
                 }
                 _ => None,
@@ -751,6 +761,12 @@ impl<'a> Maker<'a> {
                     unknown |= g.rec != old.rec;
                     old.obj.join(&g.obj);
                     old.pool |= g.pool;
+                    for (i, o) in &g.without {
+                        old.without
+                            .entry(*i)
+                            .and_modify(|x| x.join(o))
+                            .or_insert(o.clone());
+                    }
                 }
             }
         }
@@ -772,9 +788,26 @@ impl<'a> Maker<'a> {
                 obj: Obj::default(),
                 pool: true,
                 origin: None,
+                without: BTreeMap::new(),
             },
             None => return None,
         };
+        // Of its own parameters, this function's callers know what they pass.
+        for (i, obj) in std::mem::take(&mut given.without) {
+            let arg = call.args.get(i as usize);
+            match arg.map(|a| {
+                (
+                    self.param(a),
+                    const_int(a) == Some(0) || *strip_casts(a) == Expr::Null,
+                )
+            }) {
+                Some((_, true)) => given.obj.join(&obj),
+                Some((Some(own), _)) => {
+                    given.without.insert(own, obj);
+                }
+                _ => {}
+            }
+        }
         if given.rec.is_none() && one {
             given.rec = self
                 .type_of(site.at, dst)
@@ -812,6 +845,36 @@ impl<'a> Maker<'a> {
                 let t = program.type_of(self.f, strip_casts(a));
                 matches!(strip_casts(a), Expr::Addr { .. }) || t.is_some_and(plain)
             })
+    }
+
+    /// The pointer parameter this is, if it is never changed.
+    fn param(&self, e: &Expr) -> Option<u32> {
+        let Expr::Var {
+            scope: Scope::Param,
+            name,
+        } = strip_casts(e)
+        else {
+            return None;
+        };
+        let func = self.world.program.func(self.f);
+        let i = func.params.iter().position(|p| p.name == *name)?;
+        let this = |x: &Expr| matches!(x, Expr::Var { scope: Scope::Param, name: n } if n == name);
+        let mut changed = false;
+        for s in func.blocks.iter().flat_map(|b| &b.stmts) {
+            match &s.kind {
+                StmtKind::Assign { dst, .. } => changed |= this(dst),
+                StmtKind::Call { dst, .. } => changed |= dst.as_ref().is_some_and(this),
+                _ => {}
+            }
+            for e in stmt_exprs(s) {
+                walk(e, &mut |x| {
+                    if let Expr::Addr { e } = x {
+                        changed |= this(e);
+                    }
+                });
+            }
+        }
+        (func.params[i].ty.kind == TyKind::Ptr && !changed).then_some(i as u32)
     }
 
     /// An unsigned number the caller passed.
@@ -1098,6 +1161,8 @@ impl<'a> Maker<'a> {
 
     fn gives(&self) -> Option<Given> {
         let mut out: Option<Given> = None;
+        // What comes back only where an argument is missing.
+        let mut without: Vec<(u32, Given)> = vec![];
         let (mut other, mut old) = (false, false);
         self.run()
             .replay(self.world.program, self.f, self, |_, step, st| {
@@ -1123,6 +1188,14 @@ impl<'a> Maker<'a> {
                             continue;
                         };
                         let site = &self.sites[&(k.0, k.1)];
+                        if let Some(i) = path.missing.first() {
+                            let given = Given {
+                                obj: obj.clone(),
+                                ..site.clone()
+                            };
+                            without.push((*i, given));
+                            continue;
+                        }
                         match &mut out {
                             None => {
                                 out = Some(Given {
@@ -1139,6 +1212,23 @@ impl<'a> Maker<'a> {
                     }
                 }
             });
+        for (i, g) in without {
+            match &mut out {
+                None => out = Some(g),
+                Some(all) => {
+                    other |= g.rec != all.rec;
+                    all.pool |= g.pool;
+                    // Only a copy is worth telling apart. A field set only if
+                    // there is an argument for it is a mistake like others.
+                    if all.obj.all != !0 {
+                        all.obj.join(&g.obj);
+                        continue;
+                    }
+                    let known = all.without.entry(i);
+                    known.and_modify(|o| o.join(&g.obj)).or_insert(g.obj);
+                }
+            }
+        }
         let mut out = out.filter(|_| !other)?;
         if old {
             out.obj.consts.clear();
@@ -1434,6 +1524,9 @@ impl Analysis for Maker<'_> {
                     if let Some(v) = self.constant(path, &p) {
                         return allowed.contains(v & mask);
                     }
+                }
+                if allowed == Ranges::single(0) {
+                    path.missing.extend(self.param(e));
                 }
                 if let Some(p) = Place::of(strip_casts(e)) {
                     if let Some(held) = path.holds.get(&p).cloned() {

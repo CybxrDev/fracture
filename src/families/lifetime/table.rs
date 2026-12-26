@@ -67,6 +67,10 @@ impl<K: Copy + Ord, V> Table<K, V> {
         self.0.retain(|(k, v)| keep(*k, v));
     }
 
+    pub fn retain_mut(&mut self, mut keep: impl FnMut(K, &mut V) -> bool) {
+        self.0.retain_mut(|(k, v)| keep(*k, v));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
         self.0.iter().map(|(k, v)| (*k, v))
     }

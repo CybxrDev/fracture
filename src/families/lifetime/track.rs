@@ -4,7 +4,7 @@
 use super::memory::*;
 use super::spot::{Spot, Step as To};
 use super::table::Table;
-use super::vals::{Fast, Vals};
+use super::vals::{Fast, Limits, Vals};
 use crate::ir::*;
 use crate::program::expr::{const_int, dereferenced, stmt_exprs, strip_casts, term_expr};
 use crate::program::flow::EdgeKind;
@@ -45,6 +45,8 @@ pub struct Outcome {
     /// Values that lead here.
     pub given: Vec<(Spot, Ranges)>,
     pub frees: BTreeMap<Spot, Freed>,
+    /// What must hold for each of these to be freed, if anything.
+    pub when: BTreeMap<Spot, When>,
     /// Places left with another content, or pointing to freed memory.
     pub stores: BTreeMap<Spot, Vals>,
     /// Objects whose content was replaced, except for `stores`.
@@ -63,6 +65,7 @@ impl PartialEq for Outcome {
         let frees =
             |o: &Outcome| -> Vec<_> { o.frees.iter().map(|x| (*x.0, x.1.partial)).collect() };
         self.given == other.given
+            && self.when == other.when
             && self.wiped == other.wiped
             && frees(self) == frees(other)
             && self.stores.len() == other.stores.len()
@@ -87,7 +90,17 @@ pub struct Use {
     /// Passed on: the function that follows it, and its name for it.
     pub via: Option<(FnIdx, Spot)>,
     pub conditional: bool,
+    /// What must hold for it to be followed.
+    pub when: When,
     pub confidence: f64,
+}
+
+impl Outcome {
+    /// Whether it frees `q` when called from here.
+    fn frees(&self, q: Spot, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> bool {
+        let when = self.when.get(&q);
+        self.frees.contains_key(&q) && when.is_none_or(|w| happens(w, p, translate))
+    }
 }
 
 impl Summary {
@@ -112,6 +125,8 @@ impl Summary {
 pub struct Need<'a> {
     pub vals: Vec<Val>,
     pub what: What<'a>,
+    /// What a callee needs to get there, in our terms.
+    when: When,
 }
 
 #[derive(Clone)]
@@ -728,7 +743,12 @@ impl<'a, 's> Tracker<'a, 's> {
                     range = failed.complement();
                 }
             }
-            paths = free(paths, &vals, &held, &held, &dead, false);
+            let by = Free {
+                dead,
+                partial: false,
+                when: &[],
+            };
+            paths = free(paths, &vals, &held, &held, &by);
         }
         for mut p in paths {
             self.finish_call(at, call, &mut p, same.clone(), &range);
@@ -907,6 +927,9 @@ impl<'a, 's> Tracker<'a, 's> {
             }
             for (_, other) in &possible {
                 for q in other.frees.keys().filter(|q| !o.frees.contains_key(*q)) {
+                    if !other.frees(*q, before, &translate) {
+                        continue;
+                    }
                     if let [v] = &translate(*q).1[..] {
                         if let (Some(b), None) = (v.block(), &v.dead) {
                             p.spared.insert(b, (at, g, *q));
@@ -916,6 +939,9 @@ impl<'a, 's> Tracker<'a, 's> {
             }
             let mut paths = vec![p];
             for (q, freed) in &o.frees {
+                if !o.frees(*q, before, &translate) {
+                    continue;
+                }
                 let known = translate(*q);
                 let (held, vals) = &*known;
                 let mut kept = &held[..];
@@ -927,15 +953,27 @@ impl<'a, 's> Tracker<'a, 's> {
                     }
                     kept = &[];
                 }
-                paths = free(paths, vals, kept, held, &dead(*q), freed.partial);
+                let when = o.when.get(q).map_or(vec![], |w| ours(w, &translate));
+                let by = Free {
+                    dead: dead(*q),
+                    partial: freed.partial,
+                    when: &when,
+                };
+                paths = free(paths, vals, kept, held, &by);
             }
             let mut stores = vec![];
             for (n, (q, vals)) in o.stores.iter().enumerate() {
                 let to = translate(*q).0.clone();
                 let part = (call.args.len() + 1 + n) as u32;
+                let vals = vals.iter().map(|v| {
+                    let spared = |b| o.frees.contains_key(&b) && !o.frees(b, before, &translate);
+                    match v.dead.and(v.block()).is_some_and(spared) {
+                        true => Val::live(v.sym),
+                        false => *v,
+                    }
+                });
                 let vals = vals
-                    .iter()
-                    .flat_map(|v| self.bring_back(v, result_of(at, part), &dead(*q), &translate));
+                    .flat_map(|v| self.bring_back(&v, result_of(at, part), &dead(*q), &translate));
                 stores.push((to, vals.collect::<Vec<Val>>()));
             }
             let written: Vec<Spot> = stores.iter().flat_map(|(to, _)| to.clone()).collect();
@@ -1044,6 +1082,7 @@ impl<'a, 's> Tracker<'a, 's> {
             .map(|e| Need {
                 vals: self.eval(f, e, p),
                 what: What::Follows(e),
+                when: vec![],
             })
             .collect();
         let (Some(call), Some(site)) = (self.program.call(at), self.program.calls().site(at))
@@ -1061,6 +1100,7 @@ impl<'a, 's> Tracker<'a, 's> {
                         out.push(Need {
                             vals: self.eval(f, e, p),
                             what: What::Freed(e, t.func.clone()),
+                            when: vec![],
                         });
                     }
                     let mut read: BTreeSet<usize> = m.nonnull.iter().map(|i| *i as usize).collect();
@@ -1082,6 +1122,7 @@ impl<'a, 's> Tracker<'a, 's> {
                             out.push(Need {
                                 vals: self.eval(f, e, p),
                                 what: What::Given(e, t.func.clone()),
+                                when: vec![],
                             });
                         }
                     }
@@ -1097,7 +1138,7 @@ impl<'a, 's> Tracker<'a, 's> {
                         known.borrow_mut().insert(q, new.clone());
                         new
                     };
-                    let mut inside = |q: Spot, frees, certain| {
+                    let mut inside = |q: Spot, frees, certain, when| {
                         out.push(Need {
                             vals: translate(q).1.clone(),
                             what: What::Inside {
@@ -1107,24 +1148,31 @@ impl<'a, 's> Tracker<'a, 's> {
                                 frees,
                                 certain,
                             },
+                            when,
                         })
                     };
                     let mut frees: BTreeMap<Spot, bool> = BTreeMap::new();
                     let all = &summary.outcomes;
                     for o in all.iter().filter(|o| possible(o, p, &translate)) {
                         for (q, x) in &o.frees {
+                            if !o.frees(*q, p, &translate) {
+                                continue;
+                            }
                             let always = !x.partial && all.iter().all(|o| o.frees.contains_key(q));
                             frees.insert(*q, always);
                         }
                     }
                     for (q, u) in &summary.uses {
+                        if !happens(&u.when, p, &translate) {
+                            continue;
+                        }
                         // A use before an unconditional free is only skipped
                         // for NULL.
                         let certain = !u.conditional || frees.get(q) == Some(&true);
-                        inside(*q, false, certain);
+                        inside(*q, false, certain, ours(&u.when, &translate));
                     }
                     for (q, always) in frees {
-                        inside(q, true, always);
+                        inside(q, true, always, vec![]);
                     }
                 }
             }
@@ -1182,18 +1230,22 @@ impl<'a, 's> Tracker<'a, 's> {
                         let skippable = *avoidable
                             .entry(at.block)
                             .or_insert_with(|| self.program.avoidable(f, at.block));
-                        let new = Use {
+                        let mut new = Use {
                             at,
                             via,
                             conditional: conditional || skippable || n.vals.len() > 1,
+                            when: p.conditions(b, &n.when),
                             confidence,
                         };
                         match uses.get_mut(&b) {
-                            Some(old) if old.conditional && !new.conditional => *old = new,
+                            Some(old) if old.conditional && !new.conditional => {
+                                either(&mut new.when, &old.when);
+                                *old = new;
+                            }
+                            Some(old) => either(&mut old.when, &new.when),
                             None => {
                                 uses.insert(b, new);
                             }
-                            _ => {}
                         }
                     }
                     need(&mut all, what, i, n.vals);
@@ -1250,6 +1302,8 @@ impl<'a, 's> Tracker<'a, 's> {
                 .filter(|(k, _)| from_caller(*k))
                 .filter(|(k, _)| k.is_var() || p.freed.contains(*k) || changed(*k));
             let given = closest(given.map(|(k, r)| (k, (**r).clone())));
+            let when = p.freed.keys().map(|k| (k, p.freed_when(k)));
+            let mut when: BTreeMap<Spot, When> = when.filter(|x| !x.1.is_empty()).collect();
             let wiped = closest(p.wiped);
             // Callers cannot tell apart what they have no name for.
             let own = Sym::At(Spot::var(Root::Temp("#other".into())));
@@ -1279,6 +1333,7 @@ impl<'a, 's> Tracker<'a, 's> {
             // A caller must not hear that something was freed without hearing
             // that its place got a new value.
             let frees = closest(p.freed);
+            when.retain(|k, _| frees.contains_key(k));
             let (vital, other): (Vec<_>, Vec<_>) =
                 other.into_iter().partition(|(k, _)| frees.contains_key(k));
             let mut stores = closest(other);
@@ -1287,6 +1342,7 @@ impl<'a, 's> Tracker<'a, 's> {
             Outcome {
                 given: given.into_iter().collect(),
                 frees,
+                when,
                 stores,
                 wiped: wiped.into_keys().collect(),
                 ret,
@@ -1350,6 +1406,7 @@ impl<'a, 's> Tracker<'a, 's> {
         out.freed.retain(|k, x| from_caller(k) && !x.dead.counted);
         out.spared = Table::default();
         out.counted = Table::default();
+        out.forget_locals();
         out
     }
 
@@ -1596,6 +1653,26 @@ fn same(a: &What, b: &What) -> bool {
 /// Storage that a callee has a name for, and the pointers held there.
 type Known = (Vec<Spot>, Vec<Val>);
 
+/// Whether what a callee does under some conditions can happen in this call.
+fn happens(when: &When, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> bool {
+    when.iter().all(|(q, r)| {
+        let known = translate(*q);
+        known.1.iter().any(|v| !p.range(v).intersect(r).is_empty())
+    })
+}
+
+/// The conditions of a callee that are about what our own caller passed on.
+fn ours(when: &When, translate: &dyn Fn(Spot) -> Rc<Known>) -> When {
+    let passed = |(q, r): &(Spot, Limits)| match translate(*q).1[..] {
+        [Val {
+            sym: Sym::At(s),
+            dead: None,
+        }] if s.is_var() && from_caller(s) => Some((s, *r)),
+        _ => None,
+    };
+    when.iter().filter_map(passed).collect()
+}
+
 /// Whether a callee can end this way, given what the caller knows.
 fn possible(o: &Outcome, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> bool {
     o.given.iter().all(|(q, r)| {
@@ -1604,20 +1681,20 @@ fn possible(o: &Outcome, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> boo
     })
 }
 
+/// What frees something: whether only perhaps, and what must hold for it.
+struct Free<'a> {
+    dead: Dead,
+    partial: bool,
+    when: &'a [(Spot, Limits)],
+}
+
 /// Frees what `vals` point to on all paths. `held` is where the pointer
 /// is kept, unless that place is freed too; `through` is where it was found.
-fn free(
-    paths: Vec<Path>,
-    vals: &[Val],
-    held: &[Spot],
-    through: &[Spot],
-    dead: &Dead,
-    partial: bool,
-) -> Vec<Path> {
+fn free(paths: Vec<Path>, vals: &[Val], held: &[Spot], through: &[Spot], by: &Free) -> Vec<Path> {
     let split = paths.len() < MAX_PATHS;
     let paths = paths.into_iter();
     paths
-        .flat_map(|p| free_on(p, vals, held, through, dead, partial, split))
+        .flat_map(|p| free_on(p, vals, held, through, by, split))
         .collect()
 }
 
@@ -1628,10 +1705,14 @@ fn free_on(
     vals: &[Val],
     held: &[Spot],
     through: &[Spot],
-    dead: &Dead,
-    partial: bool,
+    by: &Free,
     split: bool,
 ) -> Vec<Path> {
+    let Free {
+        dead,
+        partial,
+        when,
+    } = by;
     let targets: Vec<&Val> = vals.iter().filter(|v| !v.is_int()).collect();
     let mut out = vec![];
     match targets[..] {
@@ -1639,15 +1720,15 @@ fn free_on(
         [v] => {
             let mut p = p;
             match v.block() {
-                Some(b) if v.dead.is_none() => p.kill_block(b, *dead, partial, through),
-                None if !partial => held.iter().for_each(|l| p.kill_content(*l, dead)),
+                Some(b) if v.dead.is_none() => p.kill_block(b, *dead, *partial, through, when),
+                None if !*partial => held.iter().for_each(|l| p.kill_content(*l, dead)),
                 _ => {}
             }
             out.push(p);
         }
         _ if !split || related(&targets) || held.len() != 1 => {
             let mut p = p;
-            if !partial {
+            if !*partial {
                 held.iter().for_each(|l| p.kill_content(*l, dead));
             }
             out.push(p);
@@ -1657,7 +1738,7 @@ fn free_on(
                 let mut q = p.clone();
                 q.narrow(held[0], vec![*v]);
                 let one = std::slice::from_ref(v);
-                out.extend(free_on(q, one, held, through, dead, partial, false));
+                out.extend(free_on(q, one, held, through, by, false));
             }
         }
     }
