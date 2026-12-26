@@ -9,7 +9,7 @@ Without --all, only vulnerable releases are compared, and those that take the en
 quick enough for every change. Run it with --all before landing.
 --sample prints N of the new strong findings, drawn with --seed, to be judged by reading.
 """
-import argparse, concurrent.futures, hashlib, json, pathlib, random, subprocess, time, tomllib
+import argparse, concurrent.futures, gzip, hashlib, json, os, pathlib, random, shutil, subprocess, time, tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SETS = {"targets": "results", "heldout": "results-heldout", "heldout2": "results-heldout2", "heldout3": "results-heldout3"}
@@ -25,7 +25,7 @@ def releases():
 
 def run(engine, release, family):
     key = hashlib.sha1(engine.read_bytes()).hexdigest()[:12]
-    out = ROOT / "build/compare" / key / (family or "all") / f"{release.parent.name}-{release.name}.json"
+    out = ROOT / "build/compare" / key / (family or "all") / f"{release.parent.name}-{release.name}.json.gz"
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
         fir = sorted((release / ".fracture/fir").glob("*.fir.json"))
@@ -34,8 +34,18 @@ def run(engine, release, family):
             json.loads(done.stdout)
         except ValueError:
             raise SystemExit(f"{release.name}: engine {engine} failed: {done.stderr[-500:].decode()}")
-        out.write_bytes(done.stdout)
-    return sorted(json.loads(out.read_text())["findings"], key=lambda f: -f["confidence"])
+        part = out.with_suffix(f".{os.getpid()}")
+        part.write_bytes(gzip.compress(done.stdout, 3))
+        part.replace(out)
+    return sorted(json.loads(gzip.decompress(out.read_bytes()))["findings"], key=lambda f: -f["confidence"])
+
+
+def prune():
+    """Forget binaries nobody compared for three hours, except those kept in bench/work/engines."""
+    kept = {hashlib.sha1(e.read_bytes()).hexdigest()[:12] for e in (ROOT / "bench/work/engines").glob("*")}
+    for cache in (ROOT / "build/compare").glob("*"):
+        if cache.name not in kept and time.time() - max(f.stat().st_mtime for f in [cache, *cache.rglob("*")]) > 3 * 3600:
+            shutil.rmtree(cache)
 
 
 def places(findings, target):
@@ -60,6 +70,7 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("-j", type=int, default=2)
     a = p.parse_args()
+    prune()
     targets = [t for name in SETS if (ROOT / f"bench/{name}.toml").exists() for t in tomllib.loads((ROOT / f"bench/{name}.toml").read_text())["target"]]
     archive = lambda pin: pin["url"].split("/")[-1].split(".tar")[0]
     fixed = {archive(t["fixed"]) for t in targets} - {archive(t["vulnerable"]) for t in targets}
