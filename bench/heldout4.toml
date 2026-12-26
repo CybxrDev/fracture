@@ -1,0 +1,384 @@
+# Scoring data for bench/run --set heldout4 only. The engine must never read this file.
+# Fields as in targets.toml.
+
+[[target]]
+id = "vsftpd-listener-malloc"
+cve = "CVE-2004-2259"
+family = "signal-context"
+fit = "good"
+
+[target.vulnerable]
+version = "1.2.1"
+url = "https://security.appspot.com/downloads/vsftpd-1.2.1.tar.gz"
+sha256 = "bceacd5c5aea118f59b1aba2d138e5c98905991c01d0a52012ccecbcf1db055b"
+
+[target.fixed]
+version = "1.2.2"
+url = "https://security.appspot.com/downloads/vsftpd-1.2.2.tar.gz"
+sha256 = "d82f28e004ba88a738dc8fcfe18cf1215a8b5ace15cfd11a75a4d1f0f199a9e6"
+
+[target.build]
+build = '''make -k -j2 LIBS= CFLAGS="-O2 -Wall -idirafter dummyinc -DWTMPX_FILE='\"/var/log/wtmpx\"'"'''
+
+[target.expected]
+# Counts if it says that the SIGCHLD handler of the listener frees memory, or interrupts code that is allocating.
+# The handler still frees memory in the fixed release: there the interrupted code no longer allocates. A finding on the handler alone may remain.
+holder = [
+  { function = "handle_sigchld", file = "standalone.c", line = 218 },
+]
+provider = [
+  { function = "hash_free_entry", file = "hash.c", line = 93 },
+  { function = "vsf_sysutil_free", file = "sysutil.c", line = 484 },
+  { function = "vsf_sysutil_accept_timeout", file = "sysutil.c", line = 1589 },
+  { function = "vsf_sysutil_sockaddr_alloc", file = "sysutil.c", line = 1784 },
+]
+
+[[target]]
+id = "fetchmail-report-args"
+cve = "CVE-2021-36386"
+family = "object-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "6.4.19"
+url = "https://src.fedoraproject.org/lookaside/pkgs/rpms/fetchmail/fetchmail-6.4.19.tar.xz/sha512/b10f0ac5b3b22f8b1d86367990fc96ea5c49dc21c873890c732c254c34503bd6ab9348c5ef88b99ba0f83f065fa9f9aead55de9721b0f296efa14eac0311daaf/fetchmail-6.4.19.tar.xz"
+sha256 = "cd8d11a3d103e50caa2ec64bcda6307eb3d0783a4d4dfd88e668b81aaf9d6b5f"
+
+[target.fixed]
+version = "6.4.20"
+url = "https://src.fedoraproject.org/lookaside/pkgs/rpms/fetchmail/fetchmail-6.4.20.tar.xz/sha512/5b170f51a74b6596020282f5cbb34bf0a9ea8c5b089fd8c6c72df6c7742e16bcd5931d62181d56265779f9c3431c4ddf795a03deee09c5552a3aa0601282bd17/fetchmail-6.4.20.tar.xz"
+sha256 = "c82141ae2e8f0039ceb0c5c2eda43c5e93ad0bf7f9c6bb628092b3be74386176"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-nls --with-ssl=/opt/homebrew/opt/openssl@3'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that the argument list is passed to vsnprintf again after an earlier call has used it up.
+# The loop is in one function; its callers start the list once and are listed for that.
+holder = [
+  { function = "report_vbuild", file = "report.c", line = 207 },
+]
+provider = [
+  { function = "report_vbuild", file = "report.c", line = 207 },
+  { function = "report_build", file = "report.c", line = 239 },
+  { function = "report_complete", file = "report.c", line = 304 },
+  { function = "vsnprintf", file = "libc", line = 0 },
+]
+
+[[target]]
+id = "atftp-thread-list"
+cve = "CVE-2019-11366"
+family = "shared-state"
+fit = "good"
+
+[target.vulnerable]
+version = "0.7.1"
+url = "https://downloads.sourceforge.net/project/atftp/atftp-0.7.1.tar.gz"
+sha256 = "ae4c6f09cadb8d2150c3ce32d88f19036a54e8211f22d723e97864bb5e18f92d"
+
+[target.fixed]
+version = "0.7.2"
+url = "https://downloads.sourceforge.net/project/atftp/atftp-0.7.2.tar.gz"
+sha256 = "1ad080674e9f974217b3a703e7356c6c8446dc5e7b2014d0d06e1bfaa11b5041"
+
+[target.build]
+configure = '''touch features.h && CPPFLAGS="-Wno-incompatible-pointer-types -D__THROW= -D__attribute_pure__= -DIPV6_ADD_MEMBERSHIP=IPV6_JOIN_GROUP -DIPV6_DROP_MEMBERSHIP=IPV6_LEAVE_GROUP" ./configure --prefix="$PWD/.sandbox/prefix" --disable-libpcre --disable-libreadline --disable-libwrap'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that the head of the thread list is read without thread_list_mutex, which its writers hold.
+# Similar reads of a thread's client list are also fixed in the same release; findings on those alone do not count.
+holder = [
+  { function = "tftpd_list_add", file = "tftpd_list.c", line = 50 },
+  { function = "tftpd_list_remove", file = "tftpd_list.c", line = 82 },
+  { function = "tftpd_list_find_multicast_server_and_add", file = "tftpd_list.c", line = 136 },
+  { function = "tftpd_list_kill_threads", file = "tftpd_list.c", line = 335 },
+]
+provider = [
+  { function = "tftpd_list_add", file = "tftpd_list.c", line = 50 },
+  { function = "tftpd_list_remove", file = "tftpd_list.c", line = 82 },
+]
+
+[[target]]
+id = "ntfs3g-kern-mount"
+cve = "CVE-2022-30783"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "2021.8.22"
+url = "https://download.tuxera.com/opensource/ntfs-3g_ntfsprogs-2021.8.22.tgz"
+sha256 = "55b883aa05d94b2ec746ef3966cb41e66bed6db99f22ddd41d1b8b94bb202efb"
+
+[target.fixed]
+version = "2022.5.17"
+url = "https://download.tuxera.com/opensource/ntfs-3g_ntfsprogs-2022.5.17.tgz"
+sha256 = "0489fbb6972581e1b417ab578d543f6ae522e7fa648c3c9b49c789510fd5eb93"
+
+[target.build]
+configure = '''CPPFLAGS="-DMS_RDONLY=1 -DMS_NOSUID=2 -DMS_NODEV=4 -DMS_NOEXEC=8 -DMS_SYNCHRONOUS=16 -DMS_NOATIME=1024 -Dst_atim=st_atimespec -Dst_ctim=st_ctimespec -Dst_mtim=st_mtimespec" ./configure --prefix="$PWD/.sandbox/prefix" --with-fuse=internal --disable-ldconfig --disable-shared --enable-static'''
+build = '''make -k -j2'''
+drop = ["src/ntfs-3g.c", "libfuse-lite/mount_util.c", "libfuse-lite/fusermount.c"]
+
+[target.expected]
+# Counts if it says that the caller takes every result but -1 for a file descriptor, although 0 is returned when nothing was mounted.
+# The caller's test stays the same in the fixed release: only the callee changed.
+holder = [
+  { function = "fuse_mount", file = "libfuse-lite/helper.c", line = 13 },
+]
+provider = [
+  { function = "fuse_kern_mount", file = "libfuse-lite/mount.c", line = 610 },
+]
+
+[[target]]
+id = "mosquitto-remap-topic"
+cve = "CVE-2024-3935"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "2.0.18"
+url = "https://mosquitto.org/files/source/mosquitto-2.0.18.tar.gz"
+sha256 = "d665fe7d0032881b1371a47f34169ee4edab67903b2cd2b4c083822823f4448a"
+
+[target.fixed]
+version = "2.0.19"
+url = "https://mosquitto.org/files/source/mosquitto-2.0.19.tar.gz"
+sha256 = "33af3637f119a61c509c01d2f8f6cc3d8be76f49e850132f2860af142abf82a9"
+
+[target.build]
+configure = '''rm -rf test build && cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX="$PWD/.sandbox/prefix" -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 -DCMAKE_C_FLAGS=-I/opt/homebrew/opt/openssl@3/include -DWITH_LIB_CPP=OFF -DDOCUMENTATION=OFF -DWITH_PLUGINS=OFF -DWITH_CLIENTS=OFF -DWITH_APPS=OFF'''
+
+[target.expected]
+# Counts if it says that the topic is freed again, or used, after bridge__remap_topic_in has freed it and failed.
+holder = [
+  { function = "handle__publish", file = "src/handle_publish.c", line = 37 },
+  { function = "db__msg_store_free", file = "src/database.c", line = 262 },
+]
+provider = [
+  { function = "bridge__remap_topic_in", file = "src/bridge_topic.c", line = 188 },
+]
+
+[[target]]
+id = "libpcap-findalldevs"
+cve = "CVE-2024-8006"
+family = "nullness"
+fit = "good"
+
+[target.vulnerable]
+version = "1.10.4"
+url = "https://www.tcpdump.org/release/libpcap-1.10.4.tar.gz"
+sha256 = "ed19a0383fad72e3ad435fd239d7cd80d64916b87269550159d20e47160ebe5f"
+
+[target.fixed]
+version = "1.10.5"
+url = "https://www.tcpdump.org/release/libpcap-1.10.5.tar.gz"
+sha256 = "37ced90a19a302a7f32e458224a00c365c117905c2cd35ac544b6880a81488f0"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --enable-remote --disable-shared --disable-universal'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that the result of opendir may be NULL and is passed on to readdir.
+holder = [
+  { function = "pcap_findalldevs_ex", file = "pcap-new.c", line = 75 },
+]
+provider = [
+  { function = "opendir", file = "libc", line = 0 },
+]
+
+[[target]]
+id = "duc-buffer-get"
+cve = "CVE-2025-13654"
+family = "trust-boundary"
+fit = "partial"
+
+[target.vulnerable]
+version = "1.4.5"
+url = "https://github.com/zevv/duc/releases/download/1.4.5/duc-1.4.5.tar.gz"
+sha256 = "c69512ca85b443e42ffbb4026eedd5492307af612047afb9c469df923b468bfd"
+
+[target.fixed]
+version = "1.4.6"
+url = "https://github.com/zevv/duc/releases/download/1.4.6/duc-1.4.6.tar.gz"
+sha256 = "e91592e367f3f8be671899660756b25e2c37f316c42ebd2a36dd684be3e2f25a"
+
+[target.build]
+configure = '''SQLITE3_CFLAGS=" " SQLITE3_LIBS=-lsqlite3 ./configure --prefix="$PWD/.sandbox/prefix" --with-db-backend=sqlite3 --disable-cairo --disable-x11 --disable-opengl --disable-ui'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that a length read from the database is used to copy without a valid limit.
+# The check is there but wraps when the length exceeds the size of the buffer. The two callers pass lengths read from the database.
+holder = [
+  { function = "buffer_get", file = "src/libduc/buffer.c", line = 64 },
+]
+provider = [
+  { function = "buffer_get", file = "src/libduc/buffer.c", line = 64 },
+  { function = "buffer_get_string", file = "src/libduc/buffer.c", line = 114 },
+  { function = "buffer_get_varint", file = "src/libduc/buffer.c", line = 85 },
+]
+
+[[target]]
+id = "stunnel-sigchld"
+cve = "CVE-2002-1563"
+family = "signal-context"
+fit = "good"
+
+[target.vulnerable]
+version = "4.03"
+url = "https://ftp.nluug.nl/pub/networking/stunnel/archive/4.x/stunnel-4.03.tar.gz"
+sha256 = "61e51010a9f5607ef22ee081ec9779a36b84263324c21ccfbf0333aafc617056"
+
+[target.fixed]
+version = "4.04"
+url = "https://ftp.nluug.nl/pub/networking/stunnel/archive/4.x/stunnel-4.04.tar.gz"
+sha256 = "b7e937734dfc93527e05a6daf2a54da538c3d6ab050a2ade35b56ab16cec7791"
+
+[target.build]
+configure = '''echo "struct ssl_ctx_st { struct ssl_session_st *session_cache_head; }; struct x509_object_st { int type; void *data; }; struct x509_store_ctx_st { struct x509_st *current_cert; int error, error_depth; };" > compat.h && CFLAGS="-include $PWD/compat.h -g -O2 -std=gnu89 -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-pointer-types" ac_cv_header_pthread_h=no ./configure --prefix="$PWD/.sandbox/prefix" --with-ssl=/opt/homebrew/opt/openssl@3'''
+build = '''make -k -j2 -C src'''
+
+[target.expected]
+# Counts if it says that the SIGCHLD handler changes the client counter under the main loop, or logs through functions that are not async-signal-safe.
+# The fix moved both out of the handler. Handlers for other signals still log in the fixed release; they have other names and do not count.
+holder = [
+  { function = "sigchld_handler", file = "src/stunnel.c", line = 594 },
+]
+provider = [
+  { function = "log", file = "src/log.c", line = 106 },
+  { function = "accept_connection", file = "src/stunnel.c", line = 224 },
+  { function = "daemon_loop", file = "src/stunnel.c", line = 129 },
+]
+
+[[target]]
+id = "libexif-mnote-entries"
+cve = "CVE-2020-13113"
+family = "object-state"
+fit = "partial"
+
+[target.vulnerable]
+version = "0.6.21"
+url = "https://downloads.sourceforge.net/project/libexif/libexif/0.6.21/libexif-0.6.21.tar.bz2"
+sha256 = "16cdaeb62eb3e6dfab2435f7d7bccd2f37438d21c5218ec4e58efa9157d4d41a"
+
+[target.fixed]
+version = "0.6.22"
+url = "https://github.com/libexif/libexif/releases/download/libexif-0_6_22-release/libexif-0.6.22.tar.xz"
+sha256 = "5048f1c8fc509cc636c2f97f4b40c293338b6041a5652082d5ee2cf54b530c56"
+
+[target.build]
+configure = '''./configure --prefix="$PWD/.sandbox/prefix" --disable-dependency-tracking --disable-shared --disable-nls --disable-docs'''
+build = '''make -k -j2 -C libexif MKDIR_P='mkdir -p''''
+
+[target.expected]
+# Counts if it says that the data pointer of an entry may be used without having been set when the entry was loaded.
+# The default allocator zeroes memory; one supplied by the caller need not.
+holder = [
+  { function = "exif_mnote_data_fuji_clear", file = "libexif/fuji/exif-mnote-data-fuji.c", line = 36 },
+  { function = "exif_mnote_data_fuji_save", file = "libexif/fuji/exif-mnote-data-fuji.c", line = 79 },
+  { function = "exif_mnote_data_fuji_set_byte_order", file = "libexif/fuji/exif-mnote-data-fuji.c", line = 294 },
+  { function = "exif_mnote_data_olympus_clear", file = "libexif/olympus/exif-mnote-data-olympus.c", line = 46 },
+  { function = "exif_mnote_data_olympus_save", file = "libexif/olympus/exif-mnote-data-olympus.c", line = 99 },
+  { function = "exif_mnote_data_olympus_set_byte_order", file = "libexif/olympus/exif-mnote-data-olympus.c", line = 552 },
+  { function = "exif_mnote_data_pentax_clear", file = "libexif/pentax/exif-mnote-data-pentax.c", line = 32 },
+  { function = "exif_mnote_data_pentax_save", file = "libexif/pentax/exif-mnote-data-pentax.c", line = 77 },
+  { function = "exif_mnote_data_pentax_set_byte_order", file = "libexif/pentax/exif-mnote-data-pentax.c", line = 383 },
+]
+provider = [
+  { function = "exif_mnote_data_fuji_load", file = "libexif/fuji/exif-mnote-data-fuji.c", line = 152 },
+  { function = "exif_mnote_data_olympus_load", file = "libexif/olympus/exif-mnote-data-olympus.c", line = 237 },
+  { function = "exif_mnote_data_pentax_load", file = "libexif/pentax/exif-mnote-data-pentax.c", line = 214 },
+]
+
+[[target]]
+id = "openconnect-cert-host"
+cve = "CVE-2020-12105"
+family = "return-domain"
+fit = "good"
+
+[target.vulnerable]
+version = "8.08"
+url = "https://www.infradead.org/openconnect/download/openconnect-8.08.tar.gz"
+sha256 = "b74b30ebabbd4801056e46c0373e71f3d41c75b805fcc7ee8fc586fe559379e8"
+
+[target.fixed]
+version = "8.09"
+url = "https://www.infradead.org/openconnect/download/openconnect-8.09.tar.gz"
+sha256 = "f39802be4c3a099b211ee4cc3318b3a9a195075deab0b4c1c5880c69340ce9a6"
+
+[target.build]
+configure = '''CFLAGS="-g -O2 -Wno-implicit-function-declaration" LIBXML2_CFLAGS=-I$(xcrun --show-sdk-path)/usr/include/libxml2 LIBXML2_LIBS=-lxml2 ./configure --prefix="$PWD/.sandbox/prefix" --disable-shared --disable-nls --without-gnutls --with-openssl=yes --with-vpnc-script=/bin/true --without-libproxy --without-stoken --without-libpcsclite'''
+build = '''make -k -j2'''
+
+[target.expected]
+# Counts if it says that a negative result, an error, is taken for a match of the host name or address.
+holder = [
+  { function = "match_cert_hostname", file = "openssl.c", line = 1381 },
+]
+provider = [
+  { function = "X509_check_host", file = "libcrypto", line = 0 },
+  { function = "X509_check_ip", file = "libcrypto", line = 0 },
+]
+
+[[target]]
+id = "mruby-hash-regs"
+cve = "CVE-2022-1934"
+family = "lifetime"
+fit = "good"
+
+[target.vulnerable]
+version = "3.1.0"
+url = "https://github.com/mruby/mruby/archive/3.1.0/mruby-3.1.0.tar.gz"
+sha256 = "64ce0a967028a1a913d3dfc8d3f33b295332ab73be6f68e96d0f675f18c79ca8"
+
+[target.fixed]
+version = "3.2.0"
+url = "https://github.com/mruby/mruby/archive/3.2.0/mruby-3.2.0.tar.gz"
+sha256 = "3c198e4a31d31fe8524013066fac84a67fe6cd6067d92c25a1c79089744cb608"
+
+[target.build]
+build = '''for f in src/*.c mrbgems/*/src/*.c mrbgems/mruby-compiler/core/codegen.c mrbgems/mruby-compiler/core/y.tab.c; do cc -std=gnu99 -g -O2 -DMRB_NO_PRESYM -Iinclude -Isrc -Imrbgems/mruby-io/include -Imrbgems/mruby-time/include -Imrbgems/mruby-compiler/core -c "$f" -o "$f.o"; done'''
+
+[target.expected]
+# Counts if it says that the pointer into the VM stack is used after a call from the loop may have moved or freed the stack.
+# mrb_hash_set can run Ruby code, which extends the stack.
+holder = [
+  { function = "hash_new_from_values", file = "src/vm.c", line = 1155 },
+]
+provider = [
+  { function = "stack_extend_alloc", file = "src/vm.c", line = 156 },
+  { function = "mrb_stack_extend", file = "src/vm.c", line = 197 },
+  { function = "mrb_hash_set", file = "src/hash.c", line = 1240 },
+]
+
+[[target]]
+id = "libvncserver-anon-tls"
+cve = "CVE-2020-14396"
+family = "nullness"
+fit = "good"
+
+[target.vulnerable]
+version = "0.9.12"
+url = "https://github.com/LibVNC/libvncserver/archive/refs/tags/LibVNCServer-0.9.12.tar.gz"
+sha256 = "33cbbb4e15bb390f723c311b323cef4a43bcf781984f92d92adda3243a116136"
+
+[target.fixed]
+version = "0.9.13"
+url = "https://github.com/LibVNC/libvncserver/archive/refs/tags/LibVNCServer-0.9.13.tar.gz"
+sha256 = "0ae5bb9175dc0a602fe85c1cf591ac47ee5247b87f2bf164c16b05f87cbfa81a"
+
+[target.build]
+configure = '''cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX="$PWD/.sandbox/prefix" -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 -DWITH_GNUTLS=OFF -DWITH_GCRYPT=OFF -DWITH_SDL=OFF -DWITH_GTK=OFF -DWITH_FFMPEG=OFF -DWITH_PNG=OFF -DWITH_JPEG=OFF -DIOS=ON'''
+
+[target.expected]
+# Counts if it says that the credential is dereferenced although anonymous TLS passes NULL.
+holder = [
+  { function = "open_ssl_connection", file = "libvncclient/tls_openssl.c", line = 268 },
+]
+provider = [
+  { function = "InitializeTLSSession", file = "libvncclient/tls_openssl.c", line = 389 },
+  { function = "HandleAnonTLSAuth", file = "libvncclient/tls_openssl.c", line = 512 },
+]
