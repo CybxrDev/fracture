@@ -118,10 +118,10 @@ pub fn exposed(program: &Program, f: FnIdx) -> HashSet<Root> {
     let mut out = HashSet::new();
     let whole = |v: &&Var| v.is_static || matches!(v.ty.kind, TyKind::Array | TyKind::Record);
     for v in func.locals.iter().filter(whole) {
-        out.insert(Root::Local(v.name.as_str().into()));
+        out.insert(Root::Local(v.name));
     }
     for v in func.params.iter().filter(whole) {
-        out.insert(Root::Param(v.name.as_str().into()));
+        out.insert(Root::Param(v.name));
     }
     for b in &func.blocks {
         let stmts = b.stmts.iter().flat_map(expr::stmt_exprs);
@@ -398,7 +398,7 @@ impl Taint<'_> {
         };
         let value = Expr::Var {
             scope: Scope::Temp,
-            name: name.to_string(),
+            name: name.into(),
         };
         st.aliases.assign(&p, &value);
     }

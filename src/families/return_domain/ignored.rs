@@ -513,7 +513,7 @@ impl<'a> Matcher<'a, '_> {
             Root::Global(n) => program.global(n).map(|g| &g.ty),
             Root::Param(n) => {
                 let params = &program.func(g).params;
-                params.iter().find(|p| *p.name == **n).map(|p| &p.ty)
+                params.iter().find(|p| p.name == *n).map(|p| &p.ty)
             }
             _ => None,
         };
@@ -522,7 +522,7 @@ impl<'a> Matcher<'a, '_> {
                 Proj::Deref | Proj::Index(_) => ty.and_then(|t| t.elem.as_deref()),
                 Proj::Field { record, name } => program
                     .record(record)
-                    .and_then(|r| r.fields.iter().find(|f| *f.name == **name))
+                    .and_then(|r| r.fields.iter().find(|f| f.name == *name))
                     .map(|f| &f.ty),
             };
         }

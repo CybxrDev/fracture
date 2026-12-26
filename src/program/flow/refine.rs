@@ -221,6 +221,7 @@ impl<A: Analysis> Refiner<'_, A> {
         if !through_block(self.program, self.f, b, self.analysis, &mut state, ignore) {
             return vec![];
         }
+        self.analysis.leave(&mut state);
         let mut out = vec![];
         for edge in edges(self.program, self.f, b) {
             let mut state = state.clone();

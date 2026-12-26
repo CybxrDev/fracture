@@ -3,12 +3,12 @@
 use super::basics::{asserts, certain, leads_to};
 use super::locks::*;
 use super::track::*;
+use crate::ir::Name;
 use crate::program::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Uses under the lock needed before a rule is inferred, and by how many
 /// functions.
@@ -27,10 +27,10 @@ const MAX_CALLERS: usize = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Shape {
     /// Reached from the object itself: inside it, or through a pointer in it.
-    Own(Vec<Proj>, Arc<str>),
+    Own(Vec<Proj>, Name),
     Global(Place),
     /// This field of some object that could not be related.
-    Named(Arc<str>),
+    Named(Name),
 }
 
 impl fmt::Display for Shape {
@@ -110,7 +110,7 @@ pub struct Rule<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Lock {
     At(Place),
-    Named(Arc<str>),
+    Named(Name),
 }
 
 /// What callers are asked.
@@ -153,7 +153,7 @@ pub struct Rules<'a> {
     offered: HashMap<FnIdx, BTreeSet<LockName>>,
     /// Names of locks that some function both takes and releases. Others are
     /// signals, such as a semaphore that counts items.
-    paired: HashSet<Arc<str>>,
+    paired: HashSet<Name>,
     answers: RefCell<HashMap<(FnIdx, Need), Rc<Answer>>>,
     /// How many callers up the current question is.
     depth: Cell<usize>,
@@ -163,7 +163,7 @@ pub struct Rules<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum LockName {
     At(Place),
-    Named(Arc<str>),
+    Named(Name),
 }
 
 impl<'a> Rules<'a> {
@@ -245,7 +245,7 @@ impl<'a> Rules<'a> {
                             continue;
                         };
                         if rest.len() < MAX_PATH {
-                            let root = Root::Param(p.name.as_str().into());
+                            let root = Root::Param(p.name);
                             let mut q = Place::var(root).then(Proj::Deref);
                             q.path.extend_from_slice(rest);
                             out.push((*g, LockName::At(q)));
@@ -264,7 +264,7 @@ impl<'a> Rules<'a> {
                     match l {
                         LockName::At(l) if !gone(l) => pass(l, &mut out),
                         LockName::At(_) => {}
-                        LockName::Named(n) => out.push((*g, LockName::Named(n.clone()))),
+                        LockName::Named(n) => out.push((*g, LockName::Named(*n))),
                     }
                 }
             }
@@ -370,7 +370,7 @@ impl<'a> Rules<'a> {
             let name = self.names.lock(l);
             let down = l.strip_prefix(&object).filter(|d| !d.is_empty());
             if let (Some(down), Some(n)) = (down, &name) {
-                out.insert(Shape::Own(down.to_vec(), n.clone()));
+                out.insert(Shape::Own(down.to_vec(), *n));
             }
             if l.is_global() {
                 out.insert(Shape::Global(l.clone()));
@@ -384,7 +384,7 @@ impl<'a> Rules<'a> {
         for l in self.offered.get(&a.at.func).into_iter().flatten() {
             match l {
                 LockName::At(l) => add(l),
-                LockName::Named(n) => named.push(Shape::Named(n.clone())),
+                LockName::Named(n) => named.push(Shape::Named(*n)),
             }
         }
         out.extend(named);
@@ -558,7 +558,7 @@ impl<'a> Rules<'a> {
                 Lock::At(p)
             }
             Shape::Global(p) => Lock::At(p.clone()),
-            Shape::Named(n) => Lock::Named(n.clone()),
+            Shape::Named(n) => Lock::Named(*n),
         };
         if self.sets_up(a.at, a.published, &need) || self.is_doomed(a.at, &object) {
             return None;
@@ -650,7 +650,7 @@ impl<'a> Rules<'a> {
         let [Proj::Deref] = object.path[..] else {
             return false;
         };
-        let pointer = Place::var(object.root.clone());
+        let pointer = Place::var(object.root);
         let frees = self.facts(at.func).frees.iter();
         let points: Vec<Point> = frees
             .filter(|(_, p)| *p == pointer)
@@ -690,6 +690,9 @@ impl<'a> Rules<'a> {
             Lock::At(p) => {
                 if let Some(h) = locks.get(p) {
                     return judged(h);
+                }
+                if !locks.iter().any(|(_, h)| h.may_be_held()) {
+                    return Local::Untouched;
                 }
                 let name = self.names.lock(p);
                 let mut same = locks

@@ -3,10 +3,10 @@
 
 use super::memory::{Sym, Val};
 use super::spot::Spot;
-use crate::program::Ranges;
+use crate::program::{Fast, Ranges};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
 /// The values one place may hold. Cheap to copy and compare. Lists live until
@@ -22,10 +22,9 @@ struct List {
     blocks: Box<[Spot]>,
     /// The results of statements they start from, without duplicates.
     results: Box<[Spot]>,
+    /// Those statements, by block and number.
+    makers: Box<[(u32, u32)]>,
 }
-
-/// Hashing with [`Mix`].
-pub type Fast = BuildHasherDefault<Mix>;
 
 impl Hash for List {
     fn hash<H: Hasher>(&self, h: &mut H) {
@@ -36,43 +35,6 @@ impl Hash for List {
 impl std::borrow::Borrow<[Val]> for &'static List {
     fn borrow(&self) -> &[Val] {
         &self.vals
-    }
-}
-
-/// Fast, and good enough for small keys that nobody chooses on purpose.
-#[derive(Default)]
-pub struct Mix(u64);
-
-impl Hasher for Mix {
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.write_u64(u64::from(*b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(n.into());
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-
-    fn write_isize(&mut self, n: isize) {
-        self.write_u64(n as u64);
-    }
-
-    fn write_i64(&mut self, n: i64) {
-        self.write_u64(n as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        // The table uses the top bits and the bottom ones.
-        self.0 ^ self.0 >> 32
     }
 }
 
@@ -102,6 +64,7 @@ impl From<&[Val]> for Vals {
                 }
             }
             let new: &'static List = Box::leak(Box::new(List {
+                makers: results.iter().filter_map(|r| r.made_by()).collect(),
                 results: results.into(),
                 blocks: blocks.into(),
                 vals: vals.into(),
@@ -139,6 +102,12 @@ impl Vals {
     /// The results of statements they are or lead on from.
     pub fn results(self) -> &'static [Spot] {
         &self.0.results
+    }
+
+    /// The statements whose results they are or lead on from, by block and
+    /// number.
+    pub fn makers(self) -> &'static [(u32, u32)] {
+        &self.0.makers
     }
 
     /// Changes the values for which `change` returns another one.
@@ -182,6 +151,12 @@ impl From<Ranges> for Limits {
             all.insert(new);
             Limits(new)
         })
+    }
+}
+
+impl Limits {
+    pub fn ranges(self) -> &'static Ranges {
+        self.0
     }
 }
 

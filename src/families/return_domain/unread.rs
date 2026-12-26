@@ -21,7 +21,7 @@ use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Record and field.
-type Slot = (String, String);
+type Slot = (Name, Name);
 
 /// Words for a status in the name of a parameter.
 const WORDS: &[&str] = &[
@@ -43,7 +43,9 @@ fn stored(program: &Program) -> BTreeMap<Slot, BTreeSet<FnIdx>> {
     let mut out: BTreeMap<Slot, BTreeSet<FnIdx>> = BTreeMap::new();
     for i in program.globals().flat_map(|g| &g.init_funcs) {
         if let (Some(r), Some(f), Some(g)) = (&i.record, &i.field, program.find(&i.func)) {
-            out.entry((r.clone(), f.clone())).or_default().insert(g);
+            out.entry((r.as_str().into(), f.as_str().into()))
+                .or_default()
+                .insert(g);
         }
     }
     for (f, _) in program.functions() {
@@ -52,7 +54,7 @@ fn stored(program: &Program) -> BTreeMap<Slot, BTreeSet<FnIdx>> {
                 continue;
             };
             if let (Expr::Field { record, name, .. }, Expr::Func { id }) = (dst, strip_casts(src)) {
-                let slot = out.entry((record.clone(), name.clone())).or_default();
+                let slot = out.entry((*record, *name)).or_default();
                 slot.extend(program.resolve(f, id).iter().filter_map(FnRef::def));
             }
         }
@@ -90,7 +92,7 @@ fn tells(program: &Program, at: Point, arg: &Expr) -> bool {
     // `errno = 0; f(&errno);` where `errno` is `*where()`.
     let source = |p: &Place| {
         let stmts = &program.block(at).stmts;
-        let var = Place::var(p.root.clone());
+        let var = Place::var(p.root);
         stmts.iter().find_map(|s| match &s.kind {
             StmtKind::Call {
                 dst: Some(d),
@@ -136,7 +138,7 @@ impl Matcher<'_, '_> {
                     e = strip_casts(inner);
                 }
                 if let Expr::Field { record, name, .. } = e {
-                    let slot = (record.clone(), name.clone());
+                    let slot = (*record, *name);
                     calls.entry(slot).or_default().push(s.at);
                 }
             }
@@ -191,7 +193,7 @@ impl Matcher<'_, '_> {
         let subject = Subject::Param {
             func: holder.into(),
             index: i as u32,
-            name: param.clone(),
+            name: param.to_string(),
         };
         let mut a = Assumption::new(
             Family::ReturnDomain,

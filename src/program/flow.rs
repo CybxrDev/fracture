@@ -13,7 +13,6 @@ use super::ranges::Ranges;
 use super::{as_call, FnIdx, FnRef, Point, Program};
 use crate::ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 
 /// A dataflow state.
 ///
@@ -50,6 +49,10 @@ pub trait Analysis {
     /// Effect of one statement. For calls, `Program::calls().site(at)` gives
     /// the targets.
     fn stmt(&self, at: Point, stmt: &Stmt, state: &mut Self::State);
+
+    /// Called once at the end of a block, before [`edge`](Self::edge) is for
+    /// each way out: the place to drop what no longer matters.
+    fn leave(&self, _state: &mut Self::State) {}
 
     /// Effect of leaving a block along one edge. Return `false` if the edge
     /// cannot be taken in this state.
@@ -485,6 +488,7 @@ impl<S: Domain> Flow<S> {
             if !through_block(program, f, b, analysis, &mut out, &mut |_, _, _| {}) {
                 continue;
             }
+            analysis.leave(&mut out);
             for edge in edges(program, f, b) {
                 let mut state = out.clone();
                 if !analysis.edge(&edge, &mut state) {
@@ -645,7 +649,7 @@ impl Liveness {
                         let Expr::Var { scope, name } = x else {
                             return;
                         };
-                        let root: fn(Arc<str>) -> Root = match scope {
+                        let root: fn(Name) -> Root = match scope {
                             Scope::Temp => Root::Temp,
                             Scope::Local if !shared.contains(name.as_str()) => Root::Local,
                             _ => return,

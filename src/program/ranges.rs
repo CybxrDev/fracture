@@ -51,20 +51,30 @@ impl Ranges {
 
     /// True when every value of `self` is in `other`.
     pub fn is_subset(&self, other: &Ranges) -> bool {
-        self.intersect(other) == *self
+        let inside = |&(lo, hi): &(i64, i64)| other.0.iter().any(|&(a, b)| a <= lo && hi <= b);
+        self.0.iter().all(inside)
+    }
+
+    /// Whether they have a value in common.
+    pub fn meets(&self, other: &Ranges) -> bool {
+        let meets = |&(lo, hi): &(i64, i64)| other.0.iter().any(|&(a, b)| a <= hi && lo <= b);
+        self.0.iter().any(meets)
     }
 
     pub fn union(&self, other: &Ranges) -> Ranges {
+        if self == other {
+            return self.clone();
+        }
         Ranges::new(self.0.iter().chain(&other.0).copied())
     }
 
     pub fn intersect(&self, other: &Ranges) -> Ranges {
-        Ranges::new(self.0.iter().flat_map(|&(al, ah)| {
-            other
-                .0
-                .iter()
-                .map(move |&(bl, bh)| (al.max(bl), ah.min(bh)))
-        }))
+        let parts = self.0.iter().flat_map(|&(al, ah)| {
+            let with = other.0.iter();
+            with.map(move |&(bl, bh)| (al.max(bl), ah.min(bh)))
+        });
+        // Sorted and apart, as the ranges of both sides are.
+        Ranges(parts.filter(|(lo, hi)| lo <= hi).collect())
     }
 
     pub fn complement(&self) -> Ranges {
@@ -109,6 +119,7 @@ mod tests {
             a.minus(&Ranges::single(0)).as_slice(),
             [(-1, -1), (1, 2), (5, 9)]
         );
+        assert!(a.meets(&Ranges::new([(3, 5)])) && !a.meets(&Ranges::new([(3, 4)])));
         assert!(Ranges::single(-1).is_subset(&a) && !Ranges::single(3).is_subset(&a));
     }
 }

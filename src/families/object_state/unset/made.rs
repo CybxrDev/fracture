@@ -14,7 +14,6 @@ use crate::program::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Fields of a record, one bit each. Fields after the 128th count as set.
 pub type Mask = u128;
@@ -49,8 +48,8 @@ impl Shape {
             links: 0,
         };
         for (f, i) in record.fields.iter().zip(0..) {
-            out.fields.push(f.name.clone());
-            out.ids.push(names.field(&record.name, &f.name));
+            out.fields.push(f.name.to_string());
+            out.ids.push(names.field(&*record.name, f.name));
             if i >= 128 {
                 continue;
             }
@@ -235,11 +234,7 @@ impl Path {
         }
         let through = |x: &Proj| matches!(x, Proj::Deref | Proj::Index(_));
         for k in (0..p.path.len()).rev().filter(|k| through(&p.path[*k])) {
-            let holder = Place {
-                root: p.root.clone(),
-                path: p.path[..k].to_vec(),
-            };
-            if let Some(h) = self.holds.get(&holder) {
+            if let Some(h) = self.holds.get_at(p.root, &p.path[..k]) {
                 return Some((h, &p.path[k + 1..]));
             }
         }
@@ -328,7 +323,7 @@ pub struct World<'a> {
 }
 
 /// The first field after the pointer, if the place is in the object itself.
-pub fn top_field<'p>(program: &Program, rest: &'p [Proj]) -> Option<(&'p Arc<str>, &'p Arc<str>)> {
+pub fn top_field<'p>(program: &Program, rest: &'p [Proj]) -> Option<(&'p Name, &'p Name)> {
     let Some(Proj::Field { record, name }) = rest.first() else {
         return None;
     };
@@ -570,7 +565,7 @@ impl<'a> World<'a> {
         }
         let params = func.params.iter();
         let fills = params.map(|p| {
-            let root = Root::Param(p.name.as_str().into());
+            let root = Root::Param(p.name);
             fills.remove(&root).unwrap_or_default()
         });
         Rc::new(Summary {

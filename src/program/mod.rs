@@ -11,7 +11,7 @@
 //! * [`summary`]: bottom-up per-function summaries.
 //! * [`pure`]: functions that only read, called twice.
 //! * [`models`]: library knowledge.
-//! * [`expr`], [`ranges`]: small helpers.
+//! * [`expr`], [`ranges`], [`Fast`]: small helpers.
 
 pub mod callgraph;
 pub mod consts;
@@ -19,6 +19,7 @@ pub mod effects;
 pub mod expr;
 mod fatal;
 pub mod flow;
+mod hash;
 pub mod models;
 pub mod place;
 pub mod programs;
@@ -29,6 +30,7 @@ pub mod summary;
 
 pub use callgraph::{CallGraph, CallSite, FnRef, Reach, Registration, Target, Via};
 pub use flow::{Analysis, Domain, Edge, Flow, Rel, Step, Test};
+pub use hash::Fast;
 pub use models::Models;
 pub use place::{Aliases, Place, PlaceMap, Proj, Root};
 pub use programs::{ProgramSet, Recipe};
@@ -92,7 +94,7 @@ pub struct Program {
     /// Records that have other fields in some other file.
     ambiguous: HashSet<String>,
     /// Per function: where each temporary is first assigned.
-    temps: Vec<HashMap<Box<str>, (u32, u32)>>,
+    temps: Vec<HashMap<Name, (u32, u32), Fast>>,
     returns: Vec<bool>,
     /// Per function: everything it can return, if that is a few constants.
     results: Vec<Option<consts::Values>>,
@@ -324,15 +326,15 @@ impl Program {
             |vars: &'a [Var], name: &str| vars.iter().find(|v| v.name == *name).map(|v| &v.ty);
         match e {
             Expr::Var { scope, name } => match scope {
-                Scope::Global => Some(&self.globals.get(name)?.ty),
+                Scope::Global => Some(&self.globals.get(&**name)?.ty),
                 Scope::Param => named(&func.params, name),
                 Scope::Local => named(&func.locals, name),
-                Scope::Temp => self.temp_type(f, name),
+                Scope::Temp => self.temp_type(f, *name),
             },
             Expr::Deref { e } => self.type_of(f, e)?.elem.as_deref(),
             Expr::Index { base, .. } => self.type_of(f, base)?.elem.as_deref(),
             Expr::Field { record, name, .. } => {
-                let r = self.records.get(record)?;
+                let r = self.records.get(&**record)?;
                 Some(&r.fields.iter().find(|x| x.name == *name)?.ty)
             }
             Expr::Cast { ty, .. } => Some(ty),
@@ -345,8 +347,8 @@ impl Program {
     }
 
     /// Static type of a temporary, by name.
-    pub fn temp_type(&self, f: FnIdx, name: &str) -> Option<&Ty> {
-        let &(block, stmt) = self.temps[f.0 as usize].get(name)?;
+    pub fn temp_type(&self, f: FnIdx, name: Name) -> Option<&Ty> {
+        let &(block, stmt) = self.temps[f.0 as usize].get(&name)?;
         let at = Point {
             func: f,
             block,
@@ -417,8 +419,8 @@ fn is_noreturn(attrs: &[String]) -> bool {
     })
 }
 
-fn temp_origins(f: &Function) -> HashMap<Box<str>, (u32, u32)> {
-    let mut out = HashMap::new();
+fn temp_origins(f: &Function) -> HashMap<Name, (u32, u32), Fast> {
+    let mut out = HashMap::default();
     for b in &f.blocks {
         for (s, i) in b.stmts.iter().zip(0..) {
             if let StmtKind::Assign { dst, .. } | StmtKind::Call { dst: Some(dst), .. } = &s.kind {
@@ -427,7 +429,7 @@ fn temp_origins(f: &Function) -> HashMap<Box<str>, (u32, u32)> {
                     name,
                 } = dst
                 {
-                    out.entry(name.as_str().into()).or_insert((b.id, i));
+                    out.entry(*name).or_insert((b.id, i));
                 }
             }
         }
@@ -437,11 +439,12 @@ fn temp_origins(f: &Function) -> HashMap<Box<str>, (u32, u32)> {
 
 /// Merged temporaries can be defined in terms of each other only through
 /// their own name, so looking for that is enough to stop recursion.
-fn mentions_temp(e: &Expr, name: &str) -> bool {
+fn mentions_temp(e: &Expr, name: Name) -> bool {
     let mut found = false;
-    expr::walk(e, &mut |e| {
-        found |= matches!(e, Expr::Var { scope: Scope::Temp, name: n } if n == name)
-    });
+    expr::walk(
+        e,
+        &mut |e| found |= matches!(e, Expr::Var { scope: Scope::Temp, name: n } if *n == name),
+    );
     found
 }
 
@@ -519,8 +522,7 @@ impl Linker {
             if old.fields.is_empty() {
                 *old = r;
             } else if !r.fields.is_empty() {
-                let names =
-                    |r: &Record| r.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+                let names = |r: &Record| r.fields.iter().map(|f| f.name).collect::<Vec<_>>();
                 if names(old) != names(&r) {
                     self.ambiguous.insert(r.name);
                 }
@@ -589,11 +591,13 @@ impl Linker {
         if root.is_empty() {
             return;
         }
+        let short = |id: &str| {
+            let rest = id.strip_prefix(root).filter(|_| id.contains("::"));
+            rest.map(str::to_string)
+        };
         let shorten = |id: &mut String| {
-            if id.contains("::") {
-                if let Some(s) = id.strip_prefix(root) {
-                    *id = s.to_string();
-                }
+            if let Some(s) = short(id) {
+                *id = s;
             }
         };
         let mut fix = |e: &mut Expr| match e {
@@ -601,7 +605,11 @@ impl Linker {
             Expr::Var {
                 scope: Scope::Global,
                 name,
-            } => shorten(name),
+            } => {
+                if let Some(s) = short(name) {
+                    *name = s.into();
+                }
+            }
             _ => {}
         };
         for f in &mut self.functions {

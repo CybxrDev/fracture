@@ -13,7 +13,6 @@ use crate::program::place::clobber;
 use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 const MAX_PATHS: usize = 8;
 const MAX_OUTCOMES: usize = 6;
@@ -29,7 +28,7 @@ pub struct Closed {
     pub at: Point,
     /// The function called and the handle as it names it.
     pub via: Option<(FnIdx, Place)>,
-    pub kind: Arc<str>,
+    pub kind: Name,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,7 +48,7 @@ type Guards = Vec<(Place, Ranges)>;
 pub struct Effect {
     pub at: Point,
     pub via: Option<(FnIdx, Place)>,
-    pub kind: Arc<str>,
+    pub kind: Name,
     pub closes: bool,
     guards: Guards,
     confidence: f64,
@@ -174,7 +173,7 @@ impl Path {
     fn absorb(&mut self, other: &Path) -> bool {
         let mut changed = self.handles.join_with(&other.handles, |a, b| match (a, b) {
             (Some(Status::Set), None) | (None, Some(Status::Set)) => Some(Status::Set),
-            _ => (a == b).then(|| a.cloned()).flatten(),
+            _ => None,
         });
         changed |= self.vals.join_with(&other.vals, |a, b| {
             let all = a?.union(b?);
@@ -281,7 +280,7 @@ impl Path {
     }
 
     fn allows(&self, p: &Place, r: &Ranges) -> bool {
-        self.value(p).is_none_or(|v| !v.intersect(r).is_empty())
+        self.value(p).is_none_or(|v| v.meets(r))
     }
 }
 
@@ -331,7 +330,7 @@ impl Domain for State {
 /// A handle something in the code needs open, seen from where it is.
 pub struct Need {
     pub place: Place,
-    pub kind: Arc<str>,
+    pub kind: Name,
     pub closes: bool,
     /// The call that does it and the handle as it names it.
     pub via: Option<(FnIdx, Place)>,
@@ -478,7 +477,7 @@ impl<'a> Tracker<'a> {
                 };
                 let told = |(p, r): &(Place, Ranges)| {
                     let passed = self.passed(g, p, call.args)?;
-                    Some(!passed.intersect(r).is_empty())
+                    Some(passed.meets(r))
                 };
                 // The caller passes what rules it out.
                 if e.guards.iter().any(|x| told(x) == Some(false)) {
@@ -490,7 +489,7 @@ impl<'a> Tracker<'a> {
                 });
                 out.push(Need {
                     place,
-                    kind: e.kind.clone(),
+                    kind: e.kind,
                     closes: *closes,
                     via: Some((g, p.clone())),
                     guards: guards.collect(),
@@ -604,7 +603,7 @@ impl<'a> Tracker<'a> {
             let effect = Effect {
                 at,
                 via: n.via.clone(),
-                kind: n.kind.clone(),
+                kind: n.kind,
                 closes: n.closes,
                 guards,
                 confidence: n.confidence,
@@ -751,7 +750,7 @@ impl<'a> Tracker<'a> {
                 let possible = o.vals.iter().all(|(q, r, same)| {
                     !same
                         || match self.passed(*g, q, call.args) {
-                            Some(v) => !v.intersect(r).is_empty(),
+                            Some(v) => v.meets(r),
                             None => translate(q).is_none_or(|q| path.allows(&q, r)),
                         }
                 });
@@ -773,7 +772,7 @@ impl<'a> Tracker<'a> {
                             let c = Closed {
                                 at,
                                 via: Some((*g, q.clone())),
-                                kind: c.kind.clone(),
+                                kind: c.kind,
                             };
                             p.close(&place, c);
                         }
@@ -962,7 +961,7 @@ impl Analysis for Tracker<'_> {
                     let mut targets = calls.site(*at).into_iter().flat_map(|s| s.callees());
                     let fails = |t: &Target| {
                         let m = self.program.model(&t.func);
-                        m.is_some_and(|m| now.intersect(&m.success).is_empty())
+                        m.is_some_and(|m| !now.meets(&m.success))
                     };
                     p.aliases.names(&place).contains(d) && targets.any(fails)
                 })

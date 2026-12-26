@@ -1,8 +1,7 @@
 //! Interned [`Place`]s. This family keeps many of them per path and compares
 //! them all the time, so each is a number here.
 
-use super::vals::Fast;
-use crate::program::{Place, Proj, Root};
+use crate::program::{Fast, Place, Proj, Root};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -78,7 +77,7 @@ impl Interner {
             return *s;
         }
         let new = Step(self.steps.len() as u32);
-        self.steps.push(p.clone());
+        self.steps.push(p);
         self.step_ids.insert(p, new);
         new
     }
@@ -114,14 +113,14 @@ impl Step {
     }
 
     pub fn proj(self) -> Proj {
-        ALL.with_borrow(|all| all.steps[self.0 as usize].clone())
+        ALL.with_borrow(|all| all.steps[self.0 as usize])
     }
 }
 
 impl From<&Place> for Spot {
     fn from(p: &Place) -> Spot {
-        let root = Spot::var(p.root.clone());
-        p.path.iter().fold(root, |s, step| s.then(step.clone()))
+        let root = Spot::var(p.root);
+        p.path.iter().fold(root, |s, step| s.then(*step))
     }
 }
 
@@ -157,7 +156,7 @@ impl Spot {
                 has_parts: false,
                 made_by,
             });
-            all.root_names.insert(id, root.clone());
+            all.root_names.insert(id, root);
             all.roots.insert(root, new);
             new
         })
@@ -214,8 +213,8 @@ impl Spot {
         })
     }
 
-    fn info(self) -> Info {
-        ALL.with_borrow(|all| *all.info(self))
+    fn ask<T>(self, what: impl Fn(&Info) -> T) -> T {
+        ALL.with_borrow(|all| what(all.info(self)))
     }
 
     pub fn kind(self) -> Kind {
@@ -232,7 +231,7 @@ impl Spot {
         if self.is_var() {
             return None;
         }
-        self.info().parent
+        self.ask(|i| i.parent)
     }
 
     /// The last step.
@@ -244,7 +243,7 @@ impl Spot {
         if self.is_var() {
             return None;
         }
-        self.info().step
+        self.ask(|i| i.step)
     }
 
     pub fn is_var(self) -> bool {
@@ -281,7 +280,7 @@ impl Spot {
 
     /// Whether other places may overlap this one.
     pub fn may_overlap(self) -> bool {
-        self.is_indexed() || self.info().has_parts
+        self.is_indexed() || self.ask(|i| i.has_parts)
     }
 
     pub fn is_global(self) -> bool {
@@ -299,7 +298,7 @@ impl Spot {
         if !self.is_made() {
             return None;
         }
-        self.info().made_by
+        self.ask(|i| i.made_by)
     }
 
     /// This place and those it is part of, longest first.
@@ -312,7 +311,7 @@ impl Spot {
         if self.is_var() {
             return self;
         }
-        self.info().root
+        self.ask(|i| i.root)
     }
 
     /// The prefix with this many steps; there must be that many.
@@ -376,7 +375,7 @@ impl Spot {
         if self.derefs() == 0 {
             return None;
         }
-        self.info().block
+        self.ask(|i| i.block)
     }
 
     pub fn place(self) -> Place {
@@ -384,12 +383,12 @@ impl Spot {
             let mut path = vec![];
             let mut info = all.info(self);
             while let (Some(step), Some(parent)) = (info.step, info.parent) {
-                path.push(all.steps[step.0 as usize].clone());
+                path.push(all.steps[step.0 as usize]);
                 info = all.info(parent);
             }
             path.reverse();
             Place {
-                root: all.root_names[&(info.root.index() as u32)].clone(),
+                root: all.root_names[&(info.root.index() as u32)],
                 path,
             }
         })
@@ -423,7 +422,7 @@ mod tests {
     fn a_spot_tells_the_same_as_its_place() {
         let p = Spot::var(Root::Param("p".into()));
         let steps = [Proj::Deref, field("a"), Proj::Index(None), Proj::Deref];
-        let whole = steps.iter().fold(p, |s, step| s.then(step.clone()));
+        let whole = steps.iter().fold(p, |s, step| s.then(*step));
         assert_eq!(whole.place().path, steps);
         assert_eq!((whole.len(), whole.derefs()), (4, 2));
         assert!(whole.ends_in_deref() && whole.is_indexed() && !whole.is_precise());

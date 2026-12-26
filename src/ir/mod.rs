@@ -3,6 +3,10 @@
 //! These types are the contract between frontends and the engine. The prose
 //! version, with lowering rules, is `docs/fir.md`.
 
+mod name;
+
+pub use name::Name;
+
 use serde::{Deserialize, Serialize};
 
 pub const FIR_VERSION: u32 = 1;
@@ -76,7 +80,7 @@ pub struct Function {
 /// declaration is renamed `x#2`, `x#3`, and so on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Var {
-    pub name: String,
+    pub name: Name,
     pub ty: Ty,
     /// Function-scope `static`: shared state despite local scope.
     #[serde(default, rename = "static")]
@@ -116,7 +120,7 @@ pub struct Record {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Field {
-    pub name: String,
+    pub name: Name,
     pub ty: Ty,
 }
 
@@ -270,7 +274,7 @@ pub enum Expr {
     /// For `Scope::Global`, `name` is `Global::id`.
     Var {
         scope: Scope,
-        name: String,
+        name: Name,
     },
     /// A function used as a value.
     Func {
@@ -282,8 +286,8 @@ pub enum Expr {
     /// `p->f` is `Field { base: Deref(p) }`; `s.f` is `Field { base: s }`.
     Field {
         base: Box<Expr>,
-        record: String,
-        name: String,
+        record: Name,
+        name: Name,
     },
     Index {
         base: Box<Expr>,

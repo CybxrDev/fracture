@@ -130,22 +130,22 @@ pub struct Taint<'a> {
     /// See [`State::built`].
     pub built: Arc<HashSet<String>>,
     /// Arrays nobody writes to: their content is the program's own.
-    pub tables: &'a HashSet<Arc<str>>,
+    pub tables: &'a HashSet<Name>,
     pub objects: &'a Objects,
 }
 
 /// Global arrays that are constant, or defined here and only ever read
 /// element by element.
-pub fn tables(program: &Program) -> HashSet<Arc<str>> {
+pub fn tables(program: &Program) -> HashSet<Name> {
     /// Notes arrays used in any other way. `read`: only an element of `e` is
     /// looked at.
-    fn uses(e: &Expr, read: bool, out: &mut HashSet<Arc<str>>) {
+    fn uses(e: &Expr, read: bool, out: &mut HashSet<Name>) {
         match e {
             Expr::Var {
                 scope: Scope::Global,
                 name,
             } if !read => {
-                out.insert(name.as_str().into());
+                out.insert(*name);
             }
             Expr::Index { base, idx } => {
                 uses(base, read, out);
@@ -186,8 +186,9 @@ pub fn tables(program: &Program) -> HashSet<Arc<str>> {
         }
     }
     let array = |g: &&Global| g.ty.kind == TyKind::Array;
-    let fixed =
-        |g: &&Global| g.ty.s.starts_with("const ") || !g.is_extern && !used.contains(g.id.as_str());
+    let fixed = |g: &&Global| {
+        g.ty.s.starts_with("const ") || !g.is_extern && !used.contains(&Name::from(&*g.id))
+    };
     let all = program.globals().filter(array).filter(fixed);
     all.map(|g| g.id.as_str().into()).collect()
 }
@@ -1155,7 +1156,7 @@ impl<'a> Taint<'a> {
                 self.taint_content(at, &s, &a.val);
             }
             let container = Place {
-                root: p.root.clone(),
+                root: p.root,
                 path: p.path[..p.path.len() - 1].to_vec(),
             };
             let mut c = st.load(&container).abs;
@@ -1800,7 +1801,7 @@ impl<'a> Taint<'a> {
                 record: record.into(),
                 name: x.name.as_str().into(),
             };
-            let (to, from) = (to.clone().then(field.clone()), from.clone().then(field));
+            let (to, from) = (to.clone().then(field), from.clone().then(field));
             if let (TyKind::Record, Some(inner)) = (x.ty.kind, &x.ty.record) {
                 self.copy_fields(at, &to, &from, inner, st, depth + 1);
                 continue;
@@ -2035,7 +2036,7 @@ impl<'a> Taint<'a> {
             if !st.facts.params[i as usize].closed {
                 continue;
             }
-            let object = Place::var(Root::Param(name.clone())).then(Proj::Deref);
+            let object = Place::var(Root::Param(*name)).then(Proj::Deref);
             if !st.facts.followed(&object) {
                 continue;
             }
@@ -2352,8 +2353,8 @@ impl Analysis for Taint<'_> {
             block: func.entry,
             stmt: 0,
         };
-        let params: Vec<Arc<str>> = func.params.iter().map(|p| p.name.as_str().into()).collect();
-        let argv = super::argv::is_main(func).then(|| (params[1].clone(), start));
+        let params: Vec<Name> = func.params.iter().map(|p| p.name.as_str().into()).collect();
+        let argv = super::argv::is_main(func).then(|| (params[1], start));
         if argv.is_some() {
             let origin = Origin {
                 kind: "command line".into(),

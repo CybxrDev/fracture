@@ -222,7 +222,7 @@ impl<'a> Matcher<'a, '_> {
         if others.is_empty() {
             return "always".into();
         }
-        if !these.intersect(others).is_empty() {
+        if these.meets(others) {
             return "on some paths, and its result does not tell".into();
         }
         let ptr = self.program().func(g).ret.kind == TyKind::Ptr;
@@ -538,7 +538,7 @@ impl<'a> Matcher<'a, '_> {
                 false => good = good.union(&ret),
             }
         }
-        !bad.is_empty() && !good.is_empty() && bad.intersect(&good).is_empty()
+        !bad.is_empty() && !good.is_empty() && !bad.meets(&good)
     }
 
     /// Whether the object holding `place` was looked up rather than made

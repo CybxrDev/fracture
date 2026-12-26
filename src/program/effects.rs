@@ -210,21 +210,19 @@ pub fn result() -> Place {
 
 /// What `p` holds according to `left`.
 pub fn look(left: &Left, p: &Place) -> Vals {
-    let mut q = p.clone();
-    loop {
-        if let Some(v) = left.get(&q) {
+    for n in (0..=p.path.len()).rev() {
+        let (whole, part) = p.path.split_at(n);
+        if let Some(v) = left.get_at(p.root, whole) {
             // The pointer on the way was replaced: another object.
-            let through = p.path[q.path.len()..].contains(&Proj::Deref);
+            let through = part.contains(&Proj::Deref);
             return if through && *v != Vals::OLD {
                 Vals::SET
             } else {
                 *v
             };
         }
-        if q.path.pop().is_none() {
-            return Vals::OLD;
-        }
     }
+    Vals::OLD
 }
 
 /// Paths followed on their own, before they are joined.
@@ -251,7 +249,7 @@ impl World {
         if p.path.len() > MAX_PATH {
             return self.blur(p);
         }
-        if self.left.iter().count() >= MAX_PLACES {
+        if self.left.len() >= MAX_PLACES {
             // Too much to keep: what says least goes first.
             let nothing = Vals {
                 maybe: true,
@@ -286,22 +284,9 @@ impl World {
 /// Joins two ways: a place may hold what either says.
 fn join(a: &mut Left, b: &Left) -> bool {
     // What one side says about a part, the other may say about the whole.
-    let missing = |a: &Left, b: &Left| -> Vec<(Place, Vals)> {
-        let only = b.iter().filter(|(p, _)| a.get(p).is_none());
-        only.map(|(p, _)| (p.clone(), look(a, p))).collect()
-    };
-    let here = missing(a, b);
-    let mut b = b.clone();
-    for (p, v) in missing(&b, a) {
-        b.set(p, v);
-    }
-    let mut changed = false;
-    for (p, v) in here {
-        a.set(p, v);
-        changed = true;
-    }
-    changed |= a.join_with(&b, |a, b| Some(a?.or(*b?)));
-    changed
+    let held = |left, p: &Place, v: Option<&Vals>| v.copied().unwrap_or_else(|| look(left, p));
+    let news = a.compare(b, |p, x, y| Some(held(a, p, x).or(held(b, p, y))));
+    a.update(news)
 }
 
 #[derive(Clone)]
@@ -441,7 +426,7 @@ impl<'a> Tracker<'a> {
         }
         let pointers = (0..).zip(&func.params);
         let pointers = pointers.filter(|(_, p)| p.ty.kind == TyKind::Ptr);
-        let pointers = pointers.map(|(i, p)| (Place::var(Root::Param(p.name.as_str().into())), i));
+        let pointers = pointers.map(|(i, p)| (Place::var(Root::Param(p.name)), i));
         Tracker {
             program,
             done,
@@ -614,7 +599,7 @@ impl<'a> Tracker<'a> {
                     for (q, v) in news {
                         w2.write(&q, v);
                     }
-                    if let Some(d) = dst.as_ref().filter(|d| self.telling.contains(d)) {
+                    if let Some(d) = dst.as_ref().filter(|d| self.telling.contains(*d)) {
                         w2.known.remove(d);
                         if !o.result.is_all() {
                             w2.known.insert(d.clone(), o.result.clone());
@@ -707,7 +692,7 @@ impl Analysis for Tracker<'_> {
     fn stmt(&self, at: Point, stmt: &Stmt, st: &mut State) {
         match &stmt.kind {
             StmtKind::Uninit { var } => {
-                let p = Place::var(Root::Local(Arc::from(var.as_str())));
+                let p = Place::var(Root::Local(var.as_str().into()));
                 for w in &mut st.worlds {
                     w.write(&p, Vals::RAW);
                 }

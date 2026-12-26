@@ -3,7 +3,7 @@
 
 use super::objects::{Facts, Named, Slot, MAX_DEPTH};
 use super::reads::Read;
-use crate::ir::{Expr, Ty, TyKind};
+use crate::ir::{Expr, Name, Ty, TyKind};
 use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -39,12 +39,12 @@ pub enum Src {
     ParamField(u32, Slot),
     /// A field of an object that may be reached from anywhere.
     Field(Slot),
-    Global(Arc<str>),
+    Global(Name),
     /// What the parameter, field or global points to or contains.
     ParamMem(u32),
     ParamFieldMem(u32, Slot),
     FieldMem(Slot),
-    GlobalMem(Arc<str>),
+    GlobalMem(Name),
 }
 
 impl Src {
@@ -115,6 +115,9 @@ impl Bounds {
     }
 
     pub fn join(&mut self, o: &Bounds) -> bool {
+        if self == o {
+            return false;
+        }
         let old = self.clone();
         self.lo = self.lo.min(o.lo);
         self.hi = self.hi.max(o.hi);
@@ -376,7 +379,7 @@ pub struct State {
     /// `(a, b, k)`: `a - b` is at most `k`. A loop that handles whole blocks
     /// of `k` leaves such a rest.
     pub gaps: Vec<(Expr, Expr, Num)>,
-    pub params: Arc<[Arc<str>]>,
+    pub params: Arc<[Name]>,
     /// Structures that hold pointers. They are not an image of bytes from
     /// outside: the program filled in each field itself.
     pub built: Arc<HashSet<String>>,
@@ -387,7 +390,7 @@ pub struct State {
     /// Which objects the places belong to.
     pub facts: Arc<Facts>,
     /// In `main`: its second parameter and where it is.
-    pub argv: Option<(Arc<str>, Point)>,
+    pub argv: Option<(Name, Point)>,
 }
 
 /// Pointers followed by a path, roughly: `[i]` counts only at the start,
@@ -407,7 +410,7 @@ pub struct Loaded {
 }
 
 impl State {
-    fn param(&self, name: &Arc<str>) -> Option<u32> {
+    fn param(&self, name: &Name) -> Option<u32> {
         self.params.iter().position(|p| p == name).map(|i| i as u32)
     }
 
@@ -420,7 +423,7 @@ impl State {
         }
         match &p.root {
             Root::Param(n) => self.param(n).map(Src::ParamMem),
-            Root::Global(g) => Some(Src::GlobalMem(g.clone())),
+            Root::Global(g) => Some(Src::GlobalMem(*g)),
             _ => None,
         }
     }
@@ -442,7 +445,7 @@ impl State {
                 Named::Param(i, s) => Some(Src::ParamField(i, s)),
                 Named::Shared(s) => Some(Src::Field(s)),
             },
-            (None, Root::Global(g)) => Some(Src::Global(g.clone())),
+            (None, Root::Global(g)) => Some(Src::Global(*g)),
             _ => None,
         }
     }
@@ -489,7 +492,7 @@ impl State {
                     }
                 }
                 Root::Global(g) => {
-                    let s = Src::GlobalMem(g.clone());
+                    let s = Src::GlobalMem(*g);
                     out.outer.add(s, &Bounds::unknown());
                 }
                 _ => {}
@@ -532,11 +535,7 @@ impl State {
         let mut out = self.identity(p);
         for q in &names {
             for n in (0..q.path.len()).rev() {
-                let prefix = Place {
-                    root: q.root.clone(),
-                    path: q.path[..n].to_vec(),
-                };
-                if let Some(a) = self.vals.get(&prefix) {
+                if let Some(a) = self.vals.get_at(q.root, &q.path[..n]) {
                     if !a.mem.0.is_empty() && hops(&q.path[n..]) <= 1 {
                         out.outer = a.mem.clone();
                         out.built = self.is_built(&q.path[n..]);
@@ -625,14 +624,10 @@ impl State {
         if !matches!(p.root, Root::Local(_) | Root::Temp(_)) {
             return false;
         }
-        let around = (0..p.path.len()).any(|n| {
-            let prefix = Place {
-                root: p.root.clone(),
-                path: p.path[..n].to_vec(),
-            };
-            self.vals.get(&prefix).is_some()
-        });
-        p.path.is_empty() || !around && self.facts.name(&p.root, &p.path) == Some(Named::Private)
+        let known = |n: usize| self.vals.get_at(p.root, &p.path[..n]).is_some();
+        p.path.is_empty()
+            || !(0..p.path.len()).any(known)
+                && self.facts.name(&p.root, &p.path) == Some(Named::Private)
     }
 
     pub fn set(&mut self, p: Place, a: Abs) {
@@ -647,12 +642,11 @@ impl State {
         let mut changed = self.aliases.join(&other.aliases);
         changed |= self.join_reads(other);
         changed |= self.join_gaps(other);
-        changed |= self
-            .defs
-            .join_with(&other.defs, |a, b| (a == b).then(|| a.cloned()).flatten());
-        changed |= self.measures.join_with(&other.measures, |a, b| {
-            (a == b).then(|| a.cloned()).flatten()
-        });
+        changed |= self.defs.join_with(&other.defs, |_, _| None);
+        changed |= self.measures.join_with(&other.measures, |_, _| None);
+        if self.vals.shares(&other.vals) {
+            return changed;
+        }
         let missing = |p: &Place| {
             let mut l = self.identity(p);
             l.abs.val.join(&l.outer);

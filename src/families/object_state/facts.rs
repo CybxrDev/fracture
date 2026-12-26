@@ -13,7 +13,6 @@ use crate::program::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// A record's field, by number.
 pub type FieldId = u32;
@@ -23,28 +22,25 @@ pub type FnId = u32;
 /// Numbers for names, so that facts are cheap to compare.
 #[derive(Default)]
 pub struct Names {
-    fields: RefCell<(
-        HashMap<(Arc<str>, Arc<str>), FieldId>,
-        Vec<(Arc<str>, Arc<str>)>,
-    )>,
+    fields: RefCell<(HashMap<(Name, Name), FieldId, Fast>, Vec<(Name, Name)>)>,
     funcs: RefCell<(HashMap<FnRef, FnId>, Vec<FnRef>)>,
 }
 
 impl Names {
-    pub fn field(&self, record: &str, name: &str) -> FieldId {
+    pub fn field(&self, record: impl Into<Name>, name: impl Into<Name>) -> FieldId {
         let mut all = self.fields.borrow_mut();
-        let key = (Arc::from(record), Arc::from(name));
+        let key = (record.into(), name.into());
         if let Some(id) = all.0.get(&key) {
             return *id;
         }
         let id = all.1.len() as FieldId;
-        all.1.push(key.clone());
+        all.1.push(key);
         all.0.insert(key, id);
         id
     }
 
     /// Globals share the numbers of fields.
-    pub fn global(&self, name: &str) -> FieldId {
+    pub fn global(&self, name: impl Into<Name>) -> FieldId {
         self.field("", name)
     }
 
@@ -58,8 +54,8 @@ impl Names {
         Some((base, self.field(record, name)))
     }
 
-    pub fn field_name(&self, f: FieldId) -> (Arc<str>, Arc<str>) {
-        self.fields.borrow().1[f as usize].clone()
+    pub fn field_name(&self, f: FieldId) -> (Name, Name) {
+        self.fields.borrow().1[f as usize]
     }
 
     pub fn func(&self, f: &FnRef) -> FnId {
@@ -271,7 +267,7 @@ impl Origins {
                     continue;
                 }
                 if let Some(Def::Call(at)) = def {
-                    calls.entry(p.root.clone()).or_default().push(at);
+                    calls.entry(p.root).or_default().push(at);
                 }
                 let first = !defs.contains_key(&p.root) && !matches!(p.root, Root::Param(_));
                 defs.insert(p.root, def.filter(|_| first));

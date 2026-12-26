@@ -21,7 +21,7 @@ use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Record and name.
-type Field = (String, String);
+type Field = (Name, Name);
 
 /// A use without a test.
 struct Bare {
@@ -50,9 +50,48 @@ pub struct Fields {
 
 fn field_of(p: &Place) -> Option<Field> {
     match p.path.last() {
-        Some(Proj::Field { record, name }) => Some((record.to_string(), name.to_string())),
+        Some(Proj::Field { record, name }) => Some((*record, *name)),
         _ => None,
     }
+}
+
+/// For each use: of the calls of its function, how many come after a test of
+/// the same pointer, and how many there are.
+fn asked_by_callers(nulls: &Nulls, uses: &[(FnIdx, &Bare)]) -> Vec<(u32, u32)> {
+    let program = nulls.program;
+    let calls = |f| program.calls().callers(&FnRef::Def(f));
+    // Many uses share callers, and following one takes long.
+    let mut by_caller: BTreeMap<FnIdx, Vec<usize>> = BTreeMap::new();
+    for (i, (f, _)) in uses.iter().enumerate() {
+        let callers: BTreeSet<FnIdx> = calls(*f).iter().map(|c| c.func).collect();
+        for c in callers.into_iter().take(20) {
+            by_caller.entry(c).or_default().push(i);
+        }
+    }
+    let mut out = vec![(0, 0); uses.len()];
+    for (c, of) in by_caller {
+        let flow = Flow::run(program, c, nulls);
+        flow.replay(program, c, nulls, |at, _, st| {
+            for i in &of {
+                let (f, b) = uses[*i];
+                if !calls(f).contains(&at) {
+                    continue;
+                }
+                let call = program.call(at).expect("a call");
+                let theirs = Tracker::translate(program, f, &call, &st.aliases, &b.place);
+                let known = theirs.is_some_and(|p| {
+                    let names = st.aliases.names(&p);
+                    names
+                        .iter()
+                        .any(|n| st.vals.get(n).is_some_and(|v| v[..] == [Src::NonNull]))
+                });
+                let (good, total) = &mut out[*i];
+                *good += u32::from(known);
+                *total += 1;
+            }
+        });
+    }
+    out
 }
 
 impl Fields {
@@ -133,13 +172,13 @@ impl Fields {
     pub(super) fn report(mut self, nulls: &Nulls, store: &mut Store) {
         let (tested, written) = (&self.tested, &self.written);
         self.careful.retain(|field, all| {
-            all.retain(|f, _| tested.contains(&(*f, field.clone())));
+            all.retain(|f, _| tested.contains(&(*f, *field)));
             !all.is_empty()
         });
         let careful = &self.careful;
         // One that tests it elsewhere, or sets it, knows more than we do.
         self.bare.retain(|(field, f), _| {
-            let own = (*f, field.clone());
+            let own = (*f, *field);
             careful.contains_key(field) && !tested.contains(&own) && !written.contains(&own)
         });
         if self.bare.is_empty() {
@@ -150,12 +189,14 @@ impl Fields {
         for ((field, f), b) in &self.bare {
             by_field.entry(field).or_default().push((*f, b));
         }
-        for (field, bare) in by_field {
-            let Some(makers) = makers.get(field) else {
-                continue;
-            };
-            for (f, b) in &bare {
-                self.judge(nulls, field, (*f, b), bare.len(), makers, store);
+        by_field.retain(|field, _| makers.contains_key(field));
+        let all: Vec<(FnIdx, &Bare)> = by_field.values().flatten().copied().collect();
+        let mut asked = asked_by_callers(nulls, &all).into_iter();
+        for (field, bare) in &by_field {
+            for (f, b) in bare {
+                let asked = asked.next().expect("one for each");
+                let (holders, makers) = (bare.len(), &makers[field]);
+                self.judge(nulls, field, (*f, b, asked), holders, makers, store);
             }
         }
     }
@@ -175,7 +216,7 @@ impl Fields {
                 for p in &func.params {
                     let e = p.ty.elem.as_deref();
                     if let Some(e) = e.and_then(|t| t.elem.as_deref()) {
-                        let to = Place::var(Root::Param(p.name.as_str().into()));
+                        let to = Place::var(Root::Param(p.name));
                         objects.push((to.then(Proj::Deref).then(Proj::Deref), e));
                     }
                 }
@@ -197,12 +238,12 @@ impl Fields {
                                 parts.push((q, &x.ty));
                                 continue;
                             }
-                            let field = (r.name.clone(), x.name.clone());
+                            let field = (Name::from(&*r.name), x.name);
                             if !wanted.contains(&field) || x.ty.kind != TyKind::Ptr {
                                 continue;
                             }
                             // Whoever calls it sets the field next.
-                            let set = |c: &Point| self.written.contains(&(c.func, field.clone()));
+                            let set = |c: &Point| self.written.contains(&(c.func, field));
                             let finished = callers.is_empty() || !callers.iter().all(set);
                             if finished && look(&o.left, &q).ints().any(|v| v == 0) {
                                 let all = out.entry(field).or_default();
@@ -218,34 +259,6 @@ impl Fields {
         out
     }
 
-    /// Of the calls of `f`: how many come after a test of the same pointer,
-    /// and how many there are.
-    fn asked_by_callers(&self, nulls: &Nulls, f: FnIdx, place: &Place) -> (u32, u32) {
-        let program = nulls.program;
-        let (mut good, mut total) = (0, 0);
-        let calls = program.calls().callers(&FnRef::Def(f));
-        let callers: BTreeSet<FnIdx> = calls.iter().map(|c| c.func).collect();
-        for c in callers.into_iter().take(20) {
-            let flow = Flow::run(program, c, nulls);
-            flow.replay(program, c, nulls, |at, _, st| {
-                if !calls.contains(&at) {
-                    return;
-                }
-                let call = program.call(at).expect("a call");
-                total += 1;
-                let theirs = Tracker::translate(program, f, &call, &st.aliases, place);
-                let known = theirs.is_some_and(|p| {
-                    let names = st.aliases.names(&p);
-                    names
-                        .iter()
-                        .any(|n| st.vals.get(n).is_some_and(|v| v[..] == [Src::NonNull]))
-                });
-                good += u32::from(known);
-            });
-        }
-        (good, total)
-    }
-
     /// Whether the function can be called through a pointer.
     fn is_stored(&self, program: &Program, f: FnIdx) -> bool {
         let by_name = |i: &InitFunc| program.find(&i.func) == Some(f);
@@ -257,7 +270,7 @@ impl Fields {
         &self,
         nulls: &Nulls,
         field: &Field,
-        (f, b): (FnIdx, &Bare),
+        (f, b, (known, calls)): (FnIdx, &Bare, (u32, u32)),
         holders: usize,
         makers: &[(FnIdx, Point)],
         store: &mut Store,
@@ -307,7 +320,6 @@ impl Fields {
         let careful = &self.careful[field];
         let good = careful.len() as u32;
         let total = good + holders as u32;
-        let (known, calls) = self.asked_by_callers(nulls, f, &b.place);
         if calls > 0 && known == calls {
             return store.settle(&assumption, &[from_maker], Status::Satisfied);
         }

@@ -1,28 +1,30 @@
 //! Access paths ("places"), maps keyed by them, and simple must-aliasing.
 
 use super::expr::{const_int, strip_casts};
-use crate::ir::{Expr, Scope, Stmt, StmtKind};
-use std::collections::btree_map::{BTreeMap, Entry};
+use crate::ir::{Expr, Name, Scope, Stmt, StmtKind};
+use std::borrow::Borrow;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 /// The variable a [`Place`] starts from. Globals use their program-wide id;
 /// everything else is private to one function.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Root {
-    Param(Arc<str>),
-    Local(Arc<str>),
-    Temp(Arc<str>),
-    Global(Arc<str>),
+    Param(Name),
+    Local(Name),
+    Temp(Name),
+    Global(Name),
 }
 
 /// One step from a storage location to another.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Proj {
     Deref,
     Field {
-        record: Arc<str>,
-        name: Arc<str>,
+        record: Name,
+        name: Name,
     },
     /// `None` when the index is not a constant: some unknown element.
     Index(Option<i64>),
@@ -48,22 +50,19 @@ impl Place {
     /// an lvalue, such as constants, arithmetic, or `&x`.
     pub fn of(e: &Expr) -> Option<Place> {
         match e {
-            Expr::Var { scope, name } => {
-                let name = Arc::from(name.as_str());
-                Some(Place::var(match scope {
-                    Scope::Local => Root::Local(name),
-                    Scope::Param => Root::Param(name),
-                    Scope::Temp => Root::Temp(name),
-                    Scope::Global => Root::Global(name),
-                }))
-            }
+            Expr::Var { scope, name } => Some(Place::var(match scope {
+                Scope::Local => Root::Local(*name),
+                Scope::Param => Root::Param(*name),
+                Scope::Temp => Root::Temp(*name),
+                Scope::Global => Root::Global(*name),
+            })),
             Expr::Deref { e } => match strip_casts(e) {
                 Expr::Addr { e } => Place::of(e),
                 e => Some(Place::of(e)?.then(Proj::Deref)),
             },
             Expr::Field { base, record, name } => Some(Place::of(base)?.then(Proj::Field {
-                record: record.as_str().into(),
-                name: name.as_str().into(),
+                record: *record,
+                name: *name,
             })),
             Expr::Index { base, idx } => Some(Place::of(base)?.then(Proj::Index(const_int(idx)))),
             Expr::Cast { e, .. } => Place::of(e),
@@ -153,13 +152,73 @@ impl fmt::Display for Place {
     }
 }
 
+/// A place that need not exist as a [`Place`], to look one up without making
+/// it. Sorts like one.
+trait Spelled {
+    fn parts(&self) -> (Root, &[Proj]);
+}
+
+impl Spelled for Place {
+    fn parts(&self) -> (Root, &[Proj]) {
+        (self.root, &self.path)
+    }
+}
+
+impl Spelled for (Root, &[Proj]) {
+    fn parts(&self) -> (Root, &[Proj]) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn Spelled + 'a> for Place {
+    fn borrow(&self) -> &(dyn Spelled + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn Spelled + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn Spelled + '_ {}
+
+impl PartialOrd for dyn Spelled + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn Spelled + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
 /// Facts keyed by place. The usual store inside a dataflow state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlaceMap<V>(BTreeMap<Place, V>);
+///
+/// A clone shares its memory until one of the two changes: states are copied
+/// at every branch, and most of their maps stay as they are.
+#[derive(Debug, Clone)]
+pub struct PlaceMap<V>(Arc<BTreeMap<Place, V>>);
 
 impl<V> Default for PlaceMap<V> {
     fn default() -> Self {
-        PlaceMap(BTreeMap::new())
+        PlaceMap(Arc::default())
+    }
+}
+
+impl<V: PartialEq> PartialEq for PlaceMap<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.shares(other) || self.0 == other.0
+    }
+}
+
+impl<V> PlaceMap<V> {
+    /// Whether both are the same memory, and so equal.
+    pub fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -168,12 +227,20 @@ impl<V: Clone + PartialEq> PlaceMap<V> {
         self.0.get(p)
     }
 
+    /// Like [`get`](Self::get) for the place with this root and path.
+    pub fn get_at(&self, root: Root, path: &[Proj]) -> Option<&V> {
+        self.0.get(&(root, path) as &dyn Spelled)
+    }
+
     pub fn set(&mut self, p: Place, v: V) {
-        self.0.insert(p, v);
+        if self.0.get(&p) != Some(&v) {
+            Arc::make_mut(&mut self.0).insert(p, v);
+        }
     }
 
     pub fn remove(&mut self, p: &Place) -> Option<V> {
-        self.0.remove(p)
+        self.0.get(p)?;
+        Arc::make_mut(&mut self.0).remove(p)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Place, &V)> {
@@ -181,11 +248,24 @@ impl<V: Clone + PartialEq> PlaceMap<V> {
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.0.values_mut()
+        Arc::make_mut(&mut self.0).values_mut()
     }
 
-    pub fn retain(&mut self, f: impl FnMut(&Place, &mut V) -> bool) {
-        self.0.retain(f)
+    pub fn retain(&mut self, keep: impl Fn(&Place, &V) -> bool) {
+        if !self.0.iter().all(|(p, v)| keep(p, v)) {
+            Arc::make_mut(&mut self.0).retain(|p, v| keep(p, v));
+        }
+    }
+
+    /// Like [`retain`](Self::retain), but may also change what is kept.
+    pub fn retain_mut(&mut self, f: impl FnMut(&Place, &mut V) -> bool) {
+        if !self.is_empty() {
+            Arc::make_mut(&mut self.0).retain(f);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,25 +275,28 @@ impl<V: Clone + PartialEq> PlaceMap<V> {
     /// Drops every fact about `prefix` and everything inside it: what an
     /// assignment to `prefix` invalidates.
     pub fn kill(&mut self, prefix: &Place) {
-        if prefix.path.iter().any(|p| matches!(p, Proj::Index(_))) {
-            self.0.retain(|p, _| !p.is_within(prefix));
+        let doomed: Vec<Place> = if prefix.path.iter().any(|p| matches!(p, Proj::Index(_))) {
+            let within = self.0.keys().filter(|p| p.is_within(prefix));
+            within.cloned().collect()
+        } else {
+            // Everything inside `prefix` sorts directly after it.
+            let after = self.0.range::<Place, _>(prefix..).map(|(p, _)| p);
+            let within = after.take_while(|p| p.strip_prefix(prefix).is_some());
+            within.cloned().collect()
+        };
+        if doomed.is_empty() {
             return;
         }
-        // Everything inside `prefix` sorts directly after it.
-        let doomed: Vec<Place> = self
-            .0
-            .range(prefix..)
-            .take_while(|(p, _)| p.strip_prefix(prefix).is_some())
-            .map(|(p, _)| p.clone())
-            .collect();
+        let all = Arc::make_mut(&mut self.0);
         for p in doomed {
-            self.0.remove(&p);
+            all.remove(&p);
         }
     }
 
     /// Joins `other` into `self`. `merge` gets what each side knows about a
     /// place (at least one is `Some`) and returns the joined fact, or `None`
-    /// to forget it. Returns whether `self` changed.
+    /// to forget it. Returns whether `self` changed. What both know alike stays
+    /// and is not asked about.
     ///
     /// A may-analysis keeps facts from one side; a must-analysis returns
     /// `None` unless both sides agree.
@@ -222,31 +305,64 @@ impl<V: Clone + PartialEq> PlaceMap<V> {
         other: &Self,
         mut merge: impl FnMut(Option<&V>, Option<&V>) -> Option<V>,
     ) -> bool {
-        let mut changed = false;
-        self.0.retain(|p, v| match merge(Some(v), other.0.get(p)) {
-            Some(new) => {
-                if new != *v {
-                    *v = new;
-                    changed = true;
-                }
-                true
+        let news = self.compare(other, |_, a, b| merge(a, b));
+        self.update(news)
+    }
+
+    /// What [`join_with`](Self::join_with) would change, by place.
+    pub fn compare(
+        &self,
+        other: &Self,
+        mut merge: impl FnMut(&Place, Option<&V>, Option<&V>) -> Option<V>,
+    ) -> Vec<(Place, Option<V>)> {
+        let mut news = vec![];
+        if self.shares(other) {
+            return news;
+        }
+        let (mut ours, mut theirs) = (self.0.iter().peekable(), other.0.iter().peekable());
+        loop {
+            let order = match (ours.peek(), theirs.peek()) {
+                (Some((p, _)), Some((q, _))) => p.cmp(q),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => return news,
+            };
+            let a = ours.next_if(|_| order.is_le());
+            let b = theirs.next_if(|_| order.is_ge());
+            let (p, _) = a.or(b).expect("one side has a next place");
+            let (a, b) = (a.map(|(_, v)| v), b.map(|(_, v)| v));
+            if a == b {
+                continue;
             }
-            None => {
-                changed = true;
-                false
+            let new = merge(p, a, b);
+            if new.as_ref() == a && a.is_some() {
+                continue;
             }
-        });
-        for (p, v) in &other.0 {
-            if let Entry::Vacant(slot) = self.0.entry(p.clone()) {
-                // A fact dropped above also lands here, and merges again to
-                // the same answer as long as `merge` is symmetric in absence.
-                if let Some(new) = merge(None, Some(v)) {
-                    slot.insert(new);
-                    changed = true;
-                }
+            // A fact both had and that was dropped is one that only the other
+            // side has.
+            let new = match (new, a, b) {
+                (None, Some(_), Some(_)) => merge(p, None, b),
+                (new, ..) => new,
+            };
+            if new.is_some() || a.is_some() {
+                news.push((p.clone(), new));
             }
         }
-        changed
+    }
+
+    /// Sets or removes each place; returns whether there was any.
+    pub fn update(&mut self, news: Vec<(Place, Option<V>)>) -> bool {
+        if news.is_empty() {
+            return false;
+        }
+        let all = Arc::make_mut(&mut self.0);
+        for (p, v) in news {
+            match v {
+                Some(v) => all.insert(p, v),
+                None => all.remove(&p),
+            };
+        }
+        true
     }
 }
 
@@ -296,6 +412,9 @@ impl Aliases {
 
     fn rewrite(&self, p: &Place, whole: bool) -> Place {
         let mut cur = p.clone();
+        if self.0.is_empty() {
+            return cur;
+        }
         'again: for _ in 0..8 {
             for n in (0..=cur.path.len()).rev() {
                 let rest = &cur.path[n..];
@@ -303,11 +422,7 @@ impl Aliases {
                 if !whole && !through_pointer {
                     continue;
                 }
-                let key = Place {
-                    root: cur.root.clone(),
-                    path: cur.path[..n].to_vec(),
-                };
-                match self.0.get(&key) {
+                match self.0.get_at(cur.root, &cur.path[..n]) {
                     Some(Referent::Value(q)) => {
                         cur = q.extended(rest);
                         continue 'again;
@@ -326,6 +441,9 @@ impl Aliases {
 
     fn spellings(&self, p: &Place, canonical: Place) -> Vec<Place> {
         let mut out = vec![p.clone()];
+        if self.0.is_empty() {
+            return out;
+        }
         for (key, r) in self.0.iter() {
             let Some(rest) = canonical.strip_prefix(r.place()) else {
                 continue;
@@ -375,6 +493,9 @@ impl Aliases {
     /// Forgets everything that depended on the storage `dst`: call this for
     /// writes other than [`assign`](Self::assign), such as call results.
     pub fn kill(&mut self, dst: &Place) {
+        if self.0.is_empty() {
+            return;
+        }
         for loc in self.locations(dst) {
             self.kill_one(&loc);
         }
@@ -398,9 +519,12 @@ impl Aliases {
 
     fn kill_one(&mut self, dst: &Place) {
         self.0.kill(dst);
+        if !self.0.iter().any(|(_, r)| r.place().is_within(dst)) {
+            return;
+        }
         // Places that held a copy of `dst` still equal each other.
         let mut heir: Option<Place> = None;
-        self.0.retain(|key, r| {
+        self.0.retain_mut(|key, r| {
             if !r.place().is_within(dst) {
                 return true;
             }
@@ -424,8 +548,7 @@ impl Aliases {
 
     /// Keeps only the equalities both sides agree on.
     pub fn join(&mut self, other: &Self) -> bool {
-        self.0
-            .join_with(&other.0, |a, b| (a == b).then(|| a.cloned()).flatten())
+        self.0.join_with(&other.0, |_, _| None)
     }
 }
 

@@ -14,7 +14,6 @@ use crate::program::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Longer places, and more of them, are not passed on to callers.
 const MAX_LEN: usize = 6;
@@ -167,19 +166,13 @@ impl Domain for State {
             let new = a.unwrap_or(&absent).join(b.unwrap_or(&absent));
             (new != absent).then_some(new)
         });
-        changed |= self
-            .vals
-            .join_with(&o.vals, |a, b| (a == b).then(|| a.cloned()).flatten());
+        changed |= self.vals.join_with(&o.vals, |_, _| None);
         changed |= self.inside.join_with(&o.inside, |a, b| {
             let ((p, n), (q, m)) = (a?, b?);
             (p == q).then(|| (p.clone(), if n == m { n.clone() } else { None }))
         });
-        changed |= self
-            .loads
-            .join_with(&o.loads, |a, b| (a == b).then(|| a.cloned()).flatten());
-        changed |= self
-            .results
-            .join_with(&o.results, |a, b| (a == b).then(|| a.cloned()).flatten());
+        changed |= self.loads.join_with(&o.loads, |_, _| None);
+        changed |= self.results.join_with(&o.results, |_, _| None);
         changed |= self.outside.join_with(&o.outside, |_, _| Some(()));
         changed | self.aliases.join(&o.aliases)
     }
@@ -232,9 +225,9 @@ pub struct Summary {
 /// Types by name, remembered: they are asked for all the time.
 pub struct Types<'a> {
     program: &'a Program,
-    fields: RefCell<HashMap<(Arc<str>, Arc<str>), Option<&'a Ty>>>,
+    fields: RefCell<HashMap<(Name, Name), Option<&'a Ty>, Fast>>,
     /// Of the variables of one function.
-    roots: RefCell<(FnIdx, HashMap<Root, Option<&'a Ty>>)>,
+    roots: RefCell<(FnIdx, HashMap<Root, Option<&'a Ty>, Fast>)>,
 }
 
 impl<'a> Types<'a> {
@@ -242,14 +235,14 @@ impl<'a> Types<'a> {
         Types {
             program,
             fields: RefCell::default(),
-            roots: RefCell::new((FnIdx(0), HashMap::new())),
+            roots: RefCell::new((FnIdx(0), HashMap::default())),
         }
     }
 
     fn root(&self, f: FnIdx, root: &Root) -> Option<&'a Ty> {
         let mut roots = self.roots.borrow_mut();
         if roots.0 != f {
-            *roots = (f, HashMap::new());
+            *roots = (f, HashMap::default());
         }
         if let Some(ty) = roots.1.get(root) {
             return *ty;
@@ -261,18 +254,18 @@ impl<'a> Types<'a> {
             Root::Param(n) => named(&func.params, n.trim_end_matches('@')),
             Root::Local(n) => named(&func.locals, n),
             Root::Global(g) => program.global(g).map(|g| &g.ty),
-            Root::Temp(n) => program.temp_type(f, n),
+            Root::Temp(n) => program.temp_type(f, *n),
         };
-        roots.1.insert(root.clone(), ty);
+        roots.1.insert(*root, ty);
         ty
     }
 
-    fn field(&self, record: &Arc<str>, name: &Arc<str>) -> Option<&'a Ty> {
+    fn field(&self, record: &Name, name: &Name) -> Option<&'a Ty> {
         let find = || {
             let r = self.program.record(record)?;
-            r.fields.iter().find(|x| *x.name == **name).map(|x| &x.ty)
+            r.fields.iter().find(|x| x.name == *name).map(|x| &x.ty)
         };
-        let key = (record.clone(), name.clone());
+        let key = (*record, *name);
         *self.fields.borrow_mut().entry(key).or_insert_with(find)
     }
 }
@@ -332,13 +325,13 @@ impl<'a> Tracker<'a, '_> {
     /// The normal form of a place, and its type.
     fn norm(&self, f: FnIdx, p: &Place) -> (Place, Option<&'a Ty>) {
         let mut ty = self.types.root(f, &p.root);
-        let mut out = Place::var(p.root.clone());
+        let mut out = Place::var(p.root);
         for step in &p.path {
             let kind = ty.map(|t| t.kind);
             match step {
                 Proj::Field { record, name } => {
                     ty = self.types.field(record, name);
-                    out.path.push(step.clone());
+                    out.path.push(*step);
                 }
                 _ => {
                     if kind != Some(TyKind::Array) {
@@ -536,28 +529,28 @@ impl<'a> Tracker<'a, '_> {
             ours.any(|n| p.is_within(n))
         };
         st.vals.retain(|_, v| !v.places().any(gone));
-        st.inside.retain(|_, (p, n)| {
-            if n.as_ref().is_some_and(|n| n.places().any(gone)) {
-                *n = None;
-            }
-            !gone(p)
-        });
+        st.inside.retain(|_, (p, _)| !gone(p));
+        let moved = |n: &Option<Size>| n.as_ref().is_some_and(|n| n.places().any(gone));
+        if st.inside.iter().any(|(_, (_, n))| moved(n)) {
+            let all = st.inside.values_mut().filter(|(_, n)| moved(n));
+            all.for_each(|(_, n)| *n = None);
+        }
         st.loads.retain(|_, p| !gone(p));
         st.results
             .retain(|_, (p, n)| !gone(p) && !n.places().any(gone));
-        for m in st.mem.values_mut() {
-            if m.fill
-                .as_ref()
-                .is_some_and(|x| x.count.as_ref().is_some_and(|n| n.places().any(gone)))
-            {
-                let mut x = m.fill.as_deref().expect("tested").clone();
-                x.count = None;
-                m.fill = Some(Rc::new(x));
-            }
-            for s in m.sizes() {
-                if s.as_ref().is_some_and(|n| n.places().any(gone)) {
-                    *s = None;
+        let counted = |m: &Mem| m.fill.as_ref().is_some_and(|x| moved(&x.count));
+        let sized = |m: &Mem| {
+            let all = [&m.room, &m.clear, &m.zero];
+            all.into_iter().flatten().any(moved)
+        };
+        if st.mem.iter().any(|(_, m)| counted(m) || sized(m)) {
+            for m in st.mem.values_mut() {
+                if counted(m) {
+                    let mut x = m.fill.as_deref().expect("tested").clone();
+                    x.count = None;
+                    m.fill = Some(Rc::new(x));
                 }
+                m.sizes().filter(|s| moved(s)).for_each(|s| *s = None);
             }
         }
         for dst in all {
@@ -618,7 +611,7 @@ impl<'a> Tracker<'a, '_> {
                 Root::Global(_) => !p.is_indirect(),
                 Root::Local(n) => {
                     let locals = &self.program.func(f).locals;
-                    locals.iter().any(|v| *v.name == **n && v.is_static)
+                    locals.iter().any(|v| v.name == *n && v.is_static)
                 }
                 _ => false,
             };
@@ -1177,12 +1170,13 @@ impl<'a> Tracker<'a, '_> {
         let outside: Vec<Place> = done.outside.iter().filter_map(|q| here(st, q)).collect();
         self.overwrite_all(f, &writes, st);
         // What happens to globals is not passed on.
-        st.mem.retain(|p, m| {
-            if p.is_global() && m.fill.is_some() {
-                m.end(None);
-            }
-            true
-        });
+        let ends = |(p, m): &(&Place, &Mem)| p.is_global() && m.fill.is_some();
+        let ended: Vec<Place> = st.mem.iter().filter(ends).map(|x| x.0.clone()).collect();
+        for p in ended {
+            let mut m = st.mem.get(&p).expect("just found").clone();
+            m.end(None);
+            st.mem.set(p, m);
+        }
         for p in outside {
             st.outside.set(p, ());
         }
@@ -1547,9 +1541,9 @@ impl Analysis for Tracker<'_, '_> {
         for p in &func.params {
             let entry = Expr::Var {
                 scope: Scope::Param,
-                name: format!("{}@", p.name),
+                name: format!("{}@", p.name).into(),
             };
-            let p = Place::var(Root::Param(p.name.as_str().into()));
+            let p = Place::var(Root::Param(p.name));
             st.aliases.assign(&p, &entry);
         }
         // Those with an initialiser: what it does not mention is zero.
@@ -1567,8 +1561,7 @@ impl Analysis for Tracker<'_, '_> {
             if whole && !v.is_static && !bare.contains(v.name.as_str()) {
                 let mut m = Mem::ended(None);
                 m.clear = Some(None);
-                st.mem
-                    .set(Place::var(Root::Local(v.name.as_str().into())), m);
+                st.mem.set(Place::var(Root::Local(v.name)), m);
             }
         }
         st

@@ -560,7 +560,7 @@ impl Analysis for Pass<'_> {
         let mut handlers = PlaceMap::default();
         for (p, i) in self.program().func(f).params.iter().zip(0..) {
             if is_function_pointer(&p.ty) {
-                let place = Place::var(Root::Param(p.name.as_str().into()));
+                let place = Place::var(Root::Param(p.name));
                 handlers.set(place, vec![Handler::Param(i)]);
             }
         }

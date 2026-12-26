@@ -1,12 +1,11 @@
 //! What a function knows about the locks it touches, and how locks and shared
 //! objects are named so that the same rule is recognised in every function.
 
-use crate::ir::TyKind;
+use crate::ir::{Name, TyKind};
 use crate::program::models::LockAction;
 use crate::program::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 /// The function has not touched the lock: its callers may hold it.
 const UNTOUCHED: u8 = 1;
@@ -168,7 +167,7 @@ impl Hold {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key {
     /// Record type of the object, or id of the global it is part of.
-    pub owner: Arc<str>,
+    pub owner: Name,
     /// `stats.count`, `slots[]`; empty for a plain global.
     pub fields: String,
     /// Not the pointer itself but what it leads to.
@@ -190,7 +189,7 @@ impl Key {
 pub struct Names<'a> {
     program: &'a Program,
     home_made: HashMap<FnIdx, LockAction>,
-    locks: RefCell<HashMap<Place, Option<Arc<str>>>>,
+    locks: RefCell<HashMap<Place, Option<Name>, Fast>>,
 }
 
 /// Records with at most this many fields can be a wrapped lock.
@@ -235,7 +234,7 @@ impl<'a> Names<'a> {
             Proj::Index(_) => match &p.path[n - 1] {
                 Proj::Field { record, name } => {
                     let r = self.program.record(record);
-                    kind(r.and_then(|r| Some(&r.fields.iter().find(|f| f.name == **name)?.ty)))
+                    kind(r.and_then(|r| Some(&r.fields.iter().find(|f| f.name == *name)?.ty)))
                 }
                 Proj::Deref => true,
                 Proj::Index(_) => false,
@@ -265,8 +264,8 @@ impl<'a> Names<'a> {
         }
         let steps = &p.path[start..end];
         let owner = match (&p.root, steps.iter().find(|x| is_field(x))) {
-            (Root::Global(g), _) if start == 0 => g.clone(),
-            (_, Some(Proj::Field { record, .. })) => record.clone(),
+            (Root::Global(g), _) if start == 0 => *g,
+            (_, Some(Proj::Field { record, .. })) => *record,
             _ => return None,
         };
         let fields = show_steps(steps);
@@ -282,16 +281,16 @@ impl<'a> Names<'a> {
 
     /// A name for "this lock of some object", such as `session.mu`. A small
     /// record around a lock is named by the field that holds it.
-    pub fn lock(&self, p: &Place) -> Option<Arc<str>> {
+    pub fn lock(&self, p: &Place) -> Option<Name> {
         if let Some(n) = self.locks.borrow().get(p) {
-            return n.clone();
+            return *n;
         }
         let name = self.lock_name(p);
-        self.locks.borrow_mut().insert(p.clone(), name.clone());
+        self.locks.borrow_mut().insert(p.clone(), name);
         name
     }
 
-    fn lock_name(&self, p: &Place) -> Option<Arc<str>> {
+    fn lock_name(&self, p: &Place) -> Option<Name> {
         let start = self.segment(p, p.path.len());
         let own = &p.path[start..];
         let record = own.iter().find_map(|x| match x {
@@ -304,7 +303,7 @@ impl<'a> Names<'a> {
         });
         if small && start > 0 {
             let outer = Place {
-                root: p.root.clone(),
+                root: p.root,
                 path: p.path[..start - 1].to_vec(),
             };
             if let Some(outer) = self.lock(&outer).filter(|_| start > 1) {

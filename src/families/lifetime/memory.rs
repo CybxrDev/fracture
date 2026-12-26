@@ -14,6 +14,7 @@ use super::spot::{Kind, Spot};
 use super::table::{both, Table};
 use super::vals::{Limits, Vals};
 use crate::program::*;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -382,7 +383,7 @@ impl Path {
     /// `p` was found to be in `r` at the start: variables no longer hold what
     /// they only hold otherwise.
     fn rule_out(&mut self, p: Spot, r: &Ranges) {
-        let excluded = |w: &When| w.iter().any(|(k, x)| *k == p && x.intersect(r).is_empty());
+        let excluded = |w: &When| w.iter().any(|(k, x)| *k == p && !x.meets(r));
         let gone = self.only.iter().filter(|(_, w)| excluded(w));
         let gone: Vec<(Spot, Spot)> = gone.map(|x| x.0).collect();
         for (k, block) in gone {
@@ -395,12 +396,12 @@ impl Path {
     }
 
     /// Under what conditions variables hold what they do if the two merge.
-    fn only_on_both(&self, other: &Path) -> Rc<Table<(Spot, Spot), When>> {
+    fn only_on_both(&self, other: &Path, differ: &[Differ]) -> Rc<Table<(Spot, Spot), When>> {
         // Arguments and globals that tell which way was taken, or did before.
         let told =
             both(&self.ranges, &other.ranges).filter(|(k, ..)| k.is_var() && from_caller(*k));
         let told = told.filter(|(_, a, b)| match (a, b) {
-            (Some(a), Some(b)) => a.intersect(b).is_empty(),
+            (Some(a), Some(b)) => !a.meets(b),
             _ => false,
         });
         let before = self.only.values().chain(other.only.values()).flatten();
@@ -421,7 +422,7 @@ impl Path {
                 when
             })
         };
-        let changed = self.differ(other).into_iter();
+        let changed = differ.iter().copied();
         let changed = changed.filter(|(k, ..)| k.is_var() && !telling.contains(k));
         let changed = changed.flat_map(|(k, a, b)| {
             let blocks = [a, b].into_iter().flatten().flat_map(Vals::blocks);
@@ -511,20 +512,22 @@ impl Path {
         self.only = only;
     }
 
-    pub fn range(&self, v: &Val) -> Ranges {
-        if v.dead.is_some() {
-            return Ranges::single(0).complement();
+    pub fn range(&self, v: &Val) -> Cow<'static, Ranges> {
+        if let (Sym::At(p), None) = (v.sym, v.dead) {
+            if let Some(r) = self.ranges.get(p) {
+                return Cow::Borrowed(r.ranges());
+            }
         }
-        match &v.sym {
+        if v.dead.is_some() {
+            return Cow::Owned(Ranges::single(0).complement());
+        }
+        Cow::Owned(match &v.sym {
             Sym::Int(i) => Ranges::single(*i),
-            Sym::At(p) => self
-                .ranges
-                .get(*p)
-                .map_or_else(Ranges::all, |r| (**r).clone()),
+            Sym::At(_) => Ranges::all(),
             Sym::Addr(_) | Sym::NonZero => Ranges::single(0).complement(),
             Sym::Negative => Ranges::new([(i64::MIN, -1)]),
             Sym::Other => Ranges::all(),
-        }
+        })
     }
 
     pub fn is_null(&self, v: &Val) -> bool {
@@ -579,10 +582,11 @@ impl Path {
     pub fn renew(&mut self, at: Point) {
         let id = Some((at.block, at.stmt));
         let old = |p: Spot| p.is_made() && p.made_by() == id;
+        let stale = |vals: &Vals| vals.makers().iter().any(|m| Some(*m) == id);
         self.env.retain(|k, _| !old(k));
         let ranges = &self.ranges;
         let nonzero = |p: Spot| ranges.get(p).is_some_and(|r| !r.contains(0));
-        for vals in self.env.values_mut() {
+        for vals in self.env.values_mut().filter(|v| stale(v)) {
             let changed = vals.map(|v| match &v.sym {
                 Sym::At(p) | Sym::Addr(p) if old(*p) => Some(Val {
                     sym: match nonzero(*p) {
@@ -759,9 +763,8 @@ impl Path {
 
     /// Drops what nothing refers to any more.
     pub fn collect(&mut self) {
-        let results = self.env.values().flat_map(|v| v.results());
         let mut used: Vec<(u32, u32)> = vec![];
-        used.extend(results.filter_map(|p| p.made_by()));
+        used.extend(self.env.values().flat_map(|v| v.makers()));
         used.sort_unstable();
         used.dedup();
         let keep = |p: Spot| p.made_by().is_none_or(|m| used.binary_search(&m).is_ok());
@@ -830,16 +833,18 @@ impl Path {
         through.any(|s| s.parent().is_some_and(|b| self.null_at_start(b)))
     }
 
-    /// What `self` freed and `other` did not, except where there was nothing
-    /// to free.
-    fn freed_beyond(&self, other: &Path) -> usize {
-        let values = self.freed.keys().filter(|p| {
-            from_caller(*p)
-                && !other.freed.contains(*p)
-                && !other.has_nothing(*p)
-                && !self.inside_freed(*p)
+    /// What only one of the two freed, except where the other had nothing to
+    /// free.
+    fn freed_on_one(&self, other: &Path) -> usize {
+        let only = both(&self.freed, &other.freed).filter(|(p, a, b)| {
+            let (by, not) = match (a, b) {
+                (Some(_), None) => (self, other),
+                (None, Some(_)) => (other, self),
+                _ => return false,
+            };
+            from_caller(*p) && !not.has_nothing(*p) && !by.inside_freed(*p)
         });
-        values.count()
+        only.count()
     }
 
     /// The same for a place that holds something else on the other way.
@@ -897,6 +902,9 @@ impl Path {
         let weight = differ.iter().map(gave).max().unwrap_or(0);
         let tells = weight > 0
             && both(&self.env, &other.env).any(|(k, mine, theirs)| {
+                if !k.is_var() {
+                    return false;
+                }
                 // Whether something was given to the caller may depend on a
                 // parameter that only one way changed or found to be NULL.
                 let asked = weight >= GIVEN && k.kind() == Kind::Param;
@@ -907,7 +915,7 @@ impl Path {
                     return false;
                 };
                 let differs = |a| theirs.iter().all(|b| self.never_equal(a, other, b));
-                k.is_var() && !theirs.is_empty() && mine.iter().all(differs)
+                !theirs.is_empty() && mine.iter().all(differs)
             });
         weight * usize::from(tells)
     }
@@ -932,14 +940,14 @@ impl Path {
             _ if !known(self, a) || !known(other, b) => false,
             _ if zero(a) => other.is_zero(b) == Some(false),
             _ if zero(b) => self.is_zero(a) == Some(false),
-            _ => self.range(a).intersect(&other.range(b)).is_empty(),
+            _ => !self.range(a).meets(&other.range(b)),
         }
     }
 
     /// How much is lost by merging the two ways; `None` if that is not below
     /// `limit`.
     fn distance(&self, other: &Path, limit: usize) -> Option<usize> {
-        let mut sum = self.freed_beyond(other) + other.freed_beyond(self);
+        let mut sum = self.freed_on_one(other);
         if sum >= limit {
             return None;
         }
@@ -966,11 +974,11 @@ impl Path {
         };
         let range = |p: &Path, vals: &Vals| {
             let all = vals.iter().map(|v| p.range(v));
-            all.reduce(|a, b| a.union(&b))
+            all.reduce(|a, b| Cow::Owned(a.union(&b)))
         };
         differ.iter().any(|(k, ..)| outlives(*k))
             && match (range(self, mine), range(other, theirs)) {
-                (Some(a), Some(b)) => a.intersect(&b).is_empty(),
+                (Some(a), Some(b)) => !a.meets(&b),
                 _ => false,
             }
     }
@@ -983,20 +991,22 @@ impl Path {
             .collect()
     }
 
-    /// The made-up places for results that some place holds or leads to,
-    /// sorted.
-    fn results_held(&self) -> Vec<Spot> {
-        let mut made: Vec<Spot> = vec![];
-        made.extend(self.env.values().flat_map(|v| v.results()));
-        made.sort_unstable();
-        made.dedup();
-        made
+    /// Which of these results, which are sorted, some place holds or leads to.
+    fn results_held(&self, asked: &[Spot]) -> Vec<bool> {
+        let mut held = vec![false; asked.len()];
+        if !asked.is_empty() {
+            for r in self.env.values().flat_map(|v| v.results()) {
+                if let Ok(i) = asked.binary_search(r) {
+                    held[i] = true;
+                }
+            }
+        }
+        held
     }
 
     /// The pairs of places that never point into the same block at once, on
     /// this way or the other.
-    fn apart_on_both(&self, other: &Path) -> Rc<Table<Apart, ()>> {
-        let differ = self.differ(other);
+    fn apart_on_both(&self, other: &Path, differ: &[Differ]) -> Rc<Table<Apart, ()>> {
         let moved_here: Vec<_> = differ
             .iter()
             .flat_map(|(k, a, b)| moved(*k, *a, *b))
@@ -1011,11 +1021,7 @@ impl Path {
         if same && moved_here.is_empty() && moved_there.is_empty() {
             return self.apart.clone();
         }
-        let known = both(&self.apart, &other.apart).filter(|(x, a, b)| {
-            (a.is_some() || never(self, *x)) && (b.is_some() || never(other, *x))
-        });
-        let mut all: Vec<Apart> = known.map(|x| x.0).collect();
-        let before = all.len();
+        let mut new: Vec<Apart> = vec![];
         for (mut moved, p, q) in [(moved_here, self, other), (moved_there, other, self)] {
             if moved.is_empty() {
                 continue;
@@ -1032,9 +1038,9 @@ impl Path {
                 }
                 let on_p = p.holds(x, block);
                 for (k, _) in these {
-                    let new = pair(*k, x, block);
-                    if !on_p || p.apart.contains(new) {
-                        all.push(new);
+                    let x = pair(*k, x, block);
+                    if !on_p || p.apart.contains(x) {
+                        new.push(x);
                     }
                 }
             };
@@ -1051,7 +1057,18 @@ impl Path {
                 }
             }
         }
-        if all.len() > before {
+        if same {
+            new.retain(|x| !self.apart.contains(*x));
+            if new.is_empty() {
+                return self.apart.clone();
+            }
+        }
+        let known = both(&self.apart, &other.apart).filter(|(x, a, b)| {
+            same || (a.is_some() || never(self, *x)) && (b.is_some() || never(other, *x))
+        });
+        let mut all: Vec<Apart> = known.map(|x| x.0).collect();
+        if !new.is_empty() {
+            all.append(&mut new);
             all.sort_unstable();
             all.dedup();
         }
@@ -1061,15 +1078,23 @@ impl Path {
     /// Merges another way into this one; returns whether this changed.
     fn merge(&mut self, other: &Path) -> bool {
         let mut changed = false;
-        let apart = self.apart_on_both(other);
-        let only = self.only_on_both(other);
+        let differ = self.differ(other);
+        let apart = self.apart_on_both(other, &differ);
+        let only = self.only_on_both(other, &differ);
         // What is known about a value says nothing about paths without it.
         let same = self.ranges == other.ranges;
-        let (mine, theirs) = match same {
-            true => Default::default(),
-            false => (self.results_held(), other.results_held()),
+        let mut asked: Vec<Spot> = vec![];
+        if !same {
+            let differ = both(&self.ranges, &other.ranges).filter(|(_, a, b)| a != b);
+            let made = differ.map(|x| x.0).filter(|k| k.is_made());
+            asked.extend(made.map(Spot::root));
+            asked.sort_unstable();
+            asked.dedup();
+        }
+        let (mine, theirs) = (self.results_held(&asked), other.results_held(&asked));
+        let held = |k: Spot, by: &[bool]| {
+            !k.is_made() || asked.binary_search(&k.root()).is_ok_and(|i| by[i])
         };
-        let held = |k: Spot, by: &[Spot]| !k.is_made() || by.binary_search(&k.root()).is_ok();
         let mut ranges = vec![];
         for (k, a, b) in both(&self.ranges, &other.ranges).filter(|_| !same) {
             let r = match (a, b) {
@@ -1109,7 +1134,7 @@ impl Path {
             Vals::from(all)
         };
         let mut env = Vec::with_capacity(self.env.len().max(other.env.len()));
-        for (k, mine, theirs) in both(&self.env, &other.env) {
+        for (k, mine, theirs) in both(&self.env, &other.env).filter(|_| !differ.is_empty()) {
             let vals = match (mine, theirs) {
                 (Some(mine), Some(theirs)) if mine == theirs => {
                     env.push((k, *mine));
@@ -1162,7 +1187,9 @@ impl Path {
                 env.push((k, vals));
             }
         }
-        self.env = Table::sorted(env);
+        if !differ.is_empty() {
+            self.env = Table::sorted(env);
+        }
 
         for (k, o) in other.when.iter() {
             if !self.freed.contains(k) {
@@ -1224,7 +1251,7 @@ impl Path {
         let before = self.wiped.len();
         self.wiped.retain(|k, _| other.wiped.contains(k));
         changed |= self.wiped.len() != before;
-        if apart != self.apart {
+        if !Rc::ptr_eq(&apart, &self.apart) && apart != self.apart {
             self.apart = apart;
             changed = true;
         }
@@ -1245,10 +1272,10 @@ impl State {
     /// Adds a way through, merging it with one that freed the same things, or
     /// with the most similar if there are too many. Returns whether anything
     /// changed.
-    pub fn add(&mut self, p: Path, max: usize) -> bool {
+    pub fn add(&mut self, p: Cow<Path>, max: usize) -> bool {
         let told = max.min(TOLD_PATHS);
         let max = max.min(MANY_PLACES / p.env.len().max(1)).max(1);
-        if self.paths.contains(&p) {
+        if self.paths.contains(&*p) {
             return false;
         }
         // The smallest distance below `limit`, and the first path that has it.
@@ -1276,12 +1303,12 @@ impl State {
                 match pairs.min() {
                     None => return self.paths[i].merge(&p),
                     Some((_, i, j)) => {
-                        let q = std::mem::replace(&mut self.paths[j], p);
+                        let q = std::mem::replace(&mut self.paths[j], p.into_owned());
                         self.paths[i].merge(&q);
                     }
                 }
             }
-            _ => self.paths.push(p),
+            _ => self.paths.push(p.into_owned()),
         }
         true
     }
@@ -1295,7 +1322,7 @@ impl State {
     pub fn shrink(&mut self) {
         if self.is_crowded() {
             for p in std::mem::take(&mut self.paths) {
-                self.add(p, MAX_PATHS);
+                self.add(Cow::Owned(p), MAX_PATHS);
             }
         }
     }
@@ -1305,7 +1332,7 @@ impl Domain for State {
     fn join(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for p in &other.paths {
-            changed |= self.add(p.clone(), MAX_PATHS);
+            changed |= self.add(Cow::Borrowed(p), MAX_PATHS);
         }
         changed
     }
@@ -1314,7 +1341,7 @@ impl Domain for State {
     fn widen(&mut self, other: &Self) -> bool {
         let before = self.paths.clone();
         for p in std::mem::take(&mut self.paths) {
-            self.add(p, WIDE_PATHS);
+            self.add(Cow::Owned(p), WIDE_PATHS);
         }
         let start = self.paths.clone();
         for p in &other.paths {

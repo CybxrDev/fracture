@@ -10,7 +10,6 @@ use crate::program::expr::{stmt_exprs, strip_casts, term_expr, walk};
 use crate::program::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Steps before the search ends: only reached if everything is connected.
 const MAX_STEPS: usize = 400_000;
@@ -24,7 +23,7 @@ pub enum Node {
     Out(FnIdx, u32),
     Ret(FnIdx),
     Field(FieldId),
-    Global(Arc<str>),
+    Global(Name),
     /// Code outside the program that is given objects of this type.
     Outside(RecId),
 }
@@ -306,8 +305,8 @@ impl<'a> Spread<'a> {
             path = rest;
         }
         Some(match (path.last(), &p.root) {
-            (None, Root::Global(g)) => Node::Global(g.clone()),
-            (None, r) => Node::Var(f, r.clone(), None),
+            (None, Root::Global(g)) => Node::Global(*g),
+            (None, r) => Node::Var(f, *r, None),
             (Some(Proj::Field { record, name }), _) => {
                 Node::Field(self.world.names.field(record, name))
             }
@@ -355,7 +354,7 @@ impl<'a> Spread<'a> {
                     return;
                 };
                 let holder = Place {
-                    root: p.root.clone(),
+                    root: p.root,
                     path: p.path[..k].to_vec(),
                 };
                 if let Some(n) = self.node(f, &holder) {
@@ -404,7 +403,7 @@ impl<'a> Spread<'a> {
                                         flow(Some(Node::Out(g, i)), node(e), at, c, None);
                                     }
                                     a => {
-                                        let param = Root::Param(p.name.as_str().into());
+                                        let param = Root::Param(p.name);
                                         flow(
                                             node(a),
                                             Some(Node::Var(g, param, None)),
@@ -454,7 +453,7 @@ impl<'a> Spread<'a> {
     /// Where a variable still has the value it got there: blocks with the
     /// first and last statement.
     fn live(&mut self, f: FnIdx, root: &Root, spot: Option<Spot>) -> Rc<Vec<(u32, u32, u32)>> {
-        let key = (f, root.clone(), spot);
+        let key = (f, *root, spot);
         if let Some(l) = self.lives.get(&key) {
             return l.clone();
         }
@@ -490,7 +489,7 @@ impl<'a> Spread<'a> {
     /// The fields of an object that `f` sets through this variable.
     fn filled(&mut self, f: FnIdx, root: &Root, shape: &Shape) -> Mask {
         let view = self.view(f);
-        let first = view.origins.canon(Place::var(root.clone()));
+        let first = view.origins.canon(Place::var(*root));
         let fills = [Some(root), first.path.is_empty().then_some(&first.root)];
         let fills = fills.into_iter().flatten();
         fills
@@ -547,7 +546,7 @@ impl<'a> Spread<'a> {
                         let Some(p) = self.world.program.func(*f).params.get(*n as usize) else {
                             continue;
                         };
-                        let node = Node::Var(*f, Root::Param(p.name.as_str().into()), None);
+                        let node = Node::Var(*f, Root::Param(p.name), None);
                         self.arrive((node, i, false), g.unset & asked, later, how);
                     }
                     To::Stored(p) => {
@@ -601,7 +600,7 @@ impl<'a> Spread<'a> {
                 };
                 let e = Expr::Var {
                     scope: e.0,
-                    name: e.1.to_string(),
+                    name: *e.1,
                 };
                 let other = program.type_of(*f, &e).is_some_and(|t| {
                     let to = t.elem.as_ref().filter(|_| t.kind == TyKind::Ptr);
@@ -667,7 +666,7 @@ impl<'a> Spread<'a> {
             let (key, live) = match &stop.0 {
                 Node::Var(_, root, spot) => {
                     let live = self.live(f, root, *spot);
-                    (Node::Var(f, root.clone(), None), Some(live))
+                    (Node::Var(f, *root, None), Some(live))
                 }
                 n => (n.clone(), None),
             };
@@ -776,7 +775,7 @@ impl<'a> Spread<'a> {
             // A part of an embedded structure stands for all of it.
             let rest = &base.path[top(base).path.len()..];
             let (record, name) = match top_field(self.world.program, rest) {
-                Some((r, n)) => (r.clone(), n.clone()),
+                Some((r, n)) => (*r, *n),
                 None => names.field_name(x),
             };
             if *record == *shape.name {

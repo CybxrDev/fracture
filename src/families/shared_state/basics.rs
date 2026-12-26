@@ -389,12 +389,7 @@ fn origins(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Origins {
         .iter()
         .zip(0..)
         .filter(|(p, _)| p.ty.kind == TyKind::Ptr)
-        .map(|(p, i)| {
-            (
-                Root::Param(p.name.as_str().into()),
-                [Origin::Param(i)].into(),
-            )
-        })
+        .map(|(p, i)| (Root::Param(p.name), [Origin::Param(i)].into()))
         .collect();
     let mut copies: Vec<(Root, &Expr)> = vec![];
     for b in &func.blocks {
@@ -454,7 +449,7 @@ fn origins(program: &Program, f: FnIdx, done: &Summaries<Summary>) -> Origins {
             {
                 from.push(Origin::Other);
             }
-            let slot = out.entry(to.clone()).or_default();
+            let slot = out.entry(*to).or_default();
             for o in from {
                 changed |= slot.insert(o);
             }

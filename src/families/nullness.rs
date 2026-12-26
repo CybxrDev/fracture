@@ -709,13 +709,13 @@ impl Analysis for Nulls<'_> {
         let mut ints = consts::Ints::default();
         for (p, given) in self.program.func(f).params.iter().zip(&self.given) {
             if let (TyKind::Int, Some(given)) = (p.ty.kind, given) {
-                let place = Place::var(Root::Param(p.name.as_str().into()));
+                let place = Place::var(Root::Param(p.name));
                 ints.set(place, given.clone());
             }
         }
         for (p, i) in self.program.func(f).params.iter().zip(0..) {
             if p.ty.kind == TyKind::Ptr {
-                let place = Place::var(Root::Param(p.name.as_str().into()));
+                let place = Place::var(Root::Param(p.name));
                 vals.set(place, vec![Src::Param(i)]);
             }
         }
@@ -959,7 +959,7 @@ impl<'a> Matcher<'a, '_> {
         Subject::Param {
             func: func.id.clone(),
             index: i,
-            name: func.params[i as usize].name.clone(),
+            name: func.params[i as usize].name.to_string(),
         }
     }
 

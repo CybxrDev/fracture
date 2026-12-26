@@ -19,8 +19,8 @@ const MAX_KEPT: usize = 8;
 /// A field, by record and name, or a whole global.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Cell {
-    Field(String, String),
-    Global(String),
+    Field(Name, Name),
+    Global(Name),
 }
 
 /// What a function that does nothing but read looks at.
@@ -300,11 +300,11 @@ fn look(program: &Program, f: FnIdx, e: &Expr, out: &mut Reads) -> bool {
 /// The name of the memory an lvalue stands for.
 fn cell_of(e: &Expr) -> Option<Cell> {
     match e {
-        Expr::Field { record, name, .. } => Some(Cell::Field(record.clone(), name.clone())),
+        Expr::Field { record, name, .. } => Some(Cell::Field(*record, *name)),
         Expr::Var {
             scope: Scope::Global,
             name,
-        } => Some(Cell::Global(name.clone())),
+        } => Some(Cell::Global(*name)),
         _ => None,
     }
 }
@@ -368,8 +368,8 @@ fn exposed(program: &Program, f: FnIdx) -> HashSet<Root> {
     let locals = func.locals.iter().filter(whole);
     let params = func.params.iter().filter(whole);
     let mut out: HashSet<Root> = locals
-        .map(|v| Root::Local(v.name.as_str().into()))
-        .chain(params.map(|v| Root::Param(v.name.as_str().into())))
+        .map(|v| Root::Local(v.name))
+        .chain(params.map(|v| Root::Param(v.name)))
         .collect();
     for b in &func.blocks {
         let stmts = b.stmts.iter().flat_map(stmt_exprs);

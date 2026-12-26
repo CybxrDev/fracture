@@ -36,7 +36,7 @@ pub struct Slot(Arc<Fields>);
 
 struct Fields {
     number: u32,
-    root: Option<Arc<str>>,
+    root: Option<Name>,
     path: Vec<Proj>,
 }
 
@@ -44,7 +44,7 @@ type Known = HashMap<Vec<Proj>, Slot>;
 
 thread_local! {
     /// The slots of the program being analysed, by root.
-    static KNOWN: RefCell<HashMap<Option<Arc<str>>, Known>> = RefCell::default();
+    static KNOWN: RefCell<HashMap<Option<Name>, Known>> = RefCell::default();
     static COUNT: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -71,10 +71,10 @@ impl std::hash::Hash for Slot {
 }
 
 impl Slot {
-    fn at(root: Option<&Arc<str>>, path: &[Proj]) -> Slot {
+    fn at(root: Option<&Name>, path: &[Proj]) -> Slot {
         KNOWN.with_borrow_mut(|all| {
             let root = root.cloned();
-            let known = all.entry(root.clone()).or_default();
+            let known = all.entry(root).or_default();
             if let Some(s) = known.get(path) {
                 return s.clone();
             }
@@ -184,11 +184,11 @@ pub struct Facts {
     /// Pointer variables that only ever point to one place.
     targets: HashMap<Root, Place>,
     /// Local variables that are no closed objects.
-    open: HashSet<Arc<str>>,
-    names: Vec<Arc<str>>,
+    open: HashSet<Name>,
+    names: Vec<Name>,
     pub params: Vec<Points>,
     /// Answers of [`Facts::name`].
-    named: RefCell<HashMap<Place, Option<Named>>>,
+    named: RefCell<HashMap<Place, Option<Named>, Fast>>,
 }
 
 fn all_fields(path: &[Proj]) -> bool {
@@ -239,7 +239,7 @@ impl Facts {
             return None;
         }
         let p = Place {
-            root: root.clone(),
+            root: *root,
             path: path.to_vec(),
         };
         if let Some(known) = self.named.borrow().get(&p) {
@@ -321,7 +321,7 @@ struct Builder<'a> {
     /// The object inside a parameter's that a function returns.
     returns: Vec<Option<(u32, Vec<Proj>)>>,
     /// The structures each parameter is used as.
-    types: Vec<Vec<BTreeSet<String>>>,
+    types: Vec<Vec<BTreeSet<Name>>>,
     loose: HashSet<Slot>,
     changed: bool,
 }
@@ -377,7 +377,7 @@ impl Builder<'_> {
         let start = start.map_or(0, |i| i + 1);
         match &p.root {
             Root::Local(n) if start == 0 => {
-                self.changed |= facts.open.insert(n.clone());
+                self.changed |= facts.open.insert(*n);
                 return;
             }
             r @ Root::Param(_) if start == 1 && p.path[0] == Proj::Deref => {
@@ -513,7 +513,7 @@ impl Builder<'_> {
         };
         let mut kept: Vec<Target> = vec![];
         let mut returned: Option<Target> = None;
-        let mut types: Vec<(Place, BTreeSet<String>)> = vec![];
+        let mut types: Vec<(Place, BTreeSet<Name>)> = vec![];
         for b in &func.blocks {
             let exprs = b.stmts.iter().flat_map(stmt_exprs);
             for e in exprs.chain(term_expr(&b.term)) {
@@ -522,7 +522,7 @@ impl Builder<'_> {
                         kept.push(self.target(f, base))
                     }
                     Expr::Field { base, record, .. } => {
-                        types.extend(Place::of(base).map(|p| (p, [record.clone()].into())))
+                        types.extend(Place::of(base).map(|p| (p, [*record].into())))
                     }
                     Expr::Bin { op, l, r } if op == "+" || op == "-" => {
                         for e in [l, r] {

@@ -202,7 +202,7 @@ impl HandleMatcher<'_, '_> {
                     if closed.at == at && n.closes && looked_at(at) {
                         factors.push(("the same call is repeated, and its result is used", 0.6));
                     }
-                    if n.closes && n.kind.as_ref() != "fd" {
+                    if n.closes && n.kind != "fd" {
                         factors.push(("closing it twice is often harmless", 0.6));
                     }
                     let new = Fallen {
@@ -508,7 +508,7 @@ impl<'a> HabitMatcher<'a, '_> {
                         .func(f)
                         .params
                         .get(i as usize)
-                        .map(|p| p.name.clone()),
+                        .map(|p| p.name.to_string()),
                     None => None,
                 };
                 Subject::Param {

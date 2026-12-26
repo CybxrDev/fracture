@@ -1043,7 +1043,7 @@ fn report_argv(program: &Program, u: &argv::Use, store: &mut Store) {
             path: what.clone(),
         },
         Predicate::Bounded {
-            by: Some(argc.clone()),
+            by: Some(argc.to_string()),
         },
         format!("`main` assumes that the argument `{what}` was given"),
         loc,
@@ -1060,7 +1060,7 @@ fn report_argv(program: &Program, u: &argv::Use, store: &mut Store) {
                 path: what.clone(),
             },
             Predicate::Bounded {
-                by: Some(argc.clone()),
+                by: Some(argc.to_string()),
             },
             format!("`main` has tested `{argc}` before it reads `{what}`"),
         );
@@ -1085,7 +1085,7 @@ fn report_argv(program: &Program, u: &argv::Use, store: &mut Store) {
         Subject::Param {
             func: func.id.clone(),
             index: 0,
-            name: argc.clone(),
+            name: argc.to_string(),
         },
         Predicate::Untrusted {
             source: "command line".into(),

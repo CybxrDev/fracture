@@ -133,11 +133,11 @@ impl Domain for State {
 }
 
 /// A field by record and name.
-type FieldId = (String, String);
+type FieldId = (Name, Name);
 
 fn field_id(p: &Place) -> Option<FieldId> {
     match p.path.last()? {
-        Proj::Field { record, name } => Some((record.to_string(), name.to_string())),
+        Proj::Field { record, name } => Some((*record, *name)),
         _ => None,
     }
 }
@@ -777,7 +777,7 @@ impl<'a> Track<'a> {
                     };
                     if !left.iter().any(|x| x.from == from) {
                         left.push(Left {
-                            length: length.clone(),
+                            length: length,
                             buffer,
                             from,
                         });
@@ -875,8 +875,7 @@ impl Analysis for Track<'_> {
                         plus: [Len::Param(i)].into(),
                         ..Value::default()
                     };
-                    st.vals
-                        .set(Place::var(Root::Param(p.name.as_str().into())), v);
+                    st.vals.set(Place::var(Root::Param(p.name)), v);
                 }
             }
         }

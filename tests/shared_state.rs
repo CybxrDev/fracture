@@ -164,7 +164,10 @@ fn a_model_can_describe_foreign_locks() {
 #[test]
 fn one_forgotten_lock_is_one_finding() {
     let r = scan("one_call.c");
-    let by_log = r.findings.iter().filter(|f| short(&f.violator) == "zone_log");
+    let by_log = r
+        .findings
+        .iter()
+        .filter(|f| short(&f.violator) == "zone_log");
     assert_eq!(by_log.count(), 1);
 }
 

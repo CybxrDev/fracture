@@ -125,7 +125,7 @@ fn either(a: &Rc<Vec<Outcome>>, b: &Rc<Vec<Outcome>>) -> Option<Rc<Vec<Outcome>>
     }
     let mut out = a.to_vec();
     for c in b.iter().filter(|c| !a.contains(c)) {
-        if a.iter().any(|o| !o.when.intersect(&c.when).is_empty()) {
+        if a.iter().any(|o| o.when.meets(&c.when)) {
             return None;
         }
         out.push(c.clone());
@@ -219,10 +219,10 @@ impl Owner {
     fn of(place: &Place) -> Owner {
         match place.path.iter().rposition(|p| *p == Proj::Deref) {
             Some(n) => Owner::Pointer(Place {
-                root: place.root.clone(),
+                root: place.root,
                 path: place.path[..n].to_vec(),
             }),
-            None => Owner::Variable(Place::var(place.root.clone())),
+            None => Owner::Variable(Place::var(place.root)),
         }
     }
 
@@ -262,7 +262,7 @@ pub struct Access {
 impl Access {
     pub fn object(&self) -> Place {
         Place {
-            root: self.place.root.clone(),
+            root: self.place.root,
             path: self.place.path[..self.object].to_vec(),
         }
     }
@@ -413,7 +413,7 @@ impl<'a> Tracker<'a> {
                 let r = p.ty.elem.as_ref().and_then(|t| t.record.as_deref());
                 r.is_some_and(|r| self.names.is_home_made(r))
             })
-            .map(|p| Place::var(Root::Param(p.name.as_str().into())).then(Proj::Deref))
+            .map(|p| Place::var(Root::Param(p.name)).then(Proj::Deref))
             .filter(|p| out.sets_up.iter().any(|l| l.is_within(p)))
             .collect();
         out.sets_up.extend(whole);
@@ -481,7 +481,7 @@ impl<'a> Tracker<'a> {
             let mut out = vec![];
             for (value, set) in [(1, holds.clone()), (0, holds.complement())] {
                 for c in &cases {
-                    if !c.when.intersect(&set).is_empty() {
+                    if c.when.meets(&set) {
                         out.push(Outcome {
                             when: Ranges::single(value),
                             ..c.clone()
@@ -529,7 +529,7 @@ impl<'a> Tracker<'a> {
         let Some(p) = func.params.first() else {
             return vec![];
         };
-        let lock = Place::var(Root::Param(p.name.as_str().into())).then(Proj::Deref);
+        let lock = Place::var(Root::Param(p.name)).then(Proj::Deref);
         let outcome = |when, h: Option<Hold>| Outcome {
             when,
             effects: h.into_iter().map(|h| (lock.clone(), h)).collect(),
@@ -861,7 +861,7 @@ impl<'a> Tracker<'a> {
             if !matches!(p.root, Root::Global(_))
                 && !p.path.contains(&Proj::Deref)
                 && !matches!(p.path.first(), Some(Proj::Index(_)))
-                && !st.shown.contains(&Place::var(p.root.clone()))
+                && !st.shown.contains(&Place::var(p.root))
                 && !matches!(&p.root, Root::Local(n) if self.statics.contains(&**n))
             {
                 continue;
@@ -874,7 +874,7 @@ impl<'a> Tracker<'a> {
                 continue;
             }
             let owner = Owner::of(&Place {
-                root: place.root.clone(),
+                root: place.root,
                 path: place.path[..object].to_vec(),
             });
             out.accesses.push(Access {
@@ -1171,7 +1171,7 @@ impl Analysis for Tracker<'_> {
         };
         let left: Vec<Outcome> = cases
             .into_iter()
-            .filter(|c| !c.when.intersect(&allowed).is_empty())
+            .filter(|c| c.when.meets(&allowed))
             .collect();
         let locks: BTreeSet<&Place> = left
             .iter()

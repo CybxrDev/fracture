@@ -70,9 +70,7 @@ impl State {
                 changed = true;
             }
         }
-        changed |= self
-            .known
-            .join_with(&o.known, |a, b| (a == b).then(|| a.copied()).flatten());
+        changed |= self.known.join_with(&o.known, |_, _| None);
         let lost = self.lost || o.lost || self.skew != o.skew || self.apart != o.apart;
         changed |= lost != self.lost;
         self.lost = lost;

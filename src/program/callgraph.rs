@@ -5,14 +5,13 @@ use super::models::ContextKind;
 use super::{FnIdx, Place, Point, Program, ProgramSet, Root};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 
 /// A function that can be called: defined in the program, or a library
 /// function known only by name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FnRef {
     Def(FnIdx),
-    Lib(Arc<str>),
+    Lib(Name),
 }
 
 impl FnRef {

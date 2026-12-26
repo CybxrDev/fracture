@@ -4,16 +4,16 @@
 use super::memory::*;
 use super::spot::{Spot, Step as To};
 use super::table::Table;
-use super::vals::{Fast, Limits, Vals};
+use super::vals::{Limits, Vals};
 use crate::ir::*;
 use crate::program::expr::{const_int, dereferenced, stmt_exprs, strip_casts, term_expr};
 use crate::program::flow::EdgeKind;
 use crate::program::models::{FnModel, NullKind, Sink, SinkRole};
 use crate::program::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Outcomes kept per function.
 const MAX_OUTCOMES: usize = 4;
@@ -197,7 +197,7 @@ const MAX_SEEN: usize = 2_000_000;
 /// Syntactic facts about one function.
 #[derive(Default)]
 struct Facts {
-    statics: HashSet<String>,
+    statics: HashSet<Name>,
     /// Fields and globals counted down in it.
     counts: HashSet<Vec<String>>,
 }
@@ -249,7 +249,7 @@ impl<'a, 's> Tracker<'a, 's> {
         let func = self.program.func(f);
         let mut out = Facts::default();
         for v in func.locals.iter().filter(|v| v.is_static) {
-            out.statics.insert(v.name.clone());
+            out.statics.insert(v.name);
         }
         for s in func.blocks.iter().flat_map(|b| &b.stmts) {
             match &s.kind {
@@ -284,7 +284,7 @@ impl<'a, 's> Tracker<'a, 's> {
         let p = Place::of(e)?;
         match &p.root {
             // Shared between calls, like a global.
-            Root::Local(n) if self.facts(f).statics.contains(&**n) => {
+            Root::Local(n) if self.facts(f).statics.contains(n) => {
                 let id = format!("{}::{n}", self.program.func(f).id);
                 Some(Spot::var(Root::Global(id.into())))
             }
@@ -410,8 +410,8 @@ impl<'a, 's> Tracker<'a, 's> {
         let func = self.program.func(f);
         let p = p.place();
         let mut ty = match &p.root {
-            Root::Param(n) => func.params.iter().find(|v| v.name == **n).map(|v| &v.ty),
-            Root::Local(n) => func.locals.iter().find(|v| v.name == **n).map(|v| &v.ty),
+            Root::Param(n) => func.params.iter().find(|v| v.name == *n).map(|v| &v.ty),
+            Root::Local(n) => func.locals.iter().find(|v| v.name == *n).map(|v| &v.ty),
             Root::Global(n) => self.program.global(n).map(|g| &g.ty),
             Root::Temp(_) => None,
         };
@@ -420,7 +420,7 @@ impl<'a, 's> Tracker<'a, 's> {
                 Proj::Deref | Proj::Index(_) => ty.and_then(|t| t.elem.as_deref()),
                 Proj::Field { record, name } => {
                     let fields = &self.program.record(record)?.fields;
-                    fields.iter().find(|x| x.name == **name).map(|x| &x.ty)
+                    fields.iter().find(|x| x.name == *name).map(|x| &x.ty)
                 }
             };
         }
@@ -505,13 +505,13 @@ impl<'a, 's> Tracker<'a, 's> {
                         record: record.name.as_str().into(),
                         name: x.name.as_str().into(),
                     };
-                    parts.push((part.clone(), p.read((*from).then(part)).to_vec()));
+                    parts.push((part, p.read((*from).then(part)).to_vec()));
                 }
             }
             for l in &to {
                 p.erase(*l);
                 for (part, vals) in &parts {
-                    p.write((*l).then(part.clone()), vals.clone());
+                    p.write((*l).then(*part), vals.clone());
                 }
             }
             return;
@@ -654,7 +654,7 @@ impl<'a, 's> Tracker<'a, 's> {
         self.store(at.func, p, &to, vals);
     }
 
-    fn call_library(&self, at: Point, call: Call, name: &Arc<str>, before: &Path) -> Vec<Path> {
+    fn call_library(&self, at: Point, call: Call, name: &Name, before: &Path) -> Vec<Path> {
         let f = at.func;
         let model = self.program.models.get(name);
         let none = FnModel::default();
@@ -826,7 +826,7 @@ impl<'a, 's> Tracker<'a, 's> {
                     _ => self.plain_locs(f, a, p),
                 }
             }
-            _ => vec![Spot::var(place.root.clone())],
+            _ => vec![Spot::var(place.root)],
         };
         for step in path {
             locs = match step {
@@ -840,7 +840,7 @@ impl<'a, 's> Tracker<'a, 's> {
                     .into_iter()
                     .filter_map(|l| Val::live(address(l)).element(*i))
                     .collect(),
-                step => locs.into_iter().map(|l| l.then(step.clone())).collect(),
+                step => locs.into_iter().map(|l| l.then(*step)).collect(),
             };
         }
         let mut vals = read_all(p, locs.iter().copied());
@@ -1265,7 +1265,7 @@ impl<'a, 's> Tracker<'a, 's> {
                     if !left.is_empty() {
                         events.push((at, Event::Leaves(left)));
                     }
-                    exits.add(self.at_exit(f, value.as_ref(), p), MAX_OUTCOMES);
+                    exits.add(Cow::Owned(self.at_exit(f, value.as_ref(), p)), MAX_OUTCOMES);
                 }
             }
         });
@@ -1281,7 +1281,7 @@ impl<'a, 's> Tracker<'a, 's> {
                 _ => None,
             });
             let ret = ret.into_iter().map(|v| {
-                let r = p.range(&v);
+                let r = p.range(&v).into_owned();
                 (v, r)
             });
             let ret = ret.collect();
@@ -1545,7 +1545,7 @@ fn same_ends(after: Vec<(End, Path)>) -> Vec<Path> {
     let all = MAX_PATHS.min((MANY_PLACES / places).max(TOLD_PATHS));
     for (end, p) in after {
         let same = ends.entry(end).or_default();
-        same.add(p, (all / number).max(1));
+        same.add(Cow::Owned(p), (all / number).max(1));
     }
     ends.into_values().flat_map(|x| x.paths).collect()
 }
@@ -1657,7 +1657,7 @@ type Known = (Vec<Spot>, Vec<Val>);
 fn happens(when: &When, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> bool {
     when.iter().all(|(q, r)| {
         let known = translate(*q);
-        known.1.iter().any(|v| !p.range(v).intersect(r).is_empty())
+        known.1.iter().any(|v| p.range(v).meets(r))
     })
 }
 
@@ -1677,7 +1677,7 @@ fn ours(when: &When, translate: &dyn Fn(Spot) -> Rc<Known>) -> When {
 fn possible(o: &Outcome, p: &Path, translate: &dyn Fn(Spot) -> Rc<Known>) -> bool {
     o.given.iter().all(|(q, r)| {
         let known = translate(*q);
-        known.1.iter().any(|v| !p.range(v).intersect(r).is_empty())
+        known.1.iter().any(|v| p.range(v).meets(r))
     })
 }
 
@@ -1830,10 +1830,13 @@ impl Analysis for Tracker<'_, '_> {
         }
     }
 
+    fn leave(&self, st: &mut State) {
+        st.paths.iter_mut().for_each(Path::collect);
+    }
+
     fn edge(&self, edge: &Edge, st: &mut State) -> bool {
         let f = edge.from.func;
         st.paths.retain_mut(|p| {
-            p.collect();
             let Some((e, allowed)) = edge.values() else {
                 return match &edge.kind {
                     EdgeKind::Cond(t) => self.compare(f, t, p),
@@ -1850,7 +1853,7 @@ impl Analysis for Tracker<'_, '_> {
             let e = strip_casts(e);
             let vals = self.eval(f, e, p);
             let mut left = vals.clone();
-            left.retain(|v| !p.range(v).intersect(&allowed).is_empty());
+            left.retain(|v| p.range(v).meets(&allowed));
             self.note_count(f, e, &left, p);
             match &left[..] {
                 [] => return false,

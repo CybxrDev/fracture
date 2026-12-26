@@ -56,7 +56,7 @@ fn non_negatives() -> Ranges {
 }
 
 fn overlap(a: &Ranges, b: &Ranges) -> bool {
-    !a.intersect(b).is_empty()
+    a.meets(b)
 }
 
 /// One value stands for a set in messages and questions: the one nearest 0.
@@ -166,9 +166,6 @@ impl flow::Domain for State {
     fn join(&mut self, other: &Self) -> bool {
         let mut changed = self.aliases.join(&other.aliases);
         changed |= self.vals.join_with(&other.vals, |a, b| {
-            if a == b {
-                return a.cloned();
-            }
             let unknown = vec![Atom::new(Origin::Other, Ranges::all())];
             let mut all = a.unwrap_or(&unknown).clone();
             all.extend(b.unwrap_or(&unknown).iter().cloned());
@@ -560,7 +557,7 @@ impl<'a> Values<'a> {
             });
         }
         let params = func.params.iter().enumerate();
-        let places = params.map(|(i, p)| (i, Place::var(Root::Param(p.name.as_str().into()))));
+        let places = params.map(|(i, p)| (i, Place::var(Root::Param(p.name))));
         places.filter(|(_, p)| !changed.contains(p)).collect()
     }
 
@@ -702,7 +699,7 @@ impl<'a> Values<'a> {
         // Variables computed from each of the two, in any number of steps.
         let mut from: [BTreeSet<Root>; 2] = Default::default();
         for (set, p) in from.iter_mut().zip(&func.params) {
-            set.insert(Root::Param(p.name.as_str().into()));
+            set.insert(Root::Param(p.name));
         }
         let mentions = |e: &Expr, set: &BTreeSet<Root>| {
             let mut found = false;
@@ -731,7 +728,7 @@ impl<'a> Values<'a> {
                 };
                 for set in &mut from {
                     if sources.iter().any(|e| mentions(e, set)) {
-                        grown |= set.insert(root.clone());
+                        grown |= set.insert(root);
                     }
                 }
             }
@@ -1949,10 +1946,10 @@ fn points(program: &Program, f: FnIdx) -> impl Iterator<Item = (Point, &Stmt)> {
 fn shared_name(p: &Place) -> Option<Vec<Proj>> {
     let element = |p: &&Proj| matches!(p, Proj::Index(_));
     match (p.path.iter().rev().find(|p| !element(p)), &p.root) {
-        (Some(f @ Proj::Field { .. }), _) => Some(vec![f.clone()]),
+        (Some(f @ Proj::Field { .. }), _) => Some(vec![*f]),
         (None, Root::Global(g)) => Some(vec![Proj::Field {
             record: "".into(),
-            name: g.clone(),
+            name: *g,
         }]),
         _ => None,
     }
