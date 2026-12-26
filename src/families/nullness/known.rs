@@ -177,6 +177,13 @@ pub fn object_was_tested(func: &Function, e: &Expr, to: u32) -> bool {
     })
 }
 
+/// The same for an object by its name: something in it was looked at.
+pub fn content_of_was_tested(func: &Function, object: &Place, to: u32) -> bool {
+    (0..func.blocks.len() as u32).any(|b| {
+        b != to && tests_content(&func.blocks[b as usize], object) && unavoidable(func, b, to)
+    })
+}
+
 /// Whether an integer passed to `target`, such as an index, was tested on the
 /// way to `call`. The function then has no reason to refuse it.
 pub fn index_was_tested(program: &Program, call: Point, target: &FnRef) -> bool {

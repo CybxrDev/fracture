@@ -15,6 +15,7 @@
 
 pub mod callgraph;
 pub mod consts;
+pub mod effects;
 pub mod expr;
 mod fatal;
 pub mod flow;
@@ -37,6 +38,7 @@ pub use summary::{summarize, Summaries};
 use crate::ir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Index of a function defined in the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -97,9 +99,16 @@ pub struct Program {
     /// Calls that end the process by raising a signal.
     fatal: HashSet<Point>,
     calls: CallGraph,
+    /// Worked out when first asked for.
+    effects: OnceLock<effects::AllEffects>,
 }
 
 impl Program {
+    /// What each function leaves behind.
+    pub fn effects(&self) -> &effects::AllEffects {
+        self.effects.get_or_init(|| effects::AllEffects::new(self))
+    }
+
     /// Links complete units. For large projects feed a [`Linker`] one unit at
     /// a time instead, so duplicates are dropped early.
     pub fn new(units: impl IntoIterator<Item = Unit>, models: Models) -> Program {
@@ -566,6 +575,7 @@ impl Linker {
             ambiguous: self.ambiguous,
             temps: vec![],
             calls: CallGraph::default(),
+            effects: OnceLock::new(),
         };
         program.temps = program.functions.iter().map(temp_origins).collect();
         program.calls = callgraph::build(&program);

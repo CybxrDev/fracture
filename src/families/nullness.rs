@@ -11,11 +11,14 @@
 //! * Within one function: a local that starts as NULL is followed where it may
 //!   not have been set yet. This is weak, unless the only thing that guards it
 //!   can be true before anything was set.
+//! * Between functions: a field that is NULL in a new object, which others test
+//!   (`fields`). Mostly weak, since how far the object got is not followed.
 //!
 //! NULLs that only appear when memory runs out are kept apart from ordinary
 //! ones ("not found"), because they matter much less. So are those for extreme
 //! input.
 
+mod fields;
 mod known;
 
 use super::{one_cause, FamilyAnalysis, Store};
@@ -904,6 +907,7 @@ impl FamilyAnalysis for Nullness {
             seen: BTreeSet::new(),
             followed: BTreeSet::new(),
             found: vec![],
+            fields: fields::Fields::default(),
         };
         m.assume_params();
         for (f, _) in program.functions() {
@@ -938,6 +942,7 @@ struct Matcher<'a, 'b> {
     /// Locals reported as possibly still NULL, and whether by a guard.
     followed: BTreeSet<(FnIdx, Place, bool)>,
     found: Vec<Candidate>,
+    fields: fields::Fields,
 }
 
 impl<'a> Matcher<'a, '_> {
@@ -998,7 +1003,9 @@ impl<'a> Matcher<'a, '_> {
 
     fn visit(&mut self, at: Point, step: Step, st: &State) {
         let nulls = self.nulls;
-        for u in nulls.uses(at, step) {
+        let uses = nulls.uses(at, step);
+        self.fields.visit(nulls, at, step, st, &uses);
+        for u in uses {
             let srcs = nulls.eval(at.func, u.ptr, st);
             let mixed = srcs.len() > 1;
             let call = |block, stmt| Point {
@@ -1580,6 +1587,8 @@ impl<'a> Matcher<'a, '_> {
             }
             self.store.report(finding);
         }
+        drop(tested);
+        self.fields.report(self.nulls, self.store);
     }
 }
 

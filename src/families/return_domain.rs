@@ -13,9 +13,14 @@
 //! function called has failed. The tests of a caller split all integers into
 //! cells; a failure value is lost if its cell is the open-ended "anything
 //! else" one. What the caller itself then returns decides doubtful cases.
+//!
+//! Two more ways to miss a failure have a file each: `ignored` for results
+//! nobody looks at, `unread` for callbacks that ignore the status they get.
 
 mod dropped;
+mod ignored;
 mod text;
+mod unread;
 mod wanted;
 
 use super::{one_cause, FamilyAnalysis, Store};
@@ -1393,6 +1398,8 @@ impl FamilyAnalysis for ReturnDomain {
         for (f, _) in program.functions() {
             m.function(f);
         }
+        m.ignored();
+        m.unread();
         let Matcher { uses, store, .. } = m;
         let shared = assignments(program);
         dropped::run(program, &uses, &shared, store);
@@ -1787,7 +1794,7 @@ impl<'a> Matcher<'a, '_> {
         self.store.report(finding);
     }
 
-    /// Records assumptions that hold, and results nobody looks at.
+    /// Records assumptions that hold.
     fn record(&mut self, at: Point, targets: &[&'a Target]) {
         let program = self.program();
         let u = self.uses[&at].clone();
@@ -1806,9 +1813,6 @@ impl<'a> Matcher<'a, '_> {
             func: provider.clone(),
         };
         if u.tests.is_empty() {
-            if u.is_ignored() && !u.failing && t.func.def().is_some() {
-                self.ignored(at, t, subject);
-            }
             return;
         }
         let covered = known.iter().all(|(_, d)| {
@@ -1846,69 +1850,6 @@ impl<'a> Matcher<'a, '_> {
             .collect();
         let id = self.store.assume(a);
         self.store.settle(&id, &ids, Status::Satisfied);
-    }
-
-    /// The result of the call at `at` is never read. That assumes it cannot
-    /// fail, which matters if other callers think otherwise.
-    fn ignored(&mut self, at: Point, t: &Target, subject: Subject) {
-        let (mut total, mut checked) = (0u32, 0u32);
-        for p in self.peers(at, &t.func).filter(|p| !p.failing || p.checks()) {
-            total += 1;
-            checked += u32::from(p.checks());
-        }
-        if checked == 0 {
-            return;
-        }
-        let program = self.program();
-        let holder = program.func(at.func).id.as_str();
-        let provider = program.name(&t.func).to_string();
-        let (caller, callee) = (short(holder), short(&provider));
-        let ratio = f64::from(checked) / f64::from(total);
-        let loc = program.loc(at);
-        let mut a = Assumption::new(
-            Family::ReturnDomain,
-            holder,
-            subject,
-            Predicate::Values { ranges: vec![] },
-            format!("`{caller}` assumes `{callee}` does not fail"),
-            loc,
-        );
-        a.evidence
-            .push(Evidence::new(loc, holder, "ignores the result"));
-        a.confidence = t.confidence * (0.2 + 0.4 * ratio);
-        let evidence = a.evidence.clone();
-        let assumption = self.store.assume(a);
-        let guarantee = self.guarantee(&t.func);
-        if checked < 3 || ratio < 0.8 {
-            let ids: Vec<String> = guarantee.into_iter().collect();
-            self.store.settle(&assumption, &ids, Status::Unknown);
-            return;
-        }
-        let fail = self.values.domain(&t.func).fail.clone();
-        let lost = describe(&fail);
-        let mut finding = Finding::new(
-            Family::ReturnDomain,
-            &assumption,
-            guarantee.into_iter().collect(),
-            holder,
-            format!("`{caller}` ignores the result of `{callee}`, which other callers check"),
-            format!(
-                "`{callee}` returns {lost} on failure. `{caller}` does not look at the result, \
-                 so it goes on as if the call had worked."
-            ),
-        );
-        finding.cwe = Some(252);
-        finding.path = self.origin(t, sample(&fail), &[]);
-        finding.path.extend(evidence);
-        finding.factor("ignored on purpose or by mistake", 0.5);
-        finding.factor(
-            format!("{checked} of {total} other callers check it"),
-            ratio,
-        );
-        if t.confidence < 1.0 {
-            finding.factor("certainty of the call targets", t.confidence);
-        }
-        self.store.report(finding);
     }
 
     /// What `f` returns on failure; `None` if that is not known.
