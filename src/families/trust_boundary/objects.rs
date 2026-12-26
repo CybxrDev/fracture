@@ -186,6 +186,8 @@ pub struct Facts {
     /// Local variables that are no closed objects.
     open: HashSet<Name>,
     names: Vec<Name>,
+    /// Local variables that one statement sets.
+    fixed: HashSet<Name>,
     pub params: Vec<Points>,
     /// Answers of [`Facts::name`].
     named: RefCell<HashMap<Place, Option<Named>, Fast>>,
@@ -195,7 +197,30 @@ fn all_fields(path: &[Proj]) -> bool {
     path.iter().all(|p| matches!(p, Proj::Field { .. }))
 }
 
+/// The local variables that one statement of a function names as its target.
+fn set_once(func: &Function) -> HashSet<Name> {
+    let mut sets: HashMap<Name, u32> = HashMap::new();
+    for s in func.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StmtKind::Assign { dst, .. } | StmtKind::Call { dst: Some(dst), .. } = &s.kind {
+            if let Expr::Var {
+                scope: Scope::Local,
+                name,
+            } = dst
+            {
+                *sets.entry(*name).or_default() += 1;
+            }
+        }
+    }
+    let once = sets.into_iter().filter(|(_, n)| *n == 1);
+    once.map(|(name, _)| name).collect()
+}
+
 impl Facts {
+    /// Whether a local variable gets its value from one statement.
+    pub fn is_fixed(&self, r: &Root) -> bool {
+        matches!(r, Root::Local(n) if self.fixed.contains(n))
+    }
+
     fn param(&self, r: &Root) -> Option<usize> {
         let Root::Param(n) = r else { return None };
         self.names.iter().position(|x| x == n)
@@ -746,6 +771,7 @@ impl Objects {
                 targets: HashMap::new(),
                 open: statics.map(|v| v.name.as_str().into()).collect(),
                 names: func.params.iter().map(|p| p.name.as_str().into()).collect(),
+                fixed: set_once(func),
                 params: vec![own; func.params.len()],
                 named: RefCell::default(),
             }

@@ -15,7 +15,8 @@
 //!
 //! [`taint`] follows values inside one function and records what passes
 //! between functions, by argument, result or structure field. [`trace`] then
-//! connects sources to uses, which need not share a call path.
+//! connects sources to uses, which need not share a call path. [`fields`]
+//! knows beforehand which structure fields every store keeps small.
 //!
 //! Some assumptions about bounds are not about one value but about a shape of
 //! code: room for one more element in every round of a loop ([`growth`]), a
@@ -24,6 +25,7 @@
 //! it is known what is untrusted.
 
 mod argv;
+mod fields;
 mod growth;
 mod limits;
 mod loops;
@@ -42,6 +44,7 @@ use crate::program::expr::{show, stmt_exprs, strip_casts, term_expr};
 use crate::program::models::SinkRole;
 use crate::program::*;
 use argv::Reached;
+use fields::Fields;
 use objects::Objects;
 use shapes::Shapes;
 use std::cell::RefCell;
@@ -150,6 +153,7 @@ impl FamilyAnalysis for TrustBoundary {
         let built = taint::built(program);
         let tables = taint::tables(program);
         let objects = Objects::new(program);
+        let fields = Fields::new(program, &built);
         let mut shapes = Shapes::of(program);
         // A function is analysed again whenever something it uses has changed,
         // so what its last round finds is final, unless a recursion is cut off
@@ -164,6 +168,7 @@ impl FamilyAnalysis for TrustBoundary {
                 summaries: done,
                 shared: &shared,
                 objects: &objects,
+                fields: &fields,
             };
             let uses = &mut found[f.0 as usize];
             uses.clear();
@@ -180,6 +185,7 @@ impl FamilyAnalysis for TrustBoundary {
             summaries: &summaries,
             shared: &shared,
             objects: &objects,
+            fields: &fields,
         };
         let names = |u: &Use| -> Vec<Node> {
             let all = u.val.sources().map(|(s, _)| node(u.at.func, s));

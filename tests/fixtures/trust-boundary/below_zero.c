@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint32_t count(FILE *f) {
     uint32_t n;
@@ -77,4 +78,26 @@ long body_of_some(FILE *f) {
         return -1;
     memcpy(out, packet + 1, n - 1);
     return out[0];
+}
+
+// One unsigned comparison for each side: a negative number passes neither.
+static const char *const names[20] = {"first"};
+
+const char *option_name(int fd) {
+    int option;
+    if (read(fd, &option, sizeof option) != sizeof option)
+        return NULL;
+    if ((unsigned)option >= 236 && (unsigned)option <= 255)
+        return names[option - 236];
+    return "?";
+}
+
+// The lower limit is too low for the first name.
+const char *wrong_option_name(int fd) {
+    int option;
+    if (read(fd, &option, sizeof option) != sizeof option)
+        return NULL;
+    if ((unsigned)option >= 230 && (unsigned)option <= 255)
+        return names[option - 236]; // EXPECT: trust-boundary
+    return "?";
 }

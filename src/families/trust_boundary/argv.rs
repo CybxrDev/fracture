@@ -2,6 +2,9 @@
 //!
 //! The caller of `execve` chooses the argument list, which may be empty: then
 //! `argc` is 0, and `argv[1]` lies beyond the end of `argv`.
+//!
+//! `argv[argc]` itself is NULL and may be read. That is a mistake only if the
+//! NULL gets to something that needs a pointer.
 
 use crate::ir::*;
 use crate::program::expr::{const_int, stmt_exprs, strip_casts, term_expr, walk};
@@ -443,10 +446,14 @@ pub fn check(program: &Program, f: FnIdx) -> Vec<Use<'_>> {
                         || dst
                             .clone()
                             .is_some_and(|d| tested.contains(&Tested::Var(d)));
+                    let looks = tested || {
+                        let nulls = Nulls { program, f };
+                        !nulls.matter_here(at, x)
+                    };
                     out.push(Use {
                         at,
                         expr: x,
-                        reached: reached(&st, &element, tested),
+                        reached: reached(&st, &element, tested, looks),
                     });
                 });
             }
@@ -461,14 +468,16 @@ pub fn check(program: &Program, f: FnIdx) -> Vec<Use<'_>> {
     out
 }
 
-fn reached(st: &State, (var, c): &(Option<Place>, i64), tested: bool) -> Reached {
+/// `tested`: the element is compared with NULL. `looks`: or a NULL does no harm
+/// for another reason.
+fn reached(st: &State, (var, c): &(Option<Place>, i64), tested: bool, looks: bool) -> Reached {
     let k = c + st.skew;
     // `argv[argc]` is NULL, which is fine for code that looks.
-    let need = if tested { k } else { k + 1 };
+    let need = if looks { k } else { k + 1 };
     if let Some(v) = var {
         return match st.ahead(v) {
             Some(d) if d >= need => Reached::Always,
-            Some(d) if d + 1 >= need && !tested => Reached::Unproven,
+            Some(d) if d + 1 >= need && !looks => Reached::Unproven,
             Some(_) => Reached::NotIfEmpty,
             None if tested => Reached::Unknown,
             None => Reached::Unrelated,
@@ -487,6 +496,131 @@ fn reached(st: &State, (var, c): &(Option<Place>, i64), tested: bool) -> Reached
     }
 }
 
+/// Follows a NULL from where it is read.
+#[derive(Clone, Copy)]
+struct Nulls<'a> {
+    program: &'a Program,
+    f: FnIdx,
+}
+
+/// A NULL that is handed on more often than this is taken to matter.
+const MAX_CALLS: u32 = 4;
+
+impl<'a> Nulls<'a> {
+    /// Whether it matters if `x`, read at `at`, is NULL.
+    fn matter_here(&self, at: Point, x: &Expr) -> bool {
+        self.matters(at, &|e| std::ptr::eq(e, x), 0)
+    }
+
+    /// The same for a variable of the function, wherever it is used.
+    fn matter_in(&self, var: &Expr, depth: u32) -> bool {
+        if depth > MAX_CALLS {
+            return true;
+        }
+        let func = self.program.func(self.f);
+        let mut conds = func.blocks.iter().filter_map(|b| match &b.term.kind {
+            TermKind::Branch { cond, .. } => Some(compared(cond)),
+            _ => None,
+        });
+        if conds.any(|e| e == var) {
+            return false;
+        }
+        func.blocks.iter().any(|b| {
+            (0..=b.stmts.len() as u32).any(|stmt| {
+                let at = Point {
+                    func: self.f,
+                    block: b.id,
+                    stmt,
+                };
+                self.matters(at, &|e| e == var, depth)
+            })
+        })
+    }
+
+    fn matters(&self, at: Point, is: &dyn Fn(&Expr) -> bool, depth: u32) -> bool {
+        let program = self.program;
+        let is = |e: &Expr| is(strip_casts(e));
+        let block = program.block(at);
+        let stmt = program.stmt(at);
+        let exprs = match stmt {
+            Some(s) => stmt_exprs(s),
+            None => term_expr(&block.term).into_iter().collect(),
+        };
+        // Used as an address, or to compute one.
+        let mut used = false;
+        for e in exprs {
+            walk(e, &mut |x| {
+                used |= match x {
+                    Expr::Deref { e } | Expr::Index { base: e, .. } => is(e),
+                    Expr::Bin { op, l, r } => Rel::parse(op).is_none() && (is(l) || is(r)),
+                    _ => false,
+                }
+            });
+        }
+        if used {
+            return true;
+        }
+        match stmt.map(|s| &s.kind) {
+            Some(StmtKind::Assign { dst, src }) if is(src) => match dst {
+                Expr::Var {
+                    scope: Scope::Local | Scope::Temp,
+                    ..
+                } => self.matter_in(dst, depth + 1),
+                // Who knows what is done with it later.
+                _ => true,
+            },
+            Some(StmtKind::Call { args, .. }) => {
+                let site = program.calls().site(at);
+                let mut given = args.iter().zip(0u32..).filter(|(a, _)| is(a));
+                given.any(|(_, i)| {
+                    let mut to = site.iter().flat_map(|s| s.callees()).peekable();
+                    to.peek().is_none() || to.any(|t| self.needed_by(&t.func, i, depth))
+                })
+            }
+            None => matches!(&block.term.kind, TermKind::Return { value: Some(e) } if is(e)),
+            _ => false,
+        }
+    }
+
+    /// Whether a function may need argument `i` to be a pointer.
+    fn needed_by(&self, func: &FnRef, i: u32, depth: u32) -> bool {
+        let program = self.program;
+        let FnRef::Def(g) = func else {
+            let model = program.model(func);
+            return !model.is_some_and(|m| m.frees.iter().any(|x| x.arg == i));
+        };
+        let Some(p) = program.func(*g).params.get(i as usize) else {
+            return true;
+        };
+        let var = Expr::Var {
+            scope: Scope::Param,
+            name: p.name,
+        };
+        Nulls { program, f: *g }.matter_in(&var, depth + 1)
+    }
+}
+
+/// What a condition compares with NULL, or else the condition itself.
+fn compared(cond: &Expr) -> &Expr {
+    let mut e = strip_casts(cond);
+    loop {
+        e = match e {
+            Expr::Un { op, e } if op == "!" => strip_casts(e),
+            Expr::Bin { op, l, r }
+                if matches!(op.as_str(), "==" | "!=") && const_int(r) == Some(0) =>
+            {
+                strip_casts(l)
+            }
+            Expr::Bin { op, l, r }
+                if matches!(op.as_str(), "==" | "!=") && const_int(l) == Some(0) =>
+            {
+                strip_casts(r)
+            }
+            _ => return e,
+        };
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum Tested {
     Element((Option<Place>, i64)),
@@ -500,23 +634,7 @@ fn compared_with_null(func: &Function, args: &Args) -> HashSet<Tested> {
         let TermKind::Branch { cond, .. } = &b.term.kind else {
             continue;
         };
-        let mut e = strip_casts(cond);
-        loop {
-            e = match e {
-                Expr::Un { op, e } if op == "!" => strip_casts(e),
-                Expr::Bin { op, l, r }
-                    if matches!(op.as_str(), "==" | "!=") && const_int(r) == Some(0) =>
-                {
-                    strip_casts(l)
-                }
-                Expr::Bin { op, l, r }
-                    if matches!(op.as_str(), "==" | "!=") && const_int(l) == Some(0) =>
-                {
-                    strip_casts(r)
-                }
-                _ => break,
-            };
-        }
+        let e = compared(cond);
         if let Some(x) = args.element(e) {
             out.insert(Tested::Element(x));
         } else if let Some(p) = Place::of(e) {

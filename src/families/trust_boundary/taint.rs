@@ -2,6 +2,7 @@
 //! What leaves a function (arguments, fields, results) is recorded as a
 //! [`Link`], so that [`super::trace`] can connect functions afterwards.
 
+use super::fields::Fields;
 use super::objects::{Objects, Slot};
 use super::reads::{exposed, Reads};
 use super::value::*;
@@ -132,6 +133,7 @@ pub struct Taint<'a> {
     /// Arrays nobody writes to: their content is the program's own.
     pub tables: &'a HashSet<Name>,
     pub objects: &'a Objects,
+    pub fields: &'a Fields,
 }
 
 /// Global arrays that are constant, or defined here and only ever read
@@ -241,17 +243,7 @@ impl<'a> Taint<'a> {
     }
 
     fn int_ty(&self, f: FnIdx, e: &Expr) -> Option<IntTy> {
-        match e {
-            Expr::Int { .. } => Some((32, true)),
-            Expr::Sizeof { .. } => Some((64, false)),
-            Expr::Un { op, e } if op != "!" => self.int_ty(f, e),
-            Expr::Bin { op, .. } if Rel::parse(op).is_some() => Some((32, true)),
-            Expr::Bin { l, r, .. } => match **l {
-                Expr::Int { .. } => self.int_ty(f, r),
-                _ => self.int_ty(f, l),
-            },
-            _ => int_type(self.program.type_of(f, e)?),
-        }
+        number_type(self.program, f, e)
     }
 
     /// Size in bytes of one element behind a pointer or in an array.
@@ -553,6 +545,13 @@ impl<'a> Taint<'a> {
                         b.neg = neg;
                     });
                 }
+                if let Some((lo, hi)) = self.fields.of(e) {
+                    // Whatever was stored there is in this range.
+                    a.val = a.val.each(|b| {
+                        b.meet(lo, hi);
+                        (b.neg, b.wrapped) = (false, false);
+                    });
+                }
                 if let (Some(b), Some((8, _)), None) = (buffer, ty, &a.part) {
                     a.part = self.eval(at, b, st).origin.map(|buffer| Part {
                         buffer,
@@ -597,7 +596,7 @@ impl<'a> Taint<'a> {
                 let mut a = self.eval(at, x, st);
                 a.val = a.val.each(|b| {
                     (b.lo, b.hi) = (-b.hi, -b.lo);
-                    b.raw = false;
+                    (b.raw, b.floor) = (false, 0);
                 });
                 Abs::int(a.val)
             }
@@ -606,7 +605,7 @@ impl<'a> Taint<'a> {
                 let (lo, hi) = self.int_ty(f, x).map_or((-INF, INF), range_of);
                 let v = self.eval(at, x, st).val;
                 Abs::int(v.each(|b| {
-                    b.raw = false;
+                    (b.raw, b.floor) = (false, 0);
                     (b.lo, b.hi) = (lo, hi);
                 }))
             }
@@ -774,7 +773,8 @@ impl<'a> Taint<'a> {
         st: &mut State,
         depth: u32,
     ) {
-        if depth > 6 {
+        // A comparison says nothing new about a constant.
+        if depth > 6 || self.constant(at, e, st).is_some() {
             return;
         }
         let f = at.func;
@@ -793,6 +793,15 @@ impl<'a> Taint<'a> {
                 let small = now.hull().0 >= tmin && now.hull().1 <= tmax;
                 if small && now.sources().all(|(_, b)| !b.neg) || min >= tmin && max <= tmax {
                     again(x, (lo, hi), check, st);
+                } else if to.0 >= from.0
+                    && from.1
+                    && !to.1
+                    && check.is_none()
+                    && lo > 0
+                    && lo <= max
+                {
+                    // `(unsigned)x >= c`: `x` is negative or at least `c`.
+                    self.raise_floor(at, x, lo, st);
                 } else if to.0 >= from.0 {
                     // The sign changes: negative values became huge ones, or
                     // huge values negative.
@@ -806,7 +815,7 @@ impl<'a> Taint<'a> {
                 }
             }
             Expr::Bin { op, l, r } => {
-                let k = const_int(r).map(Num::from);
+                let k = self.constant(at, r, st);
                 let wraps = matches!(op.as_str(), "+" | "*" | "<<") && self.may_wrap(at, e, st);
                 let check = if wraps { wrapped(check) } else { check };
                 match (op.as_str(), k) {
@@ -829,8 +838,10 @@ impl<'a> Taint<'a> {
                         again(l, (-INF, INF), check, st)
                     }
                     ("*", _) if wraps => again(l, (-INF, INF), check, st),
-                    ("*", Some(k)) if k > 0 && check.is_some() => {
-                        again(l, (-INF, hi / k), check, st)
+                    ("*" | "/" | ">>" | "%", Some(k)) if check.is_some() || lo > 0 => {
+                        if let Some(r) = divided(op, k, (lo, hi)) {
+                            again(l, r, check, st)
+                        }
                     }
                     ("*", None) if check.is_some() => {
                         again(l, (-INF, INF), check, st);
@@ -845,12 +856,6 @@ impl<'a> Taint<'a> {
                         if k != 0 && low > 0 && (rest == 0 || top < rest & -rest) {
                             again(l, (-INF, low as Num), check, st)
                         }
-                    }
-                    ("/", Some(k)) if k > 0 && check.is_some() && hi < INF => {
-                        again(l, (-INF, hi * k + k - 1), check, st)
-                    }
-                    (">>", Some(k)) if (0..64).contains(&k) && check.is_some() && hi < INF => {
-                        again(l, (-INF, ((hi + 1) << k) - 1), check, st)
                     }
                     _ => {}
                 }
@@ -900,6 +905,21 @@ impl<'a> Taint<'a> {
         }
     }
 
+    /// Learns that `e` is at least `lo`, unless it is negative.
+    fn raise_floor(&self, at: Point, e: &Expr, lo: Num, st: &mut State) {
+        let Some(p) = Place::of(e).filter(Place::is_precise) else {
+            return;
+        };
+        let p = st.facts.owned(&p);
+        let mut a = self.eval(at, e, st);
+        a.val = a.val.each(|b| b.floor = b.floor.max(lo));
+        for n in st.aliases.names(&p) {
+            if n.is_precise() {
+                st.set(n, a.clone());
+            }
+        }
+    }
+
     /// `small <= large` (or `<`) holds.
     fn ordered(
         &self,
@@ -913,6 +933,9 @@ impl<'a> Taint<'a> {
         let f = at.func;
         let limit = self.eval(at, large, st);
         let less = Num::from(strict);
+        if let Some(k) = self.constant(at, small, st).filter(|k| *k >= 0) {
+            self.learn(at, large, (k + less, INF), None, st, 0);
+        }
         self.learn_rest(at, small, large, less, st);
         let mut info = self.describe(at, large, st);
         if let Expr::Bin { op, l, r } = strip_casts(large) {
@@ -947,7 +970,7 @@ impl<'a> Taint<'a> {
         let place = Place::of(strip_casts(small)).filter(|p| p.is_precise());
         if let (Some(p), true) = (place, limit.val.has_sources()) {
             let old = self.eval(at, small, st).val;
-            let counter = const_int(small).is_none()
+            let counter = self.constant(at, small, st).is_none()
                 && !self.is_pointer(f, small)
                 && !old.0.contains_key(&Src::Span)
                 && old.sources().all(|(s, _)| limit.val.0.contains_key(s));
@@ -979,6 +1002,16 @@ impl<'a> Taint<'a> {
         self.learn(at, small, (-INF, (hi - less).min(INF)), Some(id), st, 0);
     }
 
+    /// The value of a constant, or of a number variable that never holds
+    /// anything else.
+    fn constant(&self, at: Point, e: &Expr, st: &State) -> Option<Num> {
+        if let Some(k) = const_int(e) {
+            return Some(k.into());
+        }
+        let p = Place::of(e).filter(|p| p.path.is_empty() && st.facts.is_fixed(&p.root))?;
+        st.constant(&p).filter(|_| !self.is_pointer(at.func, e))
+    }
+
     /// Remembers how far two variables are apart. After
     /// `for (i = 0; i < n - K; i += K)`, at most `K` are left: `n - K <= i`
     /// and `n <= i + K` say so.
@@ -993,7 +1026,7 @@ impl<'a> Taint<'a> {
         }
         let split = |e: &Expr, sign: &str| match strip_casts(e) {
             Expr::Bin { op, l, r } if op == sign => {
-                Some((strip_casts(l).clone(), Num::from(const_int(r)?)))
+                Some((strip_casts(l).clone(), self.constant(at, r, st)?))
             }
             _ => None,
         };
@@ -2208,6 +2241,27 @@ impl Near {
     }
 }
 
+/// Where `x` lies if `x op k` lies in a range and does not wrap.
+fn divided(op: &str, k: Num, (lo, hi): (Num, Num)) -> Option<(Num, Num)> {
+    let by = match op {
+        ">>" if (0..64).contains(&k) => 1 << k,
+        "*" | "/" | "%" if k > 0 => k,
+        _ => return None,
+    };
+    // The result has the sign of `x`, so nothing is learnt from less than 1.
+    let least = |x: Num| if lo > 0 { x } else { -INF };
+    let most = |x: Num| if hi < INF { x } else { INF };
+    match op {
+        "*" => Some((least((lo + k - 1) / k), most(hi / k))),
+        "%" => (lo > 0).then_some((lo, INF)),
+        _ if lo <= 0 && hi >= INF => None,
+        _ => Some((
+            least(lo.min(1 << 64) * by),
+            most(hi.min(1 << 64) * by + by - 1),
+        )),
+    }
+}
+
 /// `n << 8`, `a | b`, `a + b` on bytes of one buffer.
 fn decode_step(op: &str, a: &Abs, b: &Abs) -> Option<Part> {
     match op {
@@ -2263,6 +2317,7 @@ pub fn arithmetic(op: &str, a: &Val, b: &Val, ty: Option<IntTy>) -> Val {
         for (s, x) in v.sources() {
             let mut n = Bounds {
                 raw: false,
+                floor: 0,
                 ..x.clone()
             };
             if op == "-" && !left && x.measured {
@@ -2514,6 +2569,9 @@ impl Analysis for Taint<'_> {
                         });
                     }
                     self.learn(at, l, range, check, st, 0);
+                    if let (Rel::Eq, Some(p)) = (rel, Place::of(l)) {
+                        st.is_now(&p, k);
+                    }
                     return true;
                 }
                 match rel {

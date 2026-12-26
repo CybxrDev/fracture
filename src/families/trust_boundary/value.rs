@@ -14,6 +14,8 @@ pub const INF: Num = 1 << 70;
 
 /// Differences known at one place. More are not needed.
 const MAX_GAPS: usize = 8;
+/// Variables looked at to tell which of two paths was taken.
+const MAX_FLAGS: usize = 4;
 
 /// Slot of [`Src::Call`] for the strings `main` gets.
 pub const ARGV: u32 = u32::MAX;
@@ -75,6 +77,8 @@ pub struct Bounds {
     pub hi: Num,
     /// The last upper limit learnt. Loops widen `hi` to this at once.
     pub limit: Num,
+    /// If it is not negative, it is at least this.
+    pub floor: Num,
     /// Still the source's own value, not something computed from it.
     pub raw: bool,
     /// Was negative, or below what was subtracted, before it became unsigned.
@@ -98,6 +102,7 @@ impl Bounds {
             lo,
             hi,
             limit: INF,
+            floor: 0,
             raw: false,
             neg: false,
             measured: false,
@@ -122,6 +127,7 @@ impl Bounds {
         self.lo = self.lo.min(o.lo);
         self.hi = self.hi.max(o.hi);
         self.limit = self.limit.max(o.limit);
+        self.floor = self.floor.min(o.floor);
         self.raw &= o.raw;
         self.neg |= o.neg;
         self.measured &= o.measured;
@@ -197,6 +203,9 @@ impl Bounds {
         self.limit = self.limit.min(hi);
         if lo >= 0 {
             self.neg = false;
+        }
+        if self.lo >= 0 && self.floor <= self.hi {
+            self.lo = self.lo.max(self.floor);
         }
     }
 }
@@ -367,6 +376,18 @@ impl Abs {
     }
 }
 
+/// `a - b` is at most `most`. A loop that handles whole blocks of `most`
+/// leaves such a rest.
+#[derive(Clone, PartialEq)]
+pub struct Gap {
+    a: Expr,
+    b: Expr,
+    most: Num,
+    /// If not empty, this is only known if one of these variables has this
+    /// value. `if (short) { err = 1; break; }` leaves a loop as well.
+    when: Vec<(Place, Num)>,
+}
+
 #[derive(Clone)]
 pub struct State {
     /// Absent means [`State::identity`].
@@ -376,9 +397,7 @@ pub struct State {
     pub defs: PlaceMap<Arc<Expr>>,
     /// Variables holding the length of the string in a place.
     pub measures: PlaceMap<Place>,
-    /// `(a, b, k)`: `a - b` is at most `k`. A loop that handles whole blocks
-    /// of `k` leaves such a rest.
-    pub gaps: Vec<(Expr, Expr, Num)>,
+    pub gaps: Vec<Gap>,
     pub params: Arc<[Name]>,
     /// Structures that hold pointers. They are not an image of bytes from
     /// outside: the program filled in each field itself.
@@ -585,38 +604,120 @@ impl State {
             reads
         };
         self.defs.retain(|_, e| !reads(e));
-        self.gaps.retain(|(a, b, _)| !reads(a) && !reads(b));
+        self.keep_gaps(|g| !reads(&g.a) && !reads(&g.b), hit);
     }
 
     /// The most that `a - b` can be, if a comparison told.
     pub fn gap(&self, a: &Expr, b: &Expr) -> Option<Num> {
-        let known = self.gaps.iter().find(|g| g.0 == *a && g.1 == *b);
-        known.map(|g| g.2)
+        let known = self.gaps.iter().find(|g| g.a == *a && g.b == *b);
+        known.filter(|g| g.when.is_empty()).map(|g| g.most)
     }
 
     /// Learns that `a - b` is at most `k`.
     pub fn learn_gap(&mut self, a: &Expr, b: &Expr, k: Num) {
-        if let Some(g) = self.gaps.iter_mut().find(|g| g.0 == *a && g.1 == *b) {
-            g.2 = g.2.min(k);
+        if let Some(g) = self.gaps.iter_mut().find(|g| g.a == *a && g.b == *b) {
+            g.most = if g.when.is_empty() { g.most.min(k) } else { k };
+            g.when.clear();
         } else {
             if self.gaps.len() == MAX_GAPS {
                 self.gaps.remove(0);
             }
-            self.gaps.push((a.clone(), b.clone(), k));
+            self.gaps.push(Gap {
+                a: a.clone(),
+                b: b.clone(),
+                most: k,
+                when: vec![],
+            });
         }
     }
 
-    /// Keeps what both paths know.
-    fn join_gaps(&mut self, other: &Self) -> bool {
-        let old = self.gaps.clone();
-        self.gaps.retain_mut(|(a, b, k)| match other.gap(a, b) {
-            Some(o) => {
-                *k = o.max(*k);
-                true
+    /// The variable `p` turns out to be `k`.
+    pub fn is_now(&mut self, p: &Place, k: Num) {
+        for g in &mut self.gaps {
+            if g.when.iter().any(|(q, x)| q == p && *x == k) {
+                g.when.clear();
             }
-            None => false,
+        }
+    }
+
+    /// Keeps the gaps that pass, and forgets the variables that were `hit`.
+    fn keep_gaps(&mut self, pass: impl Fn(&Gap) -> bool, hit: impl Fn(&Place) -> bool) {
+        self.gaps.retain_mut(|g| {
+            let before = g.when.len();
+            g.when.retain(|(p, _)| !hit(p));
+            pass(g) && (before == 0 || !g.when.is_empty())
         });
-        self.gaps != old
+    }
+
+    /// The value of a variable of this function that holds a constant.
+    pub fn constant(&self, p: &Place) -> Option<Num> {
+        let v = &self.vals.get(p)?.val;
+        let b = v.0.get(&Src::Plain).filter(|_| v.0.len() == 1)?;
+        (b.lo == b.hi).then_some(b.lo)
+    }
+
+    /// What tells this path from another: variables that hold one constant
+    /// here and another one there.
+    fn flags(&self, other: &Self) -> Vec<(Place, Num)> {
+        let own = self.vals.iter().filter(|(p, _)| {
+            let local = matches!(p.root, Root::Local(_) | Root::Temp(_));
+            local && p.path.is_empty()
+        });
+        let differ = own.filter_map(|(p, _)| {
+            let k = self.constant(p)?;
+            (other.constant(p)? != k).then(|| (p.clone(), k))
+        });
+        differ.take(MAX_FLAGS).collect()
+    }
+
+    /// What `g`, known on this path, says if the other one may have been
+    /// taken, which knows nothing about it.
+    fn weaken(&self, g: &Gap, other: &Self) -> Option<Gap> {
+        let when = match g.when.is_empty() {
+            true => self.flags(other),
+            false => {
+                let excluded = |(p, k): &&(Place, Num)| other.constant(p).is_some_and(|x| x != *k);
+                g.when.iter().filter(excluded).cloned().collect()
+            }
+        };
+        (!when.is_empty()).then(|| Gap { when, ..g.clone() })
+    }
+
+    /// Keeps what both paths know, or what one knows if it can be told later
+    /// which one was taken.
+    fn join_gaps(&mut self, other: &Self) -> bool {
+        if self.gaps.is_empty() && other.gaps.is_empty() {
+            return false;
+        }
+        let same = |g: &Gap, all: &[Gap]| all.iter().find(|o| o.a == g.a && o.b == g.b).cloned();
+        let mut new = vec![];
+        for g in &self.gaps {
+            new.extend(match same(g, &other.gaps) {
+                Some(o) if o.when.is_empty() || g.when.is_empty() || o.when == g.when => {
+                    let when = if g.when.is_empty() {
+                        o.when
+                    } else {
+                        g.when.clone()
+                    };
+                    let most = g.most.max(o.most);
+                    Some(Gap {
+                        when,
+                        most,
+                        ..g.clone()
+                    })
+                }
+                Some(_) => None,
+                None => self.weaken(g, other),
+            });
+        }
+        for o in &other.gaps {
+            if same(o, &self.gaps).is_none() && new.len() < MAX_GAPS {
+                new.extend(other.weaken(o, self));
+            }
+        }
+        let changed = new != self.gaps;
+        self.gaps = new;
+        changed
     }
 
     /// Whether nothing is known about a place unless it is recorded.
@@ -707,7 +808,7 @@ impl Domain for State {
         self.defs.kill(var);
         self.measures.kill(var);
         let about = |e: &Expr| Place::of(e).is_some_and(|p| p.is_within(var));
-        self.gaps.retain(|(a, b, _)| !about(a) && !about(b));
+        self.keep_gaps(|g| !about(&g.a) && !about(&g.b), |p| p.is_within(var));
     }
 }
 
@@ -718,6 +819,21 @@ pub fn int_type(t: &Ty) -> Option<IntTy> {
     match t.kind {
         TyKind::Int => Some((t.bits?, t.signed == Some(true))),
         _ => None,
+    }
+}
+
+/// The integer type an expression has, also for arithmetic.
+pub fn number_type(program: &Program, f: FnIdx, e: &Expr) -> Option<IntTy> {
+    match e {
+        Expr::Int { .. } => Some((32, true)),
+        Expr::Sizeof { .. } => Some((64, false)),
+        Expr::Un { op, e } if op != "!" => number_type(program, f, e),
+        Expr::Bin { op, .. } if Rel::parse(op).is_some() => Some((32, true)),
+        Expr::Bin { l, r, .. } => match **l {
+            Expr::Int { .. } => number_type(program, f, r),
+            _ => number_type(program, f, l),
+        },
+        _ => int_type(program.type_of(f, e)?),
     }
 }
 
@@ -736,6 +852,7 @@ pub fn convert(b: &mut Bounds, ty: IntTy) {
     if b.lo >= min && b.hi <= max {
         return;
     }
+    b.floor = 0;
     if b.measured {
         b.meet(min.max(0), max);
         return;

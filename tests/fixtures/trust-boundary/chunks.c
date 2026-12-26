@@ -81,3 +81,47 @@ static long fill_unasked(FILE *f, int *out, int n) {
 long into_given(FILE *f, int *out) {
     return fill_unasked(f, out, read_count(f));
 }
+
+// The size of a block is in a variable, and `err` tells how the loop ended.
+long in_sized_blocks(FILE *f) {
+    const size_t size = sizeof(int);
+    int v[BLOCK / sizeof(int)], err = 0;
+    const size_t block = BLOCK / size;
+    size_t i, j, n = read_count(f);
+    long sum = 0;
+    if (n <= block)
+        return fread(v, size, n, f);
+    for (i = 0; i < n - block; i += block) {
+        if (fread(v, size, block, f) != block) {
+            err = 1;
+            break;
+        }
+        sum += v[0];
+    }
+    if (err == 0 && n > i) {
+        if (fread(v, size, n - i, f) == 0)
+            return -1;
+        for (j = 0; j < n - i; j++)
+            sum += v[j];
+    }
+    return sum;
+}
+
+// Goes on although the loop was left early, with more than a block to go.
+long after_an_error(FILE *f) {
+    char v[BLOCK];
+    int err = 0;
+    const size_t block = BLOCK;
+    size_t i, n = read_count(f);
+    if (n <= block)
+        return fread(v, 1, n, f);
+    for (i = 0; i < n - block; i += block) {
+        if (fread(v, 1, block, f) != block) {
+            err = 1;
+            break;
+        }
+    }
+    if (err == 1 && fread(v, 1, n - i, f) > 0) // EXPECT: trust-boundary
+        return v[0];
+    return err;
+}
