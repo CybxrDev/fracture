@@ -88,6 +88,14 @@ pub struct FnModel {
     pub flows: Vec<DataFlow>,
     /// Returns the length of the string in this argument.
     pub measures: Option<u32>,
+    /// Arguments read up to a zero, however far away that is.
+    pub strings: Vec<u32>,
+    /// Buffers it writes without putting a zero behind what it writes.
+    pub fills: Vec<Fills>,
+    /// Sets memory to one value.
+    pub wipes: Option<Wipes>,
+    /// Looks for a byte within a limit.
+    pub seeks: Option<Seeks>,
     pub locks: Vec<LockOp>,
     /// Initialises or destroys the lock this argument points to, so nobody
     /// else can be using it.
@@ -129,6 +137,39 @@ pub struct Rejects {
 pub struct ArgIs {
     pub arg: u32,
     pub value: i64,
+}
+
+/// The arguments of a function like `read`, `memcpy` or `strncpy`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fills {
+    pub to: u32,
+    /// The number of bytes: the product of these arguments.
+    pub size: Vec<u32>,
+    /// Where the bytes come from; absent means from outside the program.
+    pub from: Option<u32>,
+    /// Stops at the zero of `from`, which is copied if it fits.
+    #[serde(default)]
+    pub text: bool,
+}
+
+/// The arguments of a function like `memset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wipes {
+    pub arg: u32,
+    pub size: u32,
+    /// Absent means zero.
+    pub value: Option<u32>,
+}
+
+/// The arguments of a function like `memchr` or `strnlen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seeks {
+    pub arg: u32,
+    /// The byte; absent means zero.
+    pub byte: Option<u32>,
 }
 
 /// The arguments of a function like `snprintf` or `strlcpy`.
@@ -448,6 +489,10 @@ macro_rules! each_field {
         $scalar!($a.reports_rights, $b.reports_rights);
         $scalar!($a.decrements, $b.decrements);
         $scalar!($a.measures, $b.measures);
+        $scalar!($a.wipes, $b.wipes);
+        $scalar!($a.seeks, $b.seeks);
+        $list!($a.strings, $b.strings);
+        $list!($a.fills, $b.fills);
         $scalar!($a.sets_up_lock, $b.sets_up_lock);
         $scalar!($a.atomic, $b.atomic);
         $scalar!($a.raises, $b.raises);

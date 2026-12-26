@@ -11,14 +11,17 @@
 //!   3. a field works as a state machine, and code moves it on, or does what
 //!      others do only in some states, without a look at it ([`machines`]);
 //!   4. a new object is stored or handed back, one field was not set on the
-//!      way, and other code reads that field ([`unset`]).
+//!      way, and other code reads that field ([`unset`]);
+//!   5. bytes are used as a string, and what stored them put no zero behind
+//!      them ([`unended`]).
 //!
-//! [`facts`] collects what the last three are read from.
+//! [`facts`] collects what 2 to 4 are read from.
 
 mod beliefs;
 mod facts;
 mod handles;
 mod machines;
+mod unended;
 mod unset;
 
 use super::{FamilyAnalysis, Store};
@@ -88,6 +91,7 @@ impl FamilyAnalysis for ObjectState {
         }
         m.report();
         unset::run(&judge, store);
+        unended::run(program, store);
     }
 }
 

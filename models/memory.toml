@@ -121,3 +121,24 @@ signal_safe = true
 names = ["__builtin_unreachable", "__builtin_trap"]
 noreturn = true
 signal_safe = true
+
+# Writing bytes without a zero behind them: see `strings` in strings.toml for who needs one.
+[[fn]]
+names = ["memcpy", "memmove", "mempcpy"]
+fills = [{ to = 0, size = [2], from = 1 }]
+
+[[fn]]
+names = ["bcopy"]
+fills = [{ to = 1, size = [2], from = 0 }]
+
+[[fn]]
+names = ["memset"]
+wipes = { arg = 0, size = 2, value = 1 }
+
+[[fn]]
+names = ["bzero", "explicit_bzero"]
+wipes = { arg = 0, size = 1 }
+
+[[fn]]
+names = ["memchr", "memrchr"]
+seeks = { arg = 0, byte = 1 }

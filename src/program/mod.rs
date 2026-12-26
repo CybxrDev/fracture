@@ -318,25 +318,7 @@ impl Program {
                 Scope::Global => Some(&self.globals.get(name)?.ty),
                 Scope::Param => named(&func.params, name),
                 Scope::Local => named(&func.locals, name),
-                Scope::Temp => {
-                    let &(block, stmt) = self.temps[f.0 as usize].get(name.as_str())?;
-                    let at = Point {
-                        func: f,
-                        block,
-                        stmt,
-                    };
-                    match &self.stmt(at)?.kind {
-                        // Guard against a temporary computed from itself.
-                        StmtKind::Assign { src, .. } if !mentions_temp(src, name) => {
-                            self.type_of(f, src)
-                        }
-                        StmtKind::Call { .. } => {
-                            let target = self.calls.site(at)?.callees().next()?;
-                            self.return_type(&target.func)
-                        }
-                        _ => None,
-                    }
-                }
+                Scope::Temp => self.temp_type(f, name),
             },
             Expr::Deref { e } => self.type_of(f, e)?.elem.as_deref(),
             Expr::Index { base, .. } => self.type_of(f, base)?.elem.as_deref(),
@@ -349,6 +331,25 @@ impl Program {
             Expr::Bin { op, l, .. } if matches!(op.as_str(), "+" | "-") => self
                 .type_of(f, l)
                 .filter(|t| matches!(t.kind, TyKind::Ptr | TyKind::Array)),
+            _ => None,
+        }
+    }
+
+    /// Static type of a temporary, by name.
+    pub fn temp_type(&self, f: FnIdx, name: &str) -> Option<&Ty> {
+        let &(block, stmt) = self.temps[f.0 as usize].get(name)?;
+        let at = Point {
+            func: f,
+            block,
+            stmt,
+        };
+        match &self.stmt(at)?.kind {
+            // Guard against a temporary computed from itself.
+            StmtKind::Assign { src, .. } if !mentions_temp(src, name) => self.type_of(f, src),
+            StmtKind::Call { .. } => {
+                let target = self.calls.site(at)?.callees().next()?;
+                self.return_type(&target.func)
+            }
             _ => None,
         }
     }

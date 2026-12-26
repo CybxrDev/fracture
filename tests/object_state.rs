@@ -267,3 +267,43 @@ fn a_setter_or_a_test_makes_an_unset_field_weak() {
         assert!(found[weak] < 0.7, "{weak}: {}", found[weak]);
     }
 }
+
+/// Bytes read into a buffer that is used as a string, both sides named.
+#[test]
+fn unended_strings_name_who_fills_and_who_reads() {
+    let r = scan("unended.c");
+    let of = |holder: &str| {
+        let named = |f: &&Finding| f.title.starts_with(&format!("`{holder}` "));
+        r.findings.iter().find(named).unwrap()
+    };
+    let shown = of("show_entry");
+    assert_eq!(short(&shown.violator), "load");
+    assert_eq!(shown.cwe, Some(170));
+    let steps: Vec<&str> = shown.path.iter().map(|e| short(&e.func)).collect();
+    assert_eq!(steps, ["load", "next_entry", "show_entry", "show_entry"]);
+    assert_eq!(shown.classification, Classification::StrongCandidate);
+    // The wrapper cannot know how large the buffer is; its caller can.
+    assert_eq!(short(&of("is_hello").violator), "through_calls");
+    // Depends on how long the text is, or on what the sender promises.
+    for weak in ["full_strncpy", "field_of_a_message"] {
+        let f = of(weak);
+        assert_eq!(f.classification, Classification::PotentialIssue, "{weak}");
+    }
+}
+
+#[test]
+fn a_field_filled_elsewhere_is_only_a_hint() {
+    let r = scan("unended_field.c");
+    let f = by(&r, "read_label");
+    assert!(f.confidence < 0.7);
+}
+
+/// Strings that are ended are recorded with who ended them (ADR 0002).
+#[test]
+fn ended_strings_are_satisfied() {
+    let r = scan("unended_safe.c");
+    let ended = |a: &&Assumption| short(&a.holder) == "zero_at_the_length";
+    let a = r.assumptions.iter().find(ended).unwrap();
+    assert_eq!(a.status, Status::Satisfied);
+    assert_eq!(a.guarantees.len(), 1);
+}

@@ -220,3 +220,24 @@ returns_null = "ordinary"
 [[fn]]
 names = ["twalk"]
 callbacks = [1]
+
+# Read up to a zero. Functions with a limit (`strncmp`, `strnlen`) are not here.
+[[fn]]
+names = ["strlen", "strchr", "strrchr", "index", "rindex", "strchrnul", "strdup", "atoi", "atol", "atoll", "atof", "strtol", "strtoll", "strtoul", "strtoull", "strtod", "strtof", "strtold", "strtoimax", "strtoumax", "sscanf", "puts", "fputs", "strtok", "strtok_r"]
+strings = [0]
+
+[[fn]]
+names = ["strcmp", "strcasecmp", "strcoll", "strspn", "strcspn", "strstr", "strcasestr", "strpbrk", "strcat"]
+strings = [0, 1]
+
+[[fn]]
+names = ["strcpy", "stpcpy", "strlcpy"]
+strings = [1]
+
+[[fn]]
+names = ["strncpy", "stpncpy"]
+fills = [{ to = 0, size = [2], from = 1, text = true }]
+
+[[fn]]
+names = ["strnlen"]
+seeks = { arg = 0 }

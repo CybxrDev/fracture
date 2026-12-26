@@ -338,3 +338,24 @@ flows = [{ from = 0 }]
 [[fn]]
 names = ["dlopen", "dlsym"]
 returns_null = "ordinary"
+
+# They store what comes in and no zero behind it.
+[[fn]]
+names = ["read", "pread", "pread64", "recv", "recvfrom", "readlink"]
+fills = [{ to = 1, size = [2] }]
+
+[[fn]]
+names = ["readlinkat"]
+fills = [{ to = 2, size = [3] }]
+
+[[fn]]
+names = ["fread"]
+fills = [{ to = 0, size = [1, 2] }]
+
+[[fn]]
+names = ["open", "open64", "creat", "stat", "lstat", "chmod", "chown", "lchown", "access", "unlink", "rmdir", "mkdir", "chdir", "truncate", "remove", "opendir", "fopen", "fopen64"]
+strings = [0]
+
+[[fn]]
+names = ["rename"]
+strings = [0, 1]
