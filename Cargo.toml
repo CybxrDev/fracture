@@ -2,6 +2,7 @@
 name = "fracture"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Finds security problems caused by mismatched implicit assumptions between parts of a C program"
 publish = false
 

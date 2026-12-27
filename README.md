@@ -120,3 +120,7 @@ A hit can still be far down the list: they range from place 1 to place 427. In 5
 - [JSON output, exit codes and the graph](docs/json.md)
 - [Architecture](docs/architecture.md): how it works, adding a Family or a frontend, describing your own library in a model
 - [Glossary](GLOSSARY.md), [decisions](docs/adr), [benchmarks](docs/benchmarks.md)
+
+## License
+
+[MIT](LICENSE)
