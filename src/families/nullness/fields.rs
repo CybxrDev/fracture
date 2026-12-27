@@ -11,9 +11,10 @@
 //! Which functions test and which do not is all there is to go by: the way an
 //! object takes from its maker to its user is not followed.
 
-use super::{known, one_cause, Nulls, Src, State, Use};
+use super::analysis::{Nulls, Src, State, Use};
+use super::known;
 use crate::contract::*;
-use crate::families::Store;
+use crate::families::{one_cause, Store};
 use crate::ir::*;
 use crate::program::effects::{self, look, Tracker};
 use crate::program::expr::{short, show, strip_casts};

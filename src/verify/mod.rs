@@ -7,7 +7,7 @@ mod sanitizer;
 
 use crate::contract::*;
 use crate::program::{expr::short, Program};
-use crate::scan::ScanResult;
+use crate::scan::{write_whole, ScanResult};
 use matching::Expected;
 use run::{Outcome, Runner, Shim};
 use serde::{Deserialize, Serialize};
@@ -187,8 +187,7 @@ impl Records {
 
     fn save(&self, dir: &Path) -> Result<(), String> {
         let path = Records::path(dir);
-        let text = serde_json::to_vec_pretty(self).expect("records serialise");
-        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        write_whole(&path, |out| Ok(serde_json::to_writer_pretty(out, self)?))
     }
 }
 

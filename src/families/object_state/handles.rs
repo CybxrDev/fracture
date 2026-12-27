@@ -212,14 +212,6 @@ impl Path {
         names.iter().find_map(|n| self.vals.get(n)).cloned()
     }
 
-    fn learn(&mut self, p: &Place, r: Ranges) {
-        for n in self.aliases.names(p) {
-            if n.is_precise() {
-                self.vals.set(n, r.clone());
-            }
-        }
-    }
-
     fn close(&mut self, p: &Place, c: Closed) {
         if !p.is_precise() {
             return;
@@ -762,7 +754,7 @@ impl<'a> Tracker<'a> {
                     if let Some(q) = translate(q).filter(Place::is_precise) {
                         let r = p.value(&q).map_or(r.clone(), |v| v.intersect(r));
                         if !r.is_empty() {
-                            p.learn(&q, r);
+                            p.vals.learn(&p.aliases, &q, &r);
                         }
                     }
                 }
@@ -972,7 +964,7 @@ impl Analysis for Tracker<'_> {
                 _ => true,
             });
             if !now.is_all() {
-                p.learn(&place, now);
+                p.vals.learn(&p.aliases, &place, &now);
             }
             st.add(p);
         }

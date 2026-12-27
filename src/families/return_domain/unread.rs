@@ -11,7 +11,8 @@
 //! is a number, or a pointer to one, and is called so, by this function or by
 //! most of the others.
 
-use super::{points, Matcher};
+use super::matching::Matcher;
+use super::points;
 use crate::contract::*;
 use crate::families::one_cause;
 use crate::ir::*;

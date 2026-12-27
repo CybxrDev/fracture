@@ -6,8 +6,9 @@
 //! A write to a field changes nothing for a function that never reads a field
 //! of that name; any other write to memory may change everything.
 
-use super::expr::{stmt_exprs, strip_casts, term_expr, walk};
-use super::{summarize, FnIdx, Place, Point, Program, Root, Summaries, Target, Via};
+use super::expr::{stmt_exprs, term_expr, walk};
+use super::place::mentions;
+use super::{summarize, FnIdx, Place, Point, Program, Root, Summaries, Target};
 use crate::ir::*;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -93,15 +94,7 @@ impl Earlier {
 
 impl Kept {
     fn mentions(&self, root: &Root) -> bool {
-        let mut found = false;
-        for a in &self.args {
-            walk(a, &mut |x| {
-                if let Expr::Var { .. } = x {
-                    found |= Place::of(x).is_some_and(|p| p.root == *root);
-                }
-            });
-        }
-        found
+        self.args.iter().any(|a| mentions(a, root))
     }
 }
 
@@ -132,7 +125,7 @@ impl<'a> Pure<'a> {
 
     /// The project function a call runs, if it only reads.
     fn target(&self, at: Point) -> Option<FnIdx> {
-        only_target(self.program, at)?.func.def()
+        self.program.only_target(at)?.func.def()
     }
 
     /// Forgets the calls that a statement may change the result of. Of a call
@@ -142,10 +135,13 @@ impl<'a> Pure<'a> {
         match &stmt.kind {
             StmtKind::Assign { dst, .. } => self.written(at, dst, st),
             StmtKind::Call { .. } => {
-                let quiet = only_target(self.program, at).is_some_and(|t| match t.func.def() {
-                    Some(g) => self.of(g).is_some(),
-                    None => only_looks(self.program, t),
-                });
+                let quiet = self
+                    .program
+                    .only_target(at)
+                    .is_some_and(|t| match t.func.def() {
+                        Some(g) => self.of(g).is_some(),
+                        None => only_looks(self.program, t),
+                    });
                 if !quiet {
                     st.calls.clear();
                 }
@@ -167,7 +163,7 @@ impl<'a> Pure<'a> {
             return st.calls.clear();
         };
         st.calls.retain(|k| !k.mentions(&p.root) || p.is_indirect());
-        if is_variable(self.program, at.func, dst) && !self.is_exposed(at.func, &p.root) {
+        if self.program.is_variable(at.func, dst) && !self.is_exposed(at.func, &p.root) {
             return;
         }
         // Storing a structure changes all fields in it.
@@ -236,7 +232,7 @@ fn reads_of(
                 StmtKind::Assign { dst, .. } => Some(dst),
                 StmtKind::Call { dst, .. } => {
                     let func = f;
-                    let t = only_target(program, Point { func, block, stmt })?;
+                    let t = program.only_target(Point { func, block, stmt })?;
                     match t.func.def() {
                         // Of a recursive call nothing is known at first.
                         Some(g) => {
@@ -254,7 +250,7 @@ fn reads_of(
                 StmtKind::Uninit { .. } => None,
                 StmtKind::Opaque { .. } => return None,
             };
-            if dst.is_some_and(|d| !is_variable(program, f, d)) {
+            if dst.is_some_and(|d| !program.is_variable(f, d)) {
                 return None;
             }
             for e in stmt_exprs(s) {
@@ -284,7 +280,7 @@ fn look(program: &Program, f: FnIdx, e: &Expr, out: &mut Reads) -> bool {
         }
         let ty = program.type_of(f, x);
         steady &= !ty.is_some_and(|t| t.volatile || t.atomic);
-        if is_variable(program, f, x) {
+        if program.is_variable(f, x) {
             return;
         }
         match cell_of(x) {
@@ -309,17 +305,6 @@ fn cell_of(e: &Expr) -> Option<Cell> {
     }
 }
 
-/// The function a call runs, if it is named there.
-fn only_target(program: &Program, at: Point) -> Option<&Target> {
-    let StmtKind::Call { callee, .. } = &program.stmt(at)?.kind else {
-        return None;
-    };
-    match (callee, &program.calls().site(at)?.targets[..]) {
-        (Callee::Direct { .. }, [t]) if t.via == Via::Direct => Some(t),
-        _ => None,
-    }
-}
-
 /// A library function that compares or measures what its arguments point to:
 /// it can change nothing through them, and hands out only a number.
 fn only_looks(program: &Program, t: &Target) -> bool {
@@ -339,29 +324,11 @@ fn only_looks(program: &Program, t: &Target) -> bool {
         && pointers.all(|p| p.elem.as_ref().is_some_and(|e| e.s.starts_with("const ")))
 }
 
-/// Whether an lvalue is a part of a parameter, temporary or automatic
-/// variable, and not something one of them points to.
-fn is_variable(program: &Program, f: FnIdx, e: &Expr) -> bool {
-    match strip_casts(e) {
-        Expr::Var { scope, name } => match scope {
-            Scope::Global => false,
-            Scope::Local => {
-                let mut locals = program.func(f).locals.iter();
-                locals.any(|v| v.name == *name && !v.is_static)
-            }
-            Scope::Param | Scope::Temp => true,
-        },
-        Expr::Field { base, .. } => is_variable(program, f, base),
-        Expr::Index { base, .. } => {
-            let ty = program.type_of(f, base);
-            ty.is_some_and(|t| t.kind == TyKind::Array) && is_variable(program, f, base)
-        }
-        _ => false,
-    }
-}
-
 /// Variables that can be written without being named: their address is taken,
 /// or they are arrays or structures, which may contain something that is.
+///
+/// `trust_boundary/reads.rs` has its own, which counts static variables too.
+/// Here they are never asked about: see [`Program::is_variable`].
 fn exposed(program: &Program, f: FnIdx) -> HashSet<Root> {
     let func = program.func(f);
     let whole = |v: &&Var| matches!(v.ty.kind, TyKind::Array | TyKind::Record);
@@ -376,7 +343,7 @@ fn exposed(program: &Program, f: FnIdx) -> HashSet<Root> {
         for e in stmts.chain(term_expr(&b.term)) {
             walk(e, &mut |x| {
                 if let Expr::Addr { e } = x {
-                    let p = Place::of(e).filter(|_| is_variable(program, f, e));
+                    let p = Place::of(e).filter(|_| program.is_variable(f, e));
                     out.extend(p.map(|p| p.root));
                 }
             });

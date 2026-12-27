@@ -334,6 +334,40 @@ impl Program {
         Some(i as u32)
     }
 
+    /// The function a call runs, if it is named there and only one can be
+    /// meant.
+    pub fn only_target(&self, at: Point) -> Option<&Target> {
+        let StmtKind::Call { callee, .. } = &self.stmt(at)?.kind else {
+            return None;
+        };
+        match (callee, &self.calls().site(at)?.targets[..]) {
+            (Callee::Direct { .. }, [t]) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether an lvalue is a part of a parameter, temporary or automatic
+    /// variable, and not something one of them points to. A cast makes a new
+    /// value, so what is inside one is not.
+    pub fn is_variable(&self, f: FnIdx, e: &Expr) -> bool {
+        match e {
+            Expr::Var { scope, name } => match scope {
+                Scope::Global => false,
+                Scope::Local => {
+                    let mut locals = self.func(f).locals.iter();
+                    locals.any(|v| v.name == *name && !v.is_static)
+                }
+                Scope::Param | Scope::Temp => true,
+            },
+            Expr::Field { base, .. } => self.is_variable(f, base),
+            Expr::Index { base, .. } => {
+                let ty = self.type_of(f, base);
+                ty.is_some_and(|t| t.kind == TyKind::Array) && self.is_variable(f, base)
+            }
+            _ => false,
+        }
+    }
+
     /// Static type of an expression inside `f`, where declarations tell it.
     /// A temporary has the type of what is first assigned to it: a call's
     /// result or an expression. Integer arithmetic has no known type.

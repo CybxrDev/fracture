@@ -157,7 +157,7 @@ pub fn edge(p: &Program, edge: &Edge, ints: &mut Ints, aliases: &Aliases) -> boo
     // A cast that remains may change the value.
     if !matches!(e, Expr::Cast { .. }) {
         if let Some(place) = Place::of(e) {
-            learn(ints, aliases, &place, now);
+            ints.learn(aliases, &place, &now);
         }
     }
     true
@@ -167,15 +167,6 @@ fn single(r: &Ranges) -> Option<i64> {
     match r.as_slice() {
         [(a, b)] if a == b => Some(*a),
         _ => None,
-    }
-}
-
-/// Sets the value of a place under all its names.
-pub fn learn(ints: &mut Ints, aliases: &Aliases, place: &Place, vals: Values) {
-    for n in aliases.names(place) {
-        if n.is_precise() {
-            ints.set(n, vals.clone());
-        }
     }
 }
 

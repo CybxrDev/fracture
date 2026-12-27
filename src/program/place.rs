@@ -1,6 +1,6 @@
 //! Access paths ("places"), maps keyed by them, and simple must-aliasing.
 
-use super::expr::{const_int, strip_casts};
+use super::expr::{const_int, strip_casts, walk};
 use crate::ir::{Expr, Name, Scope, Stmt, StmtKind};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -152,6 +152,17 @@ impl fmt::Display for Place {
     }
 }
 
+/// Whether an expression names a variable anywhere.
+pub fn mentions(e: &Expr, root: &Root) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        if let Expr::Var { .. } = x {
+            found |= Place::of(x).is_some_and(|p| p.root == *root);
+        }
+    });
+    found
+}
+
 /// A place that need not exist as a [`Place`], to look one up without making
 /// it. Sorts like one.
 trait Spelled {
@@ -270,6 +281,16 @@ impl<V: Clone + PartialEq> PlaceMap<V> {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Notes something learnt about the value in `p`: it holds under all the
+    /// names the value has.
+    pub fn learn(&mut self, aliases: &Aliases, p: &Place, v: &V) {
+        for n in aliases.names(p) {
+            if n.is_precise() {
+                self.set(n, v.clone());
+            }
+        }
     }
 
     /// Drops every fact about `prefix` and everything inside it: what an

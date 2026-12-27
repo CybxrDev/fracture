@@ -14,7 +14,8 @@
 //!
 //! Which functions these are is model data (`drops`, `reports_rights`).
 
-use super::{points, shared_name, written, Assignments, Use};
+use super::uses::Use;
+use super::{points, shared_name, written, Assignments};
 use crate::contract::*;
 use crate::families::{Store, NEEDS_FAILURE};
 use crate::ir::*;

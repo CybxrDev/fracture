@@ -20,6 +20,7 @@ use super::taint::{Summary, Taint};
 use super::value::{int_type, State};
 use crate::ir::*;
 use crate::program::expr::walk;
+use crate::program::place::mentions;
 use crate::program::summary::Summaries;
 use crate::program::*;
 use std::collections::HashSet;
@@ -81,24 +82,6 @@ fn address<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
     }
 }
 
-/// Whether an lvalue is a part of a parameter, temporary or automatic
-/// variable, and not something one of them points to.
-fn is_variable(program: &Program, f: FnIdx, e: &Expr) -> bool {
-    match e {
-        Expr::Var { scope, name } => match scope {
-            Scope::Global => false,
-            Scope::Local => {
-                let mut locals = program.func(f).locals.iter();
-                locals.any(|v| v.name == *name && !v.is_static)
-            }
-            Scope::Param | Scope::Temp => true,
-        },
-        Expr::Field { base, .. } => is_variable(program, f, base),
-        Expr::Index { base, .. } => is_array(program, f, base) && is_variable(program, f, base),
-        _ => false,
-    }
-}
-
 /// The value of an array is its address, which never changes.
 fn is_array(program: &Program, f: FnIdx, e: &Expr) -> bool {
     let ty = program.type_of(f, e);
@@ -129,7 +112,7 @@ pub fn exposed(program: &Program, f: FnIdx) -> HashSet<Root> {
             walk(e, &mut |x| {
                 if let Expr::Addr { e } = x {
                     // Not `&p[1]` for a pointer `p`.
-                    let p = Place::of(e).filter(|_| is_variable(program, f, e));
+                    let p = Place::of(e).filter(|_| program.is_variable(f, e));
                     out.extend(p.map(|p| p.root));
                 }
             });
@@ -147,7 +130,7 @@ impl Reads {
             loads(e, &mut |x| {
                 if is_fickle(program, f, x) {
                     out = None;
-                } else if !is_variable(program, f, x) && !is_array(program, f, x) {
+                } else if !program.is_variable(f, x) && !is_array(program, f, x) {
                     let ty = program.type_of(f, x).and_then(int_type);
                     if !matches!(ty, Some((8, _))) || Place::of(x).is_some_and(|p| p.is_global()) {
                         out = out.map(|_| Reads::Memory);
@@ -171,7 +154,7 @@ impl Reads {
                             block: n,
                             stmt: i,
                         };
-                        let g = only_target(program, at)?;
+                        let g = known_target(program, at)?;
                         called = called.max(done.get(g).reads?);
                         dst.as_ref()
                     }
@@ -179,7 +162,7 @@ impl Reads {
                     StmtKind::Opaque { .. } => return None,
                 };
                 if let Some(dst) = dst {
-                    if !is_variable(program, f, dst) || is_fickle(program, f, dst) {
+                    if !program.is_variable(f, dst) || is_fickle(program, f, dst) {
                         return None;
                     }
                     address(dst, &mut |x| look(x));
@@ -191,15 +174,9 @@ impl Reads {
     }
 }
 
-/// The function a call runs, if it is named there and part of the program.
-fn only_target(program: &Program, at: Point) -> Option<FnIdx> {
-    let StmtKind::Call { callee, .. } = &program.stmt(at)?.kind else {
-        return None;
-    };
-    match (callee, &program.calls().site(at)?.targets[..]) {
-        (Callee::Direct { .. }, [t]) => t.func.def(),
-        _ => None,
-    }
+/// The function of the program a call runs, if it is named there.
+fn known_target(program: &Program, at: Point) -> Option<FnIdx> {
+    program.only_target(at)?.func.def()
 }
 
 impl State {
@@ -236,15 +213,7 @@ impl State {
 
 impl Read {
     fn mentions(&self, root: &Root) -> bool {
-        let mut found = false;
-        for a in &self.args {
-            walk(a, &mut |x| {
-                if let Expr::Var { .. } = x {
-                    found |= Place::of(x).is_some_and(|p| p.root == *root);
-                }
-            });
-        }
-        found
+        self.args.iter().any(|a| mentions(a, root))
     }
 }
 
@@ -256,7 +225,7 @@ impl Taint<'_> {
         match &stmt.kind {
             StmtKind::Assign { dst, .. } => self.written(at, dst, st),
             StmtKind::Call { .. } => {
-                let target = only_target(self.program, at);
+                let target = known_target(self.program, at);
                 if target.is_none_or(|g| self.summaries.get(g).reads.is_none()) {
                     st.drop_reads(|_| true);
                 }
@@ -280,7 +249,7 @@ impl Taint<'_> {
         let Some(p) = Place::of(dst) else {
             return st.drop_reads(|_| true);
         };
-        if is_variable(self.program, at.func, dst) && !st.exposed.contains(&p.root) {
+        if self.program.is_variable(at.func, dst) && !st.exposed.contains(&p.root) {
             let from = |r: &Read| r.from.iter().flatten().any(|x| *x == p.root);
             return st.drop_reads(|r| r.mentions(&p.root) || from(r));
         }
@@ -320,7 +289,7 @@ impl Taint<'_> {
         if st.reads.is_empty() {
             return None;
         }
-        let g = only_target(self.program, at)?;
+        let g = known_target(self.program, at)?;
         let mut all = st.reads.iter();
         all.find(|r| r.callee == g && r.args == args).cloned()
     }
@@ -329,7 +298,7 @@ impl Taint<'_> {
     /// when a second one would give the same.
     pub fn new_read(&self, at: Point, args: &[Expr], st: &State) -> Option<Arc<Read>> {
         let (program, f) = (self.program, at.func);
-        let callee = only_target(program, at)?;
+        let callee = known_target(program, at)?;
         let reads = self.summaries.get(callee).reads?;
         int_type(&program.func(callee).ret)?;
         if st.reads.len() >= MAX_KEPT {
@@ -344,7 +313,7 @@ impl Taint<'_> {
                 }
                 let root = Place::of(x).map(|p| p.root);
                 from_memory |=
-                    !is_variable(program, f, x) || root.is_none_or(|r| st.exposed.contains(&r));
+                    !program.is_variable(f, x) || root.is_none_or(|r| st.exposed.contains(&r));
             });
         }
         if fickle {
@@ -382,7 +351,7 @@ impl Taint<'_> {
         if !st.reads.contains(read) {
             // `n = f(n)`: calling again is something else.
             let own = read.mentions(&p.root) || read.from.iter().flatten().any(|x| *x == p.root);
-            let private = is_variable(self.program, at.func, dst) && !st.exposed.contains(&p.root);
+            let private = self.program.is_variable(at.func, dst) && !st.exposed.contains(&p.root);
             if own || !private {
                 return;
             }

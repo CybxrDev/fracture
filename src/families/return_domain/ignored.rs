@@ -15,7 +15,9 @@
 //! 3. Nothing of the kind is seen, but nearly all others look at the result.
 //!    That is weak: most such calls are ignored on purpose.
 
-use super::{describe, overlap, sample, Item, Matcher, Use};
+use super::domain::{describe, overlap, sample, Item};
+use super::matching::Matcher;
+use super::uses::Use;
 use crate::contract::*;
 use crate::families::of_others;
 use crate::ir::*;

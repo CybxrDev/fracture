@@ -5,6 +5,7 @@
 
 OLD and NEW are engine binaries. Prints strong findings (0.7 or more) per release, the ones that
 came and went, and every CVE whose place changed. Results are cached per binary under build/compare.
+The saved FIR comes from `bench/run prepare` and `bench/run scan` for each set, and is deleted after a round of work.
 Without --all, only vulnerable releases are compared, and those that take the engine more than 20 s are left out:
 quick enough for every change. Run it with --all before landing.
 --sample prints N of the new strong findings, drawn with --seed, to be judged by reading.

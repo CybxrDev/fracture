@@ -1,6 +1,12 @@
 # Writing a family
 
-Which files a new family touches is in [architecture.md](architecture.md#adding-a-family). This page is about the analysis itself. It starts as one file in `src/families/`, with a directory of the same name once it grows. `nullness.rs` is the example to copy from.
+Which files a new family touches is in [architecture.md](architecture.md#adding-a-family). This page is about the analysis itself. It starts as one file in `src/families/`, with a directory of the same name once it grows. `nullness` is the example to copy from:
+
+- `nullness.rs`: what the family looks for, and `run`.
+- `nullness/analysis.rs`: steps 2 and 3 below. Where each pointer may come from, as an `Analysis`, and the summary made of it.
+- `nullness/summary.rs`: what callers get to know about a function.
+- `nullness/matching.rs`: steps 4 and 5. Assumptions, guarantees and findings.
+- `nullness/known.rs` and `fields.rs`: reasons for doubt, and a second kind of mismatch. A new family needs neither.
 
 ## Steps
 
@@ -25,6 +31,8 @@ Which files a new family touches is in [architecture.md](architecture.md#adding-
 | What type is it? | `program.type_of(f, expr)` |
 | Can control come back or skip this block? | `program.call_returns(at)` for one call (it also knows fatal signals), `program.may_return`, `program.avoidable` |
 | Which library calls open, need or close a handle? | `FnModel::handles`, with `allocates` and `frees` |
+| Is this storage of the function's own, or behind a pointer? | `program.is_variable(f, expr)` |
+| Does this call run one function, named there? | `program.only_target(at)` |
 | Which programs is this function part of? | `program.programs(f)`; `Target::programs` for a call |
 | Which integers can this expression be? | `consts::eval` and `consts::edge`; `program.call_results(at)` for a call |
 
@@ -34,6 +42,7 @@ Which files a new family touches is in [architecture.md](architecture.md#adding-
 - One scan can cover several programs. Along a chain of calls, intersect `Target::programs`: if nothing is left, no program contains the whole chain.
 - `Test` removes casts that keep the value. A remaining cast can change it (`(size_t)n` with a signed `n`), so the test then speaks about the cast, while `Place::of` ignores casts. Check for `Expr::Cast` where the sign matters.
 - An ignored result still has a `dst`: a temporary nobody reads.
+- What a test teaches about a value holds under all its names: `PlaceMap::learn`.
 - After a call, decide what it may have overwritten: `place::clobber` and `Aliases::call`.
 - States are cloned at every edge. Store only what the family needs, and implement `Domain::forget`.
 - `flow.converged` is false if a lattice kept growing. Implement `Domain::widen` for long chains.

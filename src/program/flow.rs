@@ -3,7 +3,7 @@
 //! Implement [`Analysis`] (what statements and edges do to a state) and
 //! [`Domain`] (how states join), call [`Flow::run`], then use
 //! [`Flow::replay`] to look at the state before every reachable statement.
-//! See `families/nullness.rs` for a complete use.
+//! See `families/nullness/analysis.rs` for a complete use.
 
 mod refine;
 
