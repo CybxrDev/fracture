@@ -41,7 +41,7 @@ Both checks load a small library (`src/verify/shim.c`, built with `cc`) into the
 
 ## Sandbox
 
-The command runs under the rules of `scripts/sandboxed`, which is built into `fracture`. It can write only to `.fracture/verify` in the working directory (`HOME` and `TMPDIR` point into it), has no network but loopback, cannot read your home directory except the working directory, and cannot signal other programs. If the sandbox does not start, nothing runs. `--no-sandbox` runs the command with all your rights.
+The command runs under the rules of `scripts/sandboxed`, which is built into `fracture`. It can write only to `.fracture/verify` in the working directory (`HOME` and `TMPDIR` point into it), has no network but loopback, cannot read your home directory except the working directory, and cannot signal other programs. If the sandbox does not start, nothing runs. `--no-sandbox` runs the command with all your rights. On macOS it cannot reach system services such as the clipboard, the keychain or the one that starts apps. Of your environment it gets only the usual variables of a build (`keep` in `scripts/sandboxed`); give others in front of the command, `fracture verify ID -- NAME=VALUE ./prog`.
 
 Linux uses `bubblewrap` instead of `sandbox-exec`.
 

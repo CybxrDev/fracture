@@ -328,12 +328,12 @@ exit 3
         ],
     );
     let run = |capture: &[&str]| {
-        let line = [capture, &["make"][..]].concat();
+        let line = [&["env", "FLAGS=-O2"], capture, &["make"][..]].concat();
         let mut c = sandboxed(&dir, &line);
         let path = std::env::var("PATH").unwrap();
         c.env("PATH", format!("{}/tools:{path}", dir.display()));
         // Unusual name, found through PATH.
-        c.env("CC", "mycc -DFIRST").env("FLAGS", "-O2");
+        c.env("CC", "mycc -DFIRST");
         output(c)
     };
     let plain = run(&[]);

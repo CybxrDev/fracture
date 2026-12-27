@@ -4,10 +4,8 @@
   bench/run prepare [ID...]   verify checksums, unpack, configure and capture (sandboxed)
   bench/run scan [ID...]      scan prepared releases, no focus, model or hint
   bench/run score [ID...]     print the table; --markdown for docs/benchmarks.md
-  --set heldout               use bench/heldout.toml: code nobody tunes on, results kept apart
-  --set heldout2              the same with bench/heldout2.toml, the second such set
-  --set heldout3              the same with bench/heldout3.toml, the third
-  --set heldout4              the same with bench/heldout4.toml, the fourth
+  --set heldout               use bench/heldout.toml: code nobody had tuned on, results kept apart
+  --set heldout2 (3, 4)       the same with the second, third and fourth such set
   -j N                        releases handled at the same time (default 2)
 
 A flaw counts as found ("yes") when a finding of the expected family names one expected holder
@@ -18,22 +16,38 @@ the assumption, not the one that relies on it. Neither counts as found. A flaw c
 such finding remains in the fixed release. Rank is by confidence among all findings;
 Group is the place in the report, where findings with one cause are one entry.
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile, time, tomllib, urllib.request
+import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile, time, urllib.request
+
+from match import SETS, matches, targets as read_set
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "bench/work"
-RESULTS = {"targets": WORK / "results", "heldout": WORK / "results-heldout", "heldout2": WORK / "results-heldout2",
-           "heldout3": WORK / "results-heldout3",
-           "heldout4": WORK / "results-heldout4"}
+RESULTS = {name: WORK / directory for name, directory in SETS.items()}
 LIMIT = 300  # seconds for one scan: more than that is a defect
 FRACTURE = ROOT / "target/release/fracture"
 SANDBOX = ROOT / "scripts/sandboxed"
 OPENSSL_FLAGS = "-Iinclude -I. -Icrypto -DOPENSSL_THREADS -D_REENTRANT -DDSO_DLFCN -DHAVE_DLFCN_H -DL_ENDIAN".split()
 
 
+def build_log(name):
+    """Kept out of the tree: code that runs there could plant a link in its place."""
+    return WORK / "logs" / f"{name}.log"
+
+
 def sandboxed(tree, *cmd):
-    with open(tree / "bench-build.log", "ab") as log:
+    file = build_log(tree.name)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with open(file, "ab") as log:
         return subprocess.run([SANDBOX, tree, *cmd], stdout=log, stderr=log).returncode
+
+
+def put(tree, file, text):
+    """Write into a tree after its code has run, without following links that it may have left."""
+    if not file.parent.resolve().is_relative_to(tree.resolve()):
+        raise SystemExit(f"{file} leads out of {tree}")
+    file.unlink(missing_ok=True)
+    with open(file, "x") as out:
+        out.write(text)
 
 
 def openssh(tree):
@@ -115,7 +129,7 @@ def make(configure="", build="", drop=()):
         if drop:
             units = json.loads(database.read_text())
             path = lambda u: pathlib.Path(u["directory"]) / u["file"]
-            database.write_text(json.dumps([u for u in units if not any(path(u).is_relative_to(tree / d) for d in drop)]))
+            put(tree, database, json.dumps([u for u in units if not any(path(u).is_relative_to(tree / d) for d in drop)]))
     return recipe
 
 
@@ -178,10 +192,11 @@ def prepare(archive, name, pin):
     tree.rmdir()
     (tree.parent / f".{name}" / top).rename(tree)
     shutil.rmtree(tree.parent / f".{name}")
+    build_log(name).unlink(missing_ok=True)
     problem = recipe(name, pin)(tree)
     if problem:
-        return f"{name}: {problem}, see {tree}/bench-build.log"
-    (tree / ".bench-ready").touch()
+        return f"{name}: {problem}, see {build_log(name)}"
+    put(tree, tree / ".bench-ready", "")
     return f"{name}: prepared"
 
 
@@ -209,28 +224,6 @@ def scan(name, results, engine, commit):
     seconds = time.time() - start
     (out / "meta.json").write_text(json.dumps({"exit": code, "seconds": round(seconds, 1), "commit": commit}))
     return f"{name}: exit {code}, {seconds:.0f} s"
-
-
-def short(function):
-    return function.rsplit("::", 1)[-1]
-
-
-def matches(result, target, need="both"):
-    """Findings for the target's flaw as (rank, finding), best first. `need`: "both", "holder" or "provider"."""
-    holders = {h["function"] for h in target["expected"].get("holder", [])}
-    providers = {p["function"] for p in target["expected"].get("provider", [])}
-    assumptions = {a["id"]: a for a in result["assumptions"]}
-    guarantees = {g["id"]: g for g in result["guarantees"]}
-    ranked = sorted(result["findings"], key=lambda f: -f["confidence"])
-    for rank, f in enumerate(ranked, 1):
-        if f["family"] != target["family"]:
-            continue
-        on_path = {short(step["func"]) for step in f["path"]}
-        held_by = {short(assumptions[f["assumption"]]["holder"])} | on_path
-        provided_by = {short(f["violator"])} | on_path | {short(guarantees[g]["provider"]) for g in f["guarantees"]}
-        held, provided = bool(held_by & holders), bool(provided_by & providers)
-        if {"both": held and (provided or not providers), "holder": held, "provider": provided}[need]:
-            yield rank, f
 
 
 def group_rank(result, finding):
@@ -280,7 +273,7 @@ def main():
     p.add_argument("--markdown", action="store_true")
     p.add_argument("--set", choices=RESULTS, default="targets")
     args = p.parse_args()
-    targets = tomllib.loads((ROOT / f"bench/{args.set}.toml").read_text())["target"]
+    targets = read_set(args.set)
     unknown = set(args.ids) - {t["id"] for t in targets}
     if unknown:
         sys.exit(f"unknown target: {', '.join(sorted(unknown))}")

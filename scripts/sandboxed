@@ -3,8 +3,10 @@
 #   scripts/sandboxed DIR CMD...
 # Writes only inside DIR (which also holds HOME and TMPDIR). No network except
 # loopback. No access to personal files or SSH configuration, no signals to other
-# programs, and the system's own ssh binaries cannot be run. Refuses to run
-# when no sandbox is available.
+# programs, and the system's own ssh binaries cannot be run. On macOS no system
+# services either, such as the clipboard, the keychain or starting apps. Of the
+# environment only the variables in `keep` get through: set others in CMD, with
+# `env NAME=VALUE CMD`. Refuses to run when no sandbox is available.
 set -eu
 [ $# -ge 2 ] || { echo "usage: scripts/sandboxed DIR CMD..." >&2; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -16,7 +18,11 @@ esac
 mkdir -p "$dir/.sandbox/home" "$dir/.sandbox/tmp"
 real_home=$HOME
 export HOME="$dir/.sandbox/home" TMPDIR="$dir/.sandbox/tmp"
-unset SSH_AUTH_SOCK SSH_AGENT_PID
+keep=" PATH HOME TMPDIR PWD LANG LC_ALL LC_CTYPE TERM USER LOGNAME SHELL CC CXX CPP CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS
+ MAKEFLAGS SDKROOT DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET LLVM_PREFIX FRACTURE_CLANG "
+for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+  case $keep in *[[:space:]]"$name"[[:space:]]*) ;; *) unset "$name" ;; esac
+done
 cd "$dir"
 case $(uname) in
 Darwin)
@@ -34,7 +40,12 @@ Darwin)
 (deny file-read-data (subpath \"/private/etc/ssh\"))
 (deny signal)
 (allow signal (target same-sandbox))
-(deny process-exec (literal \"/usr/sbin/sshd\") (literal \"/usr/bin/ssh\") (literal \"/usr/bin/sudo\") (literal \"/bin/launchctl\") (literal \"/usr/bin/osascript\"))"
+(deny mach-lookup)
+(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.logger\") (global-name \"com.apple.logd\") (global-name \"com.apple.diagnosticd\"))
+(deny appleevent-send)
+(deny lsopen)
+(deny job-creation)
+(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/sbin/sshd\") (literal \"/usr/bin/ssh\") (literal \"/usr/bin/sudo\") (literal \"/bin/launchctl\") (literal \"/usr/bin/osascript\"))"
   exec /usr/bin/sandbox-exec -p "$profile" "$@" ;;
 Linux)
   command -v bwrap >/dev/null || { echo "sandboxed: install bubblewrap" >&2; exit 3; }

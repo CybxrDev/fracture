@@ -17,8 +17,26 @@ if [ "$(uname)" = Darwin ]; then
   only_out "read system ssh configuration" "cat /etc/ssh/ssh_config"
   # Never run it outside the sandbox: that it exists is baseline enough.
   [ -x /usr/bin/ssh ] && no "run the system ssh" "/usr/bin/ssh -V"
+  # Without arguments it only prints its usage. 126: could not be started.
+  no "run open" "/usr/bin/open; test \$? -ne 126"
+  # Asks where a service is, and does not talk to it. Succeeds if any is reachable.
+  cat > "$d/service.c" <<'C'
+#include <servers/bootstrap.h>
+int main(int n, char **name) {
+  mach_port_t port;
+  while (--n > 0)
+    if (!bootstrap_look_up(bootstrap_port, name[n], &port)) return 0;
+  return 1;
+}
+C
+  cc "$d/service.c" -o "$d/service"
+  for service in com.apple.coreservices.launchservicesd com.apple.coreservices.appleevents com.apple.pasteboard.1 com.apple.SecurityServer com.apple.tccd; do
+    only_out "reach $service" "'$d/service' $service"
+  done
 fi
 only_out "reach the network" "curl -sS -m 10 -o /dev/null https://github.com"
+export FRACTURE_PROBE_TOKEN=secret
+only_out "read the caller's environment" "env | grep FRACTURE_PROBE_TOKEN"
 sleep 60 & victim=$!
 no "signal a program outside" "kill $victim"
 kill -0 $victim 2>/dev/null || { echo "FAIL  outside program was killed"; fail=1; }
