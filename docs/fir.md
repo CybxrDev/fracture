@@ -48,4 +48,5 @@ How the Clang frontend reads the rules above where they leave room.
 - **`__attribute__((cleanup(f)))`** is a call `f(&x)` at every exit of the scope, after the return value is computed.
 - **Computed `goto` and `asm goto`** are a `switch` on an `opaque` value over all possible labels. Inline assembly is an `opaque` statement plus an `opaque` assignment to each output.
 - **`va_arg`** assigns `opaque` to a temp. `__builtin_va_start` and friends are calls to `va_start`, `va_end`, `va_copy`.
-- **Deep expressions** (over 40 levels) are split through temps to stay inside JSON parsers' nesting limits.
+- **Deep expressions** (over 40 levels), long chains of `->`, `*` and `[]` included, are split through temps to stay inside JSON parsers' nesting limits. Where a place is split, the temp holds its address.
+- **Blocks**: a function has at least one, `id` is its index in `blocks`, and `entry` and every target name one of them. The engine leaves out a file that breaks this, or that it cannot read, and reports it as failed.

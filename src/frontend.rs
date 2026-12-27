@@ -3,8 +3,9 @@
 use crate::capture::DATABASE;
 use crate::ir::{Unit, FIR_VERSION};
 use crate::link::{self, normalize, Link};
-use crate::program::{Linker, Models, Program, Recipe};
-use crate::scan::FailedFile;
+use crate::program::{flow, Linker, Models, Program, Recipe};
+use crate::report::count;
+use crate::scan::{FailedFile, NOT_C};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -25,6 +26,8 @@ pub struct Inputs {
     pub sources: Vec<PathBuf>,
     /// Directories holding a `compile_commands.json`, with its files.
     pub databases: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// C++ files that were found beside them and are not analysed.
+    pub not_c: Vec<PathBuf>,
     pub flags: Vec<String>,
 }
 
@@ -53,17 +56,25 @@ impl Inputs {
             } else if path.is_file() {
                 inputs.sources.push(path.clone());
             } else if path.is_dir() {
-                if let Some(found) = find_database(path)? {
-                    inputs.databases.push(found);
+                if let Some((dir, files)) = find_database(path)? {
+                    let (cpp, c) = files.into_iter().partition(|f| is_cpp(f));
+                    inputs.databases.push((dir, c));
+                    inputs.not_c.extend::<Vec<_>>(cpp);
                     continue;
                 }
                 let mut files = vec![];
                 walk_dir(path, &mut files)?;
                 files.sort();
+                let (cpp, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_cpp(f));
                 let (fir, c): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_fir(f));
                 if c.is_empty() && fir.is_empty() {
-                    return Err(format!("no C files under {}", path.display()));
+                    let but = match cpp.len() {
+                        0 => String::new(),
+                        n => format!(", only {}", count(n, "C++ file")),
+                    };
+                    return Err(format!("no C files under {}{but}", path.display()));
                 }
+                inputs.not_c.extend(cpp);
                 if c.is_empty() {
                     inputs.fir.extend(fir);
                 } else {
@@ -81,6 +92,15 @@ fn is_fir(p: &Path) -> bool {
     p.to_str().is_some_and(|s| s.ends_with(".fir.json"))
 }
 
+fn is_c(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x == "c")
+}
+
+fn is_cpp(p: &Path) -> bool {
+    let known = ["cc", "cp", "cpp", "cxx", "c++", "C", "CPP"];
+    p.extension().is_some_and(|x| known.iter().any(|k| x == *k))
+}
+
 fn absolute(p: &Path) -> Result<PathBuf, String> {
     std::path::absolute(p)
         .map(|p| normalize(&p))
@@ -93,7 +113,7 @@ fn find_database(project: &Path) -> Result<Option<(PathBuf, Vec<PathBuf>)>, Stri
         let db = dir.join(DATABASE);
         if db.is_file() {
             let files = database_files(&db)?;
-            if !files.is_empty() {
+            if files.iter().any(|f| is_c(f)) {
                 return Ok(Some((dir, files)));
             }
         }
@@ -125,13 +145,14 @@ fn recipes(dir: &Path) -> Result<Vec<Recipe>, String> {
     Ok(link::recipes(&links, &objects))
 }
 
+/// The C and C++ files a database names.
 fn database_files(db: &Path) -> Result<Vec<PathBuf>, String> {
     let entries: Vec<DbEntry> = read_json(db)?;
     let mut seen = BTreeSet::new();
     Ok(entries
         .into_iter()
         .map(|e| normalize(&e.directory.join(e.file)))
-        .filter(|f| f.extension().is_some_and(|x| x == "c") && seen.insert(f.clone()))
+        .filter(|f| (is_c(f) || is_cpp(f)) && seen.insert(f.clone()))
         .collect())
 }
 
@@ -142,9 +163,7 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let hidden = entry.file_name().to_string_lossy().starts_with('.');
         match entry.file_type() {
             Ok(t) if t.is_dir() && !hidden => walk_dir(&path, out)?,
-            Ok(t)
-                if t.is_file() && (path.extension().is_some_and(|e| e == "c") || is_fir(&path)) =>
-            {
+            Ok(t) if t.is_file() && (is_c(&path) || is_cpp(&path) || is_fir(&path)) => {
                 out.push(path)
             }
             _ => {}
@@ -198,7 +217,9 @@ pub fn load(
     models: Models,
     jobs: usize,
 ) -> Result<Loaded, String> {
-    let mut files = inputs.fir.clone();
+    // Each with the source it was made from, if this scan made it.
+    let mut files: Vec<(PathBuf, Option<PathBuf>)> =
+        inputs.fir.iter().map(|f| (f.clone(), None)).collect();
     let mut failed = vec![];
     if !inputs.sources.is_empty() || !inputs.databases.is_empty() {
         let frontend = locate()?;
@@ -234,7 +255,30 @@ pub fn load(
         )?;
         prune(fir_dir, &files)?;
     }
-    if files.is_empty() {
+    let mut linker = Linker::default();
+    for (dir, _) in &inputs.databases {
+        linker.link(recipes(dir)?);
+    }
+    let mut linked = 0;
+    for (fir, source) in &files {
+        match read_unit(fir) {
+            Ok(unit) => {
+                linker.add(unit);
+                linked += 1;
+            }
+            Err(reason) => {
+                if source.is_some() {
+                    // Else it would be reused as it is.
+                    let _ = std::fs::remove_file(fir);
+                }
+                failed.push(FailedFile {
+                    file: source.as_ref().unwrap_or(fir).display().to_string(),
+                    reason,
+                });
+            }
+        }
+    }
+    if linked == 0 {
         let failed: Vec<String> = failed
             .iter()
             .map(|f| format!("{}: {}", f.file, f.reason))
@@ -244,13 +288,10 @@ pub fn load(
             failed.join("\n  ")
         ));
     }
-    let mut linker = Linker::default();
-    for (dir, _) in &inputs.databases {
-        linker.link(recipes(dir)?);
-    }
-    for f in &files {
-        linker.add(read_unit(f)?);
-    }
+    failed.extend(inputs.not_c.iter().map(|f| FailedFile {
+        file: f.display().to_string(),
+        reason: NOT_C.into(),
+    }));
     Ok(Loaded {
         program: linker.finish(models),
         failed,
@@ -259,8 +300,8 @@ pub fn load(
 
 /// Removes what earlier scans left in `dir`, except the FIR in `files` and the
 /// lists of what it was made from.
-fn prune(dir: &Path, files: &[PathBuf]) -> Result<(), String> {
-    let keep: HashSet<&OsStr> = files.iter().filter_map(|f| f.file_name()).collect();
+fn prune(dir: &Path, files: &[(PathBuf, Option<PathBuf>)]) -> Result<(), String> {
+    let keep: HashSet<&OsStr> = files.iter().filter_map(|(f, _)| f.file_name()).collect();
     let error = |e| format!("cannot clean {}: {e}", dir.display());
     for entry in std::fs::read_dir(dir).map_err(error)?.flatten() {
         let name = entry.file_name();
@@ -274,18 +315,40 @@ fn prune(dir: &Path, files: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads FIR and checks what the engine relies on. The error is without the
+/// file name.
 fn read_unit(path: &Path) -> Result<Unit, String> {
-    let text = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = std::fs::read(path).map_err(|e| format!("cannot read its FIR: {e}"))?;
     let unit: Unit =
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&text).map_err(|e| format!("cannot read its FIR: {e}"))?;
     if unit.fir_version != FIR_VERSION {
         return Err(format!(
-            "{} has FIR version {}, but this engine reads version {FIR_VERSION}",
-            path.display(),
+            "its FIR has version {}, but this engine reads version {FIR_VERSION}",
             unit.fir_version
         ));
     }
+    check_blocks(&unit)?;
     Ok(unit)
+}
+
+/// Whether every block that a function names is there.
+fn check_blocks(unit: &Unit) -> Result<(), String> {
+    for f in &unit.functions {
+        let missing = |b: &u32| *b as usize >= f.blocks.len();
+        if missing(&f.entry) {
+            return Err(format!("bad FIR: `{}` has no block {}", f.id, f.entry));
+        }
+        for (b, i) in f.blocks.iter().zip(0..) {
+            if b.id != i {
+                let (f, id) = (&f.id, b.id);
+                return Err(format!("bad FIR: block {i} of `{f}` has the id {id}"));
+            }
+            if let Some(to) = flow::successors(&b.term.kind).into_iter().find(missing) {
+                return Err(format!("bad FIR: `{}` has no block {to}", f.id));
+            }
+        }
+    }
+    Ok(())
 }
 
 type Args<'a> = &'a (dyn Fn(&mut Command) + Sync);
@@ -300,11 +363,12 @@ fn run_all(
     jobs: usize,
     before: Args,
     after: Args,
-    files: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, Option<PathBuf>)>,
     failed: &mut Vec<FailedFile>,
 ) -> Result<(), String> {
+    // (Source, FIR) pairs.
     type Done = Vec<(PathBuf, PathBuf)>;
-    // Returns (source, FIR) pairs and why there might be fewer than asked for.
+    // Returns what was made and why there might be fewer than asked for.
     let run = |batch: &[PathBuf]| -> Result<(Done, String), String> {
         let mut c = Command::new(frontend);
         c.arg("--reuse").arg("--out").arg(out);
@@ -324,9 +388,15 @@ fn run_all(
         let mut lines = errors
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.contains("ignoring flag:"));
-        // After a crash the error output is a stack trace.
+            .filter(|l| !l.is_empty() && !l.contains("ignoring flag:"))
+            // Clang counts the errors before they are printed.
+            .filter(|l| !l.ends_with(" generated."))
+            .map(|l| l.strip_prefix("fracture-clang: ").unwrap_or(l));
         let reason = match (output.status.code(), lines.next()) {
+            // Otherwise the error output of a crash is a stack trace.
+            (None, Some(l)) if l.starts_with("LLVM ERROR: ") => {
+                format!("the frontend crashed ({}): {l}", output.status)
+            }
             (None, _) => format!("the frontend crashed ({})", output.status),
             (_, Some(l)) => l.to_string(),
             (_, None) => format!("the frontend produced nothing ({})", output.status),
@@ -335,7 +405,7 @@ fn run_all(
     };
     let batches: Vec<&[PathBuf]> = sources.chunks(BATCH).collect();
     let next = AtomicUsize::new(0);
-    type Outcome = Result<(Vec<PathBuf>, Vec<FailedFile>), String>;
+    type Outcome = Result<(Done, Vec<FailedFile>), String>;
     let results: Mutex<Vec<(usize, Outcome)>> = Mutex::new(vec![]);
     let one_batch = |batch: &[PathBuf]| -> Outcome {
         let (mut done, first_reason) = run(batch)?;
@@ -357,7 +427,7 @@ fn run_all(
             }
             done.extend(retry);
         }
-        Ok((done.into_iter().map(|(_, fir)| fir).collect(), lost))
+        Ok((done, lost))
     };
     std::thread::scope(|s| {
         for _ in 0..jobs.min(batches.len()) {
@@ -375,10 +445,10 @@ fn run_all(
     let mut results = results.into_inner().expect("workers are done");
     results.sort_by_key(|(i, _)| *i);
     for (_, r) in results {
-        let (fir, lost) = r?;
-        for f in fir {
-            if !files.contains(&f) {
-                files.push(f);
+        let (done, lost) = r?;
+        for (source, fir) in done {
+            if !files.iter().any(|(f, _)| *f == fir) {
+                files.push((fir, Some(source)));
             }
         }
         failed.extend(lost);

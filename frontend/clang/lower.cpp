@@ -115,6 +115,10 @@ private:
     return t;
   }
   ExprP bounded(ExprP e) { return e->depth > MaxDepth ? toTemp(e) : e; }
+  /// The same for storage: its address goes to the temp, so it stays the same place.
+  ExprP boundedPlace(ExprP e) {
+    return e->depth > MaxDepth ? fir::mkDeref(toTemp(fir::mkAddr(e))) : e;
+  }
   void opaqueStmt(std::string text) {
     fir::Stmt s;
     s.loc = here;
@@ -281,8 +285,11 @@ ExprP Lowering::castValue(const CastExpr *c) {
   const Expr *sub = c->getSubExpr();
   switch (c->getCastKind()) {
   case CK_NullToPointer: return fir::mkNull();
+  case CK_LValueToRValue: {
+    ExprP v = value(sub);
+    return c->getType()->isPointerType() ? bounded(v) : v;
+  }
   case CK_ToVoid:
-  case CK_LValueToRValue:
   case CK_NoOp:
   case CK_BitCast:
   case CK_ArrayToPointerDecay:
@@ -300,7 +307,7 @@ ExprP Lowering::unary(const UnaryOperator *u) {
   const Expr *sub = u->getSubExpr();
   switch (u->getOpcode()) {
   case UO_Deref: return fir::mkDeref(value(sub));
-  case UO_AddrOf: return fir::mkAddr(value(sub));
+  case UO_AddrOf: return bounded(fir::mkAddr(value(sub)));
   case UO_Plus: return value(sub);
   case UO_Minus: return bounded(fir::mkUn("-", value(sub)));
   case UO_Not: return bounded(fir::mkUn("~", value(sub)));
@@ -322,7 +329,7 @@ ExprP Lowering::member(const MemberExpr *m) {
     m = outer;
   }
   ExprP base = value(m->getBase());
-  if (m->isArrow()) base = fir::mkDeref(base);
+  base = m->isArrow() ? fir::mkDeref(base) : boundedPlace(base);
   const RecordDecl *rd = cast<FieldDecl>(m->getMemberDecl())->getParent();
   return fir::mkField(base, unit.recordName(rd), field->getNameAsString());
 }
@@ -346,7 +353,7 @@ ExprP Lowering::value(const Expr *e) {
   if (const auto *m = dyn_cast<MemberExpr>(e)) return member(m);
   if (const auto *r = dyn_cast<DeclRefExpr>(e)) return reference(r->getDecl());
   if (const auto *s = dyn_cast<ArraySubscriptExpr>(e))
-    return fir::mkIndex(value(s->getBase()), bounded(value(s->getIdx())));
+    return fir::mkIndex(boundedPlace(value(s->getBase())), bounded(value(s->getIdx())));
   if (const auto *b = dyn_cast<BinaryOperator>(e)) {
     if (b->isAssignmentOp()) return value(b->getLHS());
     if (b->getOpcode() == BO_Comma) return value(b->getRHS());

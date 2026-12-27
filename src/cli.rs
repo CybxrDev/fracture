@@ -245,15 +245,22 @@ fn run_scan(args: ScanArgs) -> Result<ExitCode, String> {
     let loaded = frontend::load(&inputs, Path::new(".fracture/fir"), models, jobs)?;
     let mut result = scan::analyze_with(&loaded.program, &args.view.family, jobs);
     result.failed = loaded.failed;
-    verify::apply(&mut result, Path::new("."))?;
+    // A scan can take long: what was verified before must not cost it.
+    let applied = verify::apply(&mut result, Path::new("."));
     let saved = result.save(Path::new("."))?;
     eprintln!("fracture: saved to {}", saved.display());
+    applied.map_err(damaged)?;
     show(&result, &args.view, None)
+}
+
+/// What to do if it cannot be read which findings were verified.
+fn damaged(e: String) -> String {
+    format!("{e}\n  remove that file, which forgets what was verified, and run `fracture report`")
 }
 
 fn run_report(args: ReportArgs) -> Result<ExitCode, String> {
     let mut result = ScanResult::load(Path::new("."))?;
-    verify::apply(&mut result, Path::new("."))?;
+    verify::apply(&mut result, Path::new(".")).map_err(damaged)?;
     show(&result, &args.view, args.finding.as_deref())
 }
 
@@ -310,8 +317,8 @@ fn run_assist(args: AssistArgs) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     eprintln!(
-        "fracture: giving {} findings and the code around them to `{}`",
-        asked.len(),
+        "fracture: giving {} and the code around to `{}`",
+        report::count(asked.len(), "finding"),
         args.command
     );
     let answer = assist::ask(&args.command, &prompt, Duration::from_secs(args.timeout))?;
@@ -367,6 +374,11 @@ fn show(result: &ScanResult, view: &ViewArgs, finding: Option<&str>) -> Result<E
         min_confidence: view.min_confidence,
         limit,
     };
+    if let Some(name) = report::unknown_focus(result, &view.focus) {
+        return Err(format!(
+            "--focus: no function, file or directory of the scan is called `{name}`"
+        ));
+    }
     let report = match finding {
         Some(id) => Report::of_finding(result, id)
             .ok_or_else(|| format!("the last scan has no finding `{id}`"))?,

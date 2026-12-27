@@ -21,7 +21,7 @@
 mod fields;
 mod known;
 
-use super::{one_cause, FamilyAnalysis, Store, NEEDS_FAILURE};
+use super::{of_others, one_cause, FamilyAnalysis, Store, NEEDS_FAILURE};
 use crate::contract::*;
 use crate::ir::*;
 use crate::program::expr::{
@@ -1599,7 +1599,7 @@ impl<'a> Matcher<'a, '_> {
                     0 | 1 => 0.95,
                     _ => 0.6 + 0.4 * f64::min(1.0, 2.0 * f64::from(checked) / f64::from(total)),
                 };
-                let name = format!("{checked} of {total} other callers check for NULL");
+                let name = of_others(checked, total, "check for NULL");
                 finding.factor(name, value);
                 // Whether a lookup finds something its callers often know. That
                 // making something works, nobody knows.

@@ -54,7 +54,7 @@ The name of the last one says more than it means: a sanitizer saw the mistake ha
 
 `models/*.toml` say what library functions do: whether they return NULL, which values mean failure, what they free, whether a signal handler may call them, where input comes from. They are built into the binary. `FnModel` in `src/program/models.rs` lists and explains every field.
 
-For functions of your own that Fracture misjudges or cannot see, write a file and give it with `--model FILE`. What it says replaces the shipped model field by field. An unknown field is an error.
+For functions of your own that Fracture misjudges or cannot see, write a file and give it with `--model FILE`. What it says replaces the shipped model field by field, and an empty list or `false` switches a shipped fact off. An unknown field is an error.
 
 ```toml
 [[fn]]

@@ -10,7 +10,7 @@ mod signal_context;
 mod trust_boundary;
 
 use crate::contract::*;
-use crate::program::Program;
+use crate::program::{temps, Program};
 use std::collections::HashMap;
 
 /// One kind of contract.
@@ -32,6 +32,68 @@ fn one_cause(holders: usize, good: u32, total: u32) -> Option<(String, f64)> {
         let name = format!("{holders} functions do the same, and few others do not");
         (name, f64::max(0.6, (FEW as f64 / holders as f64).sqrt()))
     })
+}
+
+/// Names the factor for what other callers of the same function do.
+fn of_others(good: u32, total: u32, what: &str) -> String {
+    match total {
+        0 => "no other caller to compare with".into(),
+        _ => format!("{good} of {total} other callers {what}"),
+    }
+}
+
+/// Rewrites texts so that they say what the source has where the frontend
+/// made a temporary. Ids and subjects, which only have to be the same in the
+/// next scan, stay.
+pub fn spell_out_temps(
+    program: &Program,
+    assumptions: &mut [Assumption],
+    guarantees: &mut [Guarantee],
+    findings: &mut [Finding],
+) {
+    fn mentions(text: &str, temp: &str) -> bool {
+        temps::split(text).contains(&(true, temp))
+    }
+    let plain = |func: &str, text: &mut String| {
+        if let Some(f) = program.find(func).filter(|_| text.contains('%')) {
+            *text = program.without_temps(f, text);
+        }
+    };
+    let index: HashMap<String, usize> = (assumptions.iter().map(|a| a.id.clone()))
+        .zip(0..)
+        .collect();
+    for f in findings {
+        let holder = index.get(&f.assumption).map(|i| &assumptions[*i]);
+        for text in [&mut f.title, &mut f.why] {
+            // A temporary is the one of the function that something else said
+            // about the finding names it for.
+            let owner = |temp: &str| {
+                let step = f.path.iter().find(|e| mentions(&e.note, temp));
+                let holder = holder.filter(|a| step.is_none() || mentions(&a.statement, temp));
+                holder.map(|a| &a.holder).or(step.map(|e| &e.func))
+            };
+            let parts = temps::split(text).into_iter().map(|(temp, part)| {
+                let owner = owner(part).filter(|_| temp);
+                match owner.and_then(|f| program.find(f)) {
+                    Some(f) => program.temp_source(f, part),
+                    None => part.into(),
+                }
+            });
+            *text = parts.collect();
+        }
+        for e in &mut f.path {
+            plain(&e.func, &mut e.note);
+        }
+    }
+    let evidence = (assumptions.iter_mut().flat_map(|a| &mut a.evidence))
+        .chain(guarantees.iter_mut().flat_map(|g| &mut g.evidence));
+    evidence.for_each(|e| plain(&e.func, &mut e.note));
+    for a in assumptions {
+        plain(&a.holder, &mut a.statement);
+    }
+    for g in guarantees {
+        plain(&g.provider, &mut g.statement);
+    }
 }
 
 /// Every implemented family, in the order they run.
@@ -170,16 +232,17 @@ impl Store {
                 .total_cmp(&a.confidence)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        // A macro that evaluates its argument often repeats one mistake.
+        // A macro that evaluates its argument often repeats one mistake, and so
+        // do the versions of a function.
         let (assumptions, index) = (&self.assumptions, &self.index);
         let mut seen = std::collections::HashSet::new();
         self.findings.retain(|f| {
             let a = &assumptions[index[&f.assumption]];
             let path: Vec<_> = f.path.iter().map(|e| (&e.func, &e.loc)).collect();
-            seen.insert(format!(
+            seen.insert(without_versions(&format!(
                 "{} {:?} {:?} {path:?}",
                 f.title, a.subject, a.predicate
-            ))
+            )))
         });
         (self.assumptions, self.guarantees, self.findings)
     }
@@ -197,6 +260,22 @@ impl Store {
             .find(|id| !self.index.contains_key(id))
             .expect("ids do not run out")
     }
+}
+
+/// `file#2::name` is `file::name` again.
+fn without_versions(text: &str) -> String {
+    let mut parts = text.split("::").peekable();
+    let mut out = String::new();
+    while let Some(part) = parts.next() {
+        let version = part.rsplit_once('#').filter(|(_, n)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && parts.peek().is_some()
+        });
+        out += version.map_or(part, |(file, _)| file);
+        if parts.peek().is_some() {
+            out += "::";
+        }
+    }
+    out
 }
 
 fn key(v: &impl serde::Serialize) -> String {
@@ -232,4 +311,15 @@ pub(crate) fn hash(parts: &[&str]) -> u64 {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_of_a_function_read_the_same() {
+        let text = "a.c#2::f x#2 b.h::g#3 c#1::h";
+        assert_eq!(without_versions(text), "a.c::f x#2 b.h::g#3 c::h");
+    }
 }

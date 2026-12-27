@@ -50,11 +50,15 @@ impl Project {
         confidence: f64,
     ) -> String {
         let loc = self.loc(line);
+        let given = match &predicate {
+            Predicate::HeldLock { .. } => predicate.clone(),
+            _ => Predicate::MayBeNull,
+        };
         let g = Guarantee::new(
             family,
             provider,
             subject.clone(),
-            Predicate::MayBeNull,
+            given,
             format!("`{provider}` promises little"),
         );
         let g = self.store.guarantee(g);
@@ -176,6 +180,31 @@ fn every_question_is_answered_in_text_and_markdown() {
 }
 
 #[test]
+fn who_does_not_guarantee_it_is_not_who_relies_on_it() {
+    let mut p = Project::new("blame");
+    let provided = p.add(result_of("get"), "user", 10, "get", 0.8);
+    let own = p.add(object("own", "p"), "own", 20, "own", 0.8);
+    let caller = p.add(object("callee", "q"), "callee", 30, "drop", 0.8);
+    let locked = p.add(field("s.n", "s.lock"), "racer", 40, "reader", 0.8);
+    p.save_with(|findings| {
+        let f = findings.iter_mut().find(|f| f.id == caller).unwrap();
+        f.violator = "caller".into();
+    });
+    for (id, want) in [
+        (provided, "`get`"),
+        (own, "`own` itself"),
+        (caller, "`caller`"),
+        // The one named keeps the rule.
+        (locked, "`racer` itself"),
+    ] {
+        let (text, _) = p.report(&["--finding", &id]);
+        let line = text.lines().find(|l| l.contains("Not guaranteed by"));
+        let line = line.unwrap().split_once(':').unwrap().1.trim();
+        assert_eq!(line, want, "{text}");
+    }
+}
+
+#[test]
 fn excerpts_come_from_the_files_on_disk() {
     let mut p = Project::new("excerpts");
     p.add(result_of("get"), "user", 10, "get", 0.8);
@@ -273,7 +302,7 @@ fn filters_never_change_conclusions() {
     let c = p.add(object("f3", "x"), "f3", 30, "release", 0.4);
     p.save();
     let all = p.json(&[]);
-    let cases: [(&[&str], &[&String]); 14] = [
+    let cases: [(&[&str], &[&String]); 12] = [
         (&[], &[&a, &b, &c]),
         (&["--focus", "f1"], &[&a]),
         (&["--focus", "f2"], &[&b]),
@@ -281,9 +310,6 @@ fn filters_never_change_conclusions() {
         (&["--focus", "a.c"], &[&a, &b, &c]),
         (&["--focus", "src/"], &[&a, &b, &c]),
         (&["--focus", "./src/a.c"], &[&a, &b, &c]),
-        // Above the project: says nothing about a component.
-        (&["--focus", "report"], &[]),
-        (&["--focus", ".c"], &[]),
         (&["--family", "nullness", "--family", "lifetime"], &[&a, &c]),
         (&["--min-confidence", "0.6"], &[&a, &b]),
         (&["--limit", "2"], &[&a, &b]),
@@ -302,6 +328,10 @@ fn filters_never_change_conclusions() {
         let hidden = &json["hidden"];
         let hidden = hidden["by_filter"].as_u64().unwrap() + hidden["by_limit"].as_u64().unwrap();
         assert_eq!(ids.len() as u64 + hidden, 3, "{args:?}");
+    }
+    // The first is above the project: it says nothing about a component.
+    for name in ["report", ".c", "f"] {
+        assert_eq!(p.report(&["--focus", name]).1, 2, "{name}");
     }
 }
 
@@ -423,7 +453,7 @@ fn the_json_document_names_every_field() {
         });
     });
     let mut json = p.json(&[]);
-    json["units"] = serde_json::json!([{ "file": "", "diagnostics": [] }]);
+    json["units"] = serde_json::json!([{ "file": "", "functions": [], "diagnostics": [] }]);
     json["failed"] = serde_json::json!([{ "file": "", "reason": "" }]);
     let mut names = BTreeSet::from(["macro".to_string()]);
     collect(&json, &mut names);

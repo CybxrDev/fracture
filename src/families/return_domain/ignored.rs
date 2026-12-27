@@ -17,6 +17,7 @@
 
 use super::{describe, overlap, sample, Item, Matcher, Use};
 use crate::contract::*;
+use crate::families::of_others;
 use crate::ir::*;
 use crate::program::effects::{self, look, AllEffects, Out, Tracker, Vals};
 use crate::program::expr::{const_int, dereferenced, short, stmt_exprs, strip_casts, term_expr};
@@ -633,7 +634,7 @@ impl<'a> Matcher<'a, '_> {
         );
         finding.cwe = Some(252);
         finding.path = path;
-        let peers = format!("{checked} of {total} other callers check it");
+        let peers = of_others(checked, total, "check it");
         match how {
             None => {
                 finding.factor("ignored on purpose or by mistake", 0.5);

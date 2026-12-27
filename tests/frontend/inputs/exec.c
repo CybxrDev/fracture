@@ -158,3 +158,15 @@ int run_stmt_expr(int a, int b, int c) {
   if (({ int k = c; k = k + 1; k > 2; }) && x) x += 10;
   return done(x);
 }
+struct ring { struct ring *n; int v; };
+int run_long_chain(int a, int b, int c) {
+  struct ring x, y, z;
+  x.n = &y; y.n = &z; z.n = &x;
+  x.v = a; y.v = b; z.v = c;
+#define TEN(p) p->n->n->n->n->n->n->n->n->n->n
+  struct ring *p = &x;
+  TEN(TEN(TEN(TEN(TEN(p)))))->v += 5;
+  int *q = &TEN(TEN(TEN(TEN(p))))->v;
+  *q = *q * 3 + note(TEN(TEN(TEN(p)))->v);
+  return done(x.v * 100 + y.v * 10 + z.v);
+}

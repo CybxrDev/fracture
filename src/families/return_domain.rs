@@ -23,7 +23,7 @@ mod text;
 mod unread;
 mod wanted;
 
-use super::{one_cause, FamilyAnalysis, Store, NEEDS_FAILURE};
+use super::{of_others, one_cause, FamilyAnalysis, Store, NEEDS_FAILURE};
 use crate::contract::*;
 use crate::ir::*;
 use crate::program::expr::{const_int, short, stmt_exprs, strip_casts, term_expr, walk};
@@ -31,6 +31,7 @@ use crate::program::flow::{self, EdgeKind};
 use crate::program::models::NullKind;
 use crate::program::place::clobber;
 use crate::program::*;
+use crate::report::count;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1684,10 +1685,7 @@ impl<'a> Matcher<'a, '_> {
             0 | 1 => 0.95,
             _ => 0.8 + 0.2 * f64::min(1.0, 2.0 * f64::from(good) / f64::from(total)),
         };
-        factor(
-            format!("{good} of {total} other callers deal with it"),
-            value,
-        );
+        factor(of_others(good, total, "deal with it"), value);
         if s.target.func.def().is_some() {
             // `!= 0` tells a failure from success, even where it is not known
             // what else the function returns.
@@ -1773,8 +1771,8 @@ impl<'a> Matcher<'a, '_> {
             ),
         };
         if others > 0 {
-            why +=
-                &format!(" The same test misses {others} more results of functions called here.");
+            let results = count(others, "more result");
+            why += &format!(" The same test misses {results} of functions called here.");
         }
         let guarantee = self.guarantee(&s.target.func);
         let assumption = self.store.assume(a);

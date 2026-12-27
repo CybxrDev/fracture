@@ -7,7 +7,7 @@
 
 use super::ranges::Ranges;
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SHIPPED: &[(&str, &str)] = &[
     ("memory.toml", include_str!("../../models/memory.toml")),
@@ -442,8 +442,10 @@ impl Models {
     pub fn shipped() -> Models {
         let mut models = Models::default();
         for (name, text) in SHIPPED {
-            for (f, m) in parse(text).unwrap_or_else(|e| panic!("models/{name}: {e}")) {
-                models.0.entry(f).or_default().add(m);
+            for e in parse(text).unwrap_or_else(|e| panic!("models/{name}: {e}")) {
+                for f in e.names {
+                    models.0.entry(f).or_default().add(e.model.clone());
+                }
             }
         }
         models
@@ -451,12 +453,16 @@ impl Models {
 
     /// Applies a user model file: fields it sets replace the shipped ones.
     pub fn overlay(&mut self, text: &str) -> Result<(), String> {
-        let mut file = Models::default();
-        for (f, m) in parse(text)? {
-            file.0.entry(f).or_default().add(m);
+        let mut file: BTreeMap<String, (FnModel, BTreeSet<String>)> = BTreeMap::new();
+        for e in parse(text)? {
+            for f in e.names {
+                let (model, set) = file.entry(f).or_default();
+                model.add(e.model.clone());
+                set.extend(e.set.iter().cloned());
+            }
         }
-        for (f, m) in file.0 {
-            self.0.entry(f).or_default().replace(m);
+        for (f, (model, set)) in file {
+            self.0.entry(f).or_default().replace(model, &set);
         }
         Ok(())
     }
@@ -471,98 +477,107 @@ impl Models {
     }
 }
 
-fn parse(text: &str) -> Result<Vec<(String, FnModel)>, String> {
+/// An entry, read.
+struct Described {
+    names: Vec<String>,
+    model: FnModel,
+    /// The fields it mentions.
+    set: Vec<String>,
+}
+
+fn parse(text: &str) -> Result<Vec<Described>, String> {
     let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
-    let mut out = vec![];
-    for e in file.fns {
+    let read = |e: Entry| {
+        let set = e.rest.keys().cloned().collect();
         // Parsed on its own so that unknown keys are rejected.
         let model = FnModel::deserialize(toml::Value::Table(e.rest))
             .map_err(|err| format!("entry for {}: {err}", e.names.join(", ")))?;
-        out.extend(e.names.into_iter().map(|n| (n, model.clone())));
-    }
-    Ok(out)
+        Ok(Described {
+            names: e.names,
+            model,
+            set,
+        })
+    };
+    file.fns.into_iter().map(read).collect()
 }
 
+/// Calls a macro with the kind and name of every field of [`FnModel`].
 macro_rules! each_field {
-    ($a:ident, $b:ident, $scalar:ident, $list:ident) => {
-        $scalar!($a.returns_null, $b.returns_null);
-        $scalar!($a.returns_arg, $b.returns_arg);
-        $scalar!($a.rejects, $b.rejects);
-        $scalar!($a.always_found, $b.always_found);
-        $scalar!($a.returns_wanted, $b.returns_wanted);
-        $scalar!($a.drops, $b.drops);
-        $scalar!($a.reports_rights, $b.reports_rights);
-        $scalar!($a.decrements, $b.decrements);
-        $scalar!($a.measures, $b.measures);
-        $scalar!($a.wipes, $b.wipes);
-        $scalar!($a.seeks, $b.seeks);
-        $list!($a.strings, $b.strings);
-        $list!($a.fills, $b.fills);
-        $scalar!($a.sets_up_lock, $b.sets_up_lock);
-        $scalar!($a.atomic, $b.atomic);
-        $scalar!($a.raises, $b.raises);
-        $scalar!($a.signal_safe, $b.signal_safe);
-        $scalar!($a.jump, $b.jump);
-        $scalar!($a.alarm, $b.alarm);
-        $scalar!($a.signal_set, $b.signal_set);
-        $scalar!($a.signal_mask, $b.signal_mask);
-        $list!($a.nonnull, $b.nonnull);
-        $list!($a.allocates, $b.allocates);
-        $list!($a.frees, $b.frees);
-        $list!($a.handles, $b.handles);
-        $list!($a.signal_hazards, $b.signal_hazards);
-        $list!($a.sources, $b.sources);
-        $list!($a.sinks, $b.sinks);
-        $list!($a.flows, $b.flows);
-        $list!($a.locks, $b.locks);
-        $list!($a.registers, $b.registers);
-        $list!($a.callbacks, $b.callbacks);
-    };
-}
-
-macro_rules! set_if_some {
-    ($a:expr, $b:expr) => {
-        if $b.is_some() {
-            $a = $b;
-        }
-    };
-}
-
-macro_rules! extend {
-    ($a:expr, $b:expr) => {
-        $a.extend($b)
-    };
-}
-
-macro_rules! set_if_nonempty {
-    ($a:expr, $b:expr) => {
-        if !$b.is_empty() {
-            $a = $b;
-        }
+    ($go:ident) => {
+        $go!(option returns_null);
+        $go!(option returns_arg);
+        $go!(option rejects);
+        $go!(option always_found);
+        $go!(option returns_wanted);
+        $go!(option drops);
+        $go!(option reports_rights);
+        $go!(option decrements);
+        $go!(option measures);
+        $go!(option wipes);
+        $go!(option seeks);
+        $go!(list strings);
+        $go!(list fills);
+        $go!(option sets_up_lock);
+        $go!(option atomic);
+        $go!(option raises);
+        $go!(option signal_safe);
+        $go!(option jump);
+        $go!(option alarm);
+        $go!(option signal_set);
+        $go!(option signal_mask);
+        $go!(list nonnull);
+        $go!(list allocates);
+        $go!(list frees);
+        $go!(list handles);
+        $go!(list signal_hazards);
+        $go!(list sources);
+        $go!(list sinks);
+        $go!(list flows);
+        $go!(list locks);
+        $go!(list registers);
+        $go!(list callbacks);
+        $go!(flag noreturn);
+        $go!(flag clears);
+        $go!(flag scarce);
+        $go!(flag joins_thread);
+        $go!(flag once);
+        $go!(ranges failure);
+        $go!(ranges success);
     };
 }
 
 impl FnModel {
+    /// Adds what another entry of the same source says.
     fn add(&mut self, b: FnModel) {
-        self.failure = self.failure.union(&b.failure);
-        self.success = self.success.union(&b.success);
-        self.noreturn |= b.noreturn;
-        self.clears |= b.clears;
-        self.scarce |= b.scarce;
-        self.joins_thread |= b.joins_thread;
-        self.once |= b.once;
-        each_field!(self, b, set_if_some, extend);
+        macro_rules! add {
+            (option $f:ident) => {
+                if b.$f.is_some() {
+                    self.$f = b.$f;
+                }
+            };
+            (list $f:ident) => {
+                self.$f.extend(b.$f)
+            };
+            (flag $f:ident) => {
+                self.$f |= b.$f
+            };
+            (ranges $f:ident) => {
+                self.$f = self.$f.union(&b.$f)
+            };
+        }
+        each_field!(add);
     }
 
-    fn replace(&mut self, b: FnModel) {
-        set_if_nonempty!(self.failure, b.failure);
-        set_if_nonempty!(self.success, b.success);
-        self.noreturn |= b.noreturn;
-        self.clears |= b.clears;
-        self.scarce |= b.scarce;
-        self.joins_thread |= b.joins_thread;
-        self.once |= b.once;
-        each_field!(self, b, set_if_some, set_if_nonempty);
+    /// Replaces the fields that are `set`, also by an empty list or `false`.
+    fn replace(&mut self, b: FnModel, set: &BTreeSet<String>) {
+        macro_rules! replace {
+            ($kind:ident $f:ident) => {
+                if set.contains(stringify!($f)) {
+                    self.$f = b.$f;
+                }
+            };
+        }
+        each_field!(replace);
     }
 }
 
@@ -614,6 +629,16 @@ mod tests {
             m.get("my_alloc").unwrap().returns_null,
             Some(NullKind::Never)
         );
+        m.overlay(
+            "[[fn]]\nnames = ['free', 'exit', 'read']\nfrees = []\nnoreturn = false\nfailure = []",
+        )
+        .unwrap();
+        assert!(m.get("free").unwrap().frees.is_empty());
+        assert!(!m.get("exit").unwrap().noreturn);
+        let read = m.get("read").unwrap();
+        assert!(!read.failure.contains(-1));
+        // What the file does not mention stays.
+        assert!(!read.sources.is_empty());
         let e = m
             .overlay("[[fn]]\nnames = ['x']\nretuns_null = 'never'")
             .unwrap_err();

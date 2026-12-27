@@ -141,6 +141,12 @@ int main(int argc, const char **argv) {
     std::vector<CompileCommand> commands = db->getCompileCommands(path);
     if (commands.empty()) llvm::errs() << "fracture-clang: no compile command for " << path << "\n";
     for (const CompileCommand &command : commands) {
+      // ClangTool would end the process.
+      if (!llvm::sys::fs::is_directory(command.Directory)) {
+        llvm::errs() << "fracture-clang: the directory of its compile command does not exist: "
+                     << command.Directory << "\n";
+        continue;
+      }
       llvm::SmallString<256> target(out);
       llvm::sys::path::append(target, outputName(path, command));
       const std::string output = target.str().str();

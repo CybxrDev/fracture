@@ -298,8 +298,30 @@ class Other(unittest.TestCase):
         def depth(x):
             kids = x.values() if isinstance(x, dict) else x if isinstance(x, list) else ()
             return 1 + max(map(depth, kids), default=0)
-        u = Unit("int f(int a) { return " + "+".join(["a"] * 600) + "; }")
-        self.assertLess(depth(u.json), 100)
+        chains = {
+            "sum": "int f(int a) { return " + "+".join(["a"] * 600) + "; }",
+            "arrows": "struct s { struct s *n; int v; }; int f(struct s *p) { return p" + "->n" * 600 + "->v; }",
+            "stored": "struct s { struct s *n; int v; }; void f(struct s *p) { p" + "->n" * 600 + "->v = 1; }",
+            "address": "struct s { struct s *n; int v; }; int *f(struct s *p) { return &p" + "->n" * 600 + "->v; }",
+            "tested": "struct s { struct s *n; }; int f(struct s *p) { if (p" + "->n" * 600 + ") return 1; return 0; }",
+            "stars": "typedef void *v; int f(v p) { return *(int *)" + "*(v *)" * 200 + "p; }",
+            "indexes": "struct s { struct s *n; int v; }; int f(struct s *p) { return p" + "[1].n" * 200 + "->v; }",
+            "bases": "int f(int *a) { return " + "a[" * 200 + "0" + "]" * 200 + "; }",
+            "members": "struct s0 { int v; }; "
+                + " ".join(f"struct s{i} {{ struct s{i - 1} m[1]; }};" for i in range(1, 121))
+                + " void f(struct s120 *p) { p" + "->m[0]" + ".m[0]" * 119 + ".v = 1; }",
+        }
+        for name, source in chains.items():
+            with self.subTest(name):
+                u = Unit(source)
+                self.assertEqual(u.json["diagnostics"], [])
+                self.assertLess(depth(u.json), 100)
+
+    def test_a_split_place_is_still_the_same_place(self):
+        u = Unit("struct s { struct s *n; int v; }; void f(struct s *p) { p" + "->n" * 30 + "->v = 1; }")
+        first, second = u.lines()[:2]
+        self.assertEqual((first[:8], first.count("->n")), ("%1 = p->", 20))
+        self.assertEqual((second.count("->n"), second[-7:]), (10, "->v = 1"))
 
 
 if __name__ == "__main__":

@@ -6,13 +6,21 @@ mod group;
 pub(crate) mod source;
 mod text;
 
+pub use focus::unknown_focus;
 pub use text::{render, Format};
 
 use crate::contract::*;
-use crate::scan::{FailedFile, ScanResult, UnitReport};
+use crate::program::temps;
+use crate::scan::{FailedFile, ScanResult, UnitReport, NOT_C};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+
+/// `1 finding`, `2 findings`.
+pub(crate) fn count(n: usize, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {what}{s}")
+}
 
 /// Which findings to show. The default shows all of them.
 #[derive(Debug, Default)]
@@ -106,6 +114,30 @@ impl<'a> Report<'a> {
         f.guarantees.iter().filter_map(known)
     }
 
+    /// Who does not guarantee what the finding is about: the function that
+    /// breaks the rule, or what it gets that from if it also relies on it.
+    fn not_guaranteed_by(&self, f: &Finding) -> String {
+        let holder = self.assumption(f).map(|a| &a.holder);
+        if holder != Some(&f.violator) {
+            return format!("`{}`", f.violator);
+        }
+        // Others can be named as examples of who keeps the rule.
+        let breaks =
+            |p: &Predicate| !matches!(p, Predicate::Usual { .. } | Predicate::HeldLock { .. });
+        let others = self.guarantees(f).filter(|g| breaks(&g.predicate));
+        let mut names: Vec<_> = others.map(|g| &g.provider).collect();
+        names.retain(|n| **n != f.violator);
+        names.sort();
+        names.dedup();
+        match names.is_empty() {
+            true => format!("`{}` itself", f.violator),
+            false => {
+                let names: Vec<_> = names.iter().map(|n| format!("`{n}`")).collect();
+                names.join(", ")
+            }
+        }
+    }
+
     fn findings(&self) -> impl Iterator<Item = &'a Finding> + '_ {
         self.groups.iter().flat_map(|g| g.members.iter().copied())
     }
@@ -121,6 +153,7 @@ impl<'a> Report<'a> {
             families: &self.result.families,
             units: &self.result.units,
             failed: &self.result.failed,
+            skipped: skipped(self.result),
             functions: self.result.functions,
             assumptions: &self.result.assumptions,
             guarantees: &self.result.guarantees,
@@ -145,6 +178,9 @@ impl<'a> Report<'a> {
         match &a.subject {
             Subject::Return { func } => format!("what `{func}` returns"),
             Subject::Param { func, name, .. } => format!("parameter `{name}` of `{func}`"),
+            Subject::Object { func, path } if temps::split(path).len() > 1 => {
+                format!("a value computed in `{func}`")
+            }
             Subject::Object { func, path } => format!("`{path}` in `{func}`"),
             Subject::Shared { path } => match &a.predicate {
                 Predicate::HeldLock { lock } => format!("`{path}` without `{lock}`"),
@@ -155,6 +191,11 @@ impl<'a> Report<'a> {
     }
 }
 
+/// How many C++ files were found.
+fn skipped(result: &ScanResult) -> usize {
+    result.failed.iter().filter(|f| f.reason == NOT_C).count()
+}
+
 #[derive(Serialize)]
 struct Json<'a> {
     version: u32,
@@ -162,6 +203,7 @@ struct Json<'a> {
     families: &'a [Family],
     units: &'a [UnitReport],
     failed: &'a [FailedFile],
+    skipped: usize,
     functions: usize,
     assumptions: &'a [Assumption],
     guarantees: &'a [Guarantee],

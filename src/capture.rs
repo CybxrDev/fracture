@@ -15,10 +15,12 @@
 //! form one program. Those commands go into a second file next to the first.
 
 use crate::link::{self, Link};
+use crate::report::count;
+use crate::scan::write_whole;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -311,9 +313,9 @@ fn report(out: &Path, recorded: Recorded) -> Result<(), String> {
         .collect();
     if !missing.is_empty() {
         eprintln!(
-            "fracture: the previous database also had {} files that this build did not \
+            "fracture: the previous database also had {} that this build did not \
              compile, such as {}. Clean and capture again to cover everything.",
-            missing.len(),
+            count(missing.len(), "file"),
             missing.first().expect("not empty").display()
         );
     }
@@ -321,22 +323,20 @@ fn report(out: &Path, recorded: Recorded) -> Result<(), String> {
     write_database(&out.join(link::DATABASE), &recorded.links)?;
     write_database(database, &kept)?;
     eprintln!(
-        "fracture: captured {} compile commands for {} files and {} link commands in {}",
-        kept.len(),
-        files.len(),
-        recorded.links.len(),
+        "fracture: captured {} for {} and {} in {}",
+        count(kept.len(), "compile command"),
+        count(files.len(), "file"),
+        count(recorded.links.len(), "link command"),
         database.display()
     );
     Ok(())
 }
 
 fn write_database(path: &Path, entries: &[impl Serialize]) -> Result<(), String> {
-    let io = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    let mut text = serde_json::to_vec_pretty(entries).expect("plain strings");
-    text.push(b'\n');
-    let partial = path.with_extension("json.tmp");
-    std::fs::write(&partial, text).map_err(io)?;
-    std::fs::rename(&partial, path).map_err(io)
+    write_whole(path, |out| {
+        serde_json::to_writer_pretty(&mut *out, entries)?;
+        out.write_all(b"\n")
+    })
 }
 
 // --- Being a compiler ---

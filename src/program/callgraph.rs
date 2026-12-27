@@ -511,9 +511,13 @@ pub(super) fn build(p: &Program) -> CallGraph {
 fn by_name(p: &Program, from: FnIdx, id: &str) -> Vec<Target> {
     let found = p.resolve(from, id);
     let programs: Vec<_> = found.iter().map(|f| p.shared_programs(from, f)).collect();
+    // Of the versions of one function, each is certain: the call is compiled as
+    // often as they are, and goes to every one of them.
+    let place = |i: usize| found[i].def().map(|f| &p.func(f).loc.file);
     // Certain if in each program only one can be meant.
     let clash = |i: usize| {
-        let mut others = programs.iter().enumerate().filter(|(j, _)| *j != i);
+        let others = programs.iter().enumerate();
+        let mut others = others.filter(|(j, _)| place(*j) != place(i));
         found.len() > 1 && (programs[i].is_empty() || others.any(|(_, o)| o.meets(&programs[i])))
     };
     let target = |(i, func): (usize, &FnRef)| {

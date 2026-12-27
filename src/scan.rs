@@ -5,6 +5,8 @@ use crate::families::{self, Store};
 use crate::program::Program;
 use crate::verify;
 use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -37,9 +39,16 @@ pub struct FailedFile {
     pub reason: String,
 }
 
+/// The reason of a C++ file that was found but not asked for by name.
+pub const NOT_C: &str = "Fracture reads only C";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnitReport {
     pub file: String,
+    /// Ids of its functions. One that several files share, from a header, is
+    /// listed with the first.
+    #[serde(default)]
+    pub functions: Vec<String>,
     /// Compiler errors; the unit's results are partial if there are any.
     pub diagnostics: Vec<String>,
 }
@@ -85,7 +94,8 @@ pub fn analyze_with(program: &Program, only: &[Family], jobs: usize) -> ScanResu
     for s in stores {
         store.append(s.into_inner().expect("threads are done"));
     }
-    let (assumptions, guarantees, mut findings) = store.finish();
+    let (mut assumptions, mut guarantees, mut findings) = store.finish();
+    families::spell_out_temps(program, &mut assumptions, &mut guarantees, &mut findings);
     verify::mark_code(program, &assumptions, &guarantees, &mut findings);
     ScanResult {
         version: RESULT_VERSION,
@@ -94,8 +104,10 @@ pub fn analyze_with(program: &Program, only: &[Family], jobs: usize) -> ScanResu
         units: program
             .units
             .iter()
-            .map(|u| UnitReport {
+            .zip(program.functions_by_unit())
+            .map(|(u, functions)| UnitReport {
                 file: u.file.clone(),
+                functions,
                 diagnostics: u.diagnostics.clone(),
             })
             .collect(),
@@ -123,11 +135,9 @@ impl ScanResult {
 
     pub fn save(&self, dir: &Path) -> Result<PathBuf, String> {
         let path = Self::path(dir);
-        let io = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(io)?;
-        let file = std::fs::File::create(&path).map_err(io)?;
-        serde_json::to_writer(std::io::BufWriter::new(file), self)
+        std::fs::create_dir_all(path.parent().expect("has a parent"))
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_whole(&path, |out| Ok(serde_json::to_writer(out, self)?))?;
         Ok(path)
     }
 
@@ -139,6 +149,28 @@ impl ScanResult {
                 path.display()
             )
         })?;
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+        serde_json::from_slice(&text).map_err(|e| {
+            let path = path.display();
+            format!("{path} is damaged: {e}; run `fracture scan` again")
+        })
     }
+}
+
+/// Writes a file under another name and renames it, so that nobody finds half
+/// of it.
+pub(crate) fn write_whole(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let partial = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = File::create(&partial).and_then(|file| {
+        let mut out = BufWriter::new(file);
+        write(&mut out)?;
+        out.flush()?;
+        std::fs::rename(&partial, path)
+    });
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        format!("cannot write {}: {e}", path.display())
+    })
 }

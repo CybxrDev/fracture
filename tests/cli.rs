@@ -22,7 +22,8 @@ fn project(name: &str) -> PathBuf {
             call(Some(local("p")), "get", vec![int(1)]),
             call(Some(local("q")), "make", vec![]),
             ret(bin("+", deref(local("p")), deref(local("q")))),
-        ]));
+        ]))
+        .with(func("idle", void()).body(vec![ret_void()]));
     let text = serde_json::to_vec(&u).unwrap();
     std::fs::write(dir.join("a.fir.json"), text).unwrap();
     dir
@@ -58,7 +59,7 @@ fn listing_shows_both_sides() {
         "`user` assumes `get` does not return NULL",
         "`user` at /p/a.c:",
         "`get` may return NULL",
-        "1 findings in 1 groups; 2 functions in 1 files",
+        "1 finding in 1 group; 3 functions in 1 file; 2 assumptions",
     ] {
         assert!(text.contains(part), "{text}");
     }
@@ -73,7 +74,7 @@ fn filters_narrow_the_output_and_not_the_saved_scan() {
     };
     let cases: [(&[&str], usize); 6] = [
         (&["--focus", "user"], 1),
-        (&["--focus", "elsewhere"], 0),
+        (&["--focus", "idle"], 0),
         (&["--min-confidence", "0.01"], 1),
         (&["--min-confidence", "1"], 0),
         (&["--family", "nullness"], 1),
@@ -121,4 +122,109 @@ fn a_missing_frontend_is_a_clear_error() {
     assert_eq!(out.status.code(), Some(2));
     let text = String::from_utf8(out.stderr).unwrap();
     assert!(text.contains("FRACTURE_CLANG"), "{text}");
+}
+
+/// FIR with one function, changed by hand.
+fn write_fir(dir: &Path, name: &str, change: impl FnOnce(&mut serde_json::Value)) {
+    let u = unit("/p/other.c").with(func("other", int_ty()).body(vec![
+        if_(global("g"), vec![call(None, "x", vec![])], vec![]),
+        ret(int(0)),
+    ]));
+    let mut json = serde_json::to_value(&u).unwrap();
+    change(&mut json);
+    std::fs::write(dir.join(name), json.to_string()).unwrap();
+}
+
+#[test]
+fn fir_that_cannot_be_used_costs_one_file() {
+    let dir = project("bad-fir");
+    std::fs::write(dir.join("cut.fir.json"), "{\"fir_version\": 1,").unwrap();
+    write_fir(&dir, "version.fir.json", |u| u["fir_version"] = 99.into());
+    write_fir(&dir, "entry.fir.json", |u| {
+        u["functions"][0]["entry"] = 9.into()
+    });
+    write_fir(&dir, "target.fir.json", |u| {
+        u["functions"][0]["blocks"][0]["term"]["then"] = 77.into()
+    });
+    write_fir(&dir, "order.fir.json", |u| {
+        u["functions"][0]["blocks"][1]["id"] = 0.into()
+    });
+    write_fir(&dir, "empty.fir.json", |u| {
+        u["functions"][0]["blocks"] = serde_json::json!([])
+    });
+    let out = fracture(&dir, &["scan", "--json", "."]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r: ScanResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((r.units.len(), r.findings.len()), (1, 1));
+    let about = |name: &str| {
+        let f = r.failed.iter().find(|f| f.file.ends_with(name)).unwrap();
+        f.reason.as_str()
+    };
+    assert_eq!(r.failed.len(), 6);
+    assert!(about("cut.fir.json").contains("EOF"), "{:?}", r.failed);
+    assert!(about("version.fir.json").contains("99"));
+    assert!(
+        about("target.fir.json").contains("`other`") && about("target.fir.json").contains("77")
+    );
+    for name in ["entry.fir.json", "order.fir.json", "empty.fir.json"] {
+        assert!(about(name).contains("`other`"), "{:?}", r.failed);
+    }
+
+    // Nothing left is an error.
+    let out = fracture(&dir, &["scan", "cut.fir.json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cut.fir.json"));
+}
+
+#[test]
+fn damaged_files_do_not_cost_a_scan() {
+    let dir = project("damaged");
+    std::fs::create_dir(dir.join(".fracture")).unwrap();
+    let verified = dir.join(".fracture/verified.json");
+    std::fs::write(&verified, "{\"rec").unwrap();
+    let out = fracture(&dir, &["scan", "."]);
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("verified.json") && text.contains("remove"),
+        "{text}"
+    );
+    assert_eq!(ScanResult::load(&dir).unwrap().findings.len(), 1);
+    std::fs::remove_file(&verified).unwrap();
+    assert_eq!(fracture(&dir, &["report"]).status.code(), Some(0));
+
+    // Written under another name first, and nothing of that is left.
+    let left = std::fs::read_dir(dir.join(".fracture")).unwrap();
+    let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["scan.json"]);
+
+    std::fs::write(dir.join(".fracture/scan.json"), "{\"version\": 1").unwrap();
+    let out = fracture(&dir, &["report"]);
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text.contains("run `fracture scan` again"), "{text}");
+}
+
+#[test]
+fn a_focus_that_names_nothing_is_an_error() {
+    let dir = project("focus");
+    let run = |args: &[&str]| {
+        let out = fracture(&dir, args);
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), text)
+    };
+    assert_eq!(run(&["scan", "."]).0, 0);
+    // No finding is about `idle`, but it was scanned.
+    for name in ["user", "idle", "a.c", "/p/a.c", "/p"] {
+        for command in [&["scan", "."][..], &["report"]] {
+            let (code, text) = run(&[command, &["--focus", name]].concat());
+            assert_eq!(code, 0, "{name}: {text}");
+        }
+    }
+    for command in [&["scan", "."][..], &["report"]] {
+        let args = ["--focus", "user", "--focus", "usr", "--fail-on", "strong"];
+        let (code, text) = run(&[command, &args].concat());
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains("`usr`"), "{text}");
+    }
 }

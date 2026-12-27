@@ -1,6 +1,6 @@
 # JSON output
 
-`fracture scan --json` and `fracture report --json` print one object. `.fracture/scan.json` holds the same object without `groups` and `hidden`, and always with every finding of the families that ran. Fields may be added while `version` stays 1.
+`fracture scan --json` and `fracture report --json` print one object. `.fracture/scan.json` holds the same object without `groups`, `hidden` and `skipped`, and always with every finding of the families that ran. Fields may be added while `version` stays 1.
 
 ## The result
 
@@ -9,8 +9,9 @@
 | `version` | Schema version, 1 |
 | `root` | Directory that file names inside function ids are relative to |
 | `families` | Families that ran: `nullness`, `return-domain`, `signal-context`, `lifetime`, `trust-boundary`, `shared-state`, `object-state` |
-| `units` | Analysed files: `file` and `diagnostics`, the compiler errors. With errors, results for the file are partial |
+| `units` | Analysed files: `file`, `functions` (ids of the functions in it; one from a header is listed with the first file that has it) and `diagnostics`, the compiler errors. With errors, results for the file are partial |
 | `failed` | Files not analysed at all: `file` and `reason` |
+| `skipped` | How many of them are C++ files, found in the directory or compile database. Fracture reads only C |
 | `functions` | Number of functions analysed |
 | `assumptions` | Every assumption of the families that ran, whether or not it holds. Filters do not change this list, except that `scan --family` runs only the families it names |
 | `guarantees` | Every guarantee, in the same way |
@@ -55,7 +56,9 @@ A group has `about`, what its findings have in common, and `members`, their ids 
 | `guarantees` | Assumption only: ids of guarantees about the same subject |
 | `status` | Assumption only: `satisfied`, `mismatched` or `unknown` |
 
-Evidence has `loc`, `func` and `note`. A `loc` has `file`, `line`, `col` and, inside a macro expansion, `macro`.
+Evidence has `loc`, `func` and `note`. Text calls a temporary of the frontend by what the source has there: `next(...)` is what a call returned, `(...)` something longer. A `loc` has `file`, `line`, `col` and, inside a macro expansion, `macro`.
+
+A function id is its name, or `file::name` if it is private to a file or several files define it. A file that is compiled to different code, such as a header under other macros, has a version of the function for each: `file#1::name`, `file#2::name`.
 
 A subject has a `kind`:
 
@@ -90,7 +93,7 @@ A predicate says what `is` the case:
 | --- | --- |
 | 0 | The command worked, with or without findings |
 | 1 | `--fail-on potential`, `strong` or `verified` was given and a selected finding is at least that strong, also if `--limit` hides it. For `verify`: the finding was not verified |
-| 2 | The command failed, or its arguments are wrong |
+| 2 | The command failed, or its arguments are wrong. Also if a `--focus` name is no function, file or directory of the scan |
 
 Files that could not be analysed do not change the exit code. They are in `failed`.
 

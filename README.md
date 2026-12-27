@@ -22,7 +22,7 @@ fracture: saved to ./.fracture/scan.json
       >    42 |         free(n);
            43 |         return -1;
            44 |     }
-   Not guaranteed by: `session_store`
+   Not guaranteed by: `queue_push`
    What is known:     `queue_push` frees `n` when it returns -1
    Why it matters:    `queue_push` frees `n` when it returns -1, but `session_store` relies on it being alive. Freeing memory twice corrupts the allocator, which an attacker may turn into control of the program. (CWE-415)
    Confidence:        0.95 = 0.95 used after it was freed
@@ -36,7 +36,7 @@ fracture: saved to ./.fracture/scan.json
       >    42 |         free(n);
 
 Only these families ran: lifetime
-1 findings in 1 groups; 19 functions in 9 files; 1 assumptions (0 satisfied, 1 mismatched, 0 unknown)
+1 finding in 1 group; 19 functions in 9 files; 1 assumption (0 satisfied, 1 mismatched, 0 unknown)
 ```
 
 ## What it looks for

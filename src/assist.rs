@@ -7,7 +7,7 @@ use crate::contract::*;
 use crate::graph;
 use crate::ir::Loc;
 use crate::report::source::{clean, Sources};
-use crate::scan::ScanResult;
+use crate::scan::{write_whole, ScanResult};
 use crate::verify::run::in_group;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -283,9 +283,10 @@ pub fn check(
 impl Suggestions {
     pub fn save(&self, dir: &Path) -> Result<PathBuf, String> {
         let path = dir.join(".fracture/assist.json");
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, text + "\n")
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_whole(&path, |out| {
+            serde_json::to_writer_pretty(&mut *out, self)?;
+            out.write_all(b"\n")
+        })?;
         Ok(path)
     }
 

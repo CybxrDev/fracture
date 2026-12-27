@@ -413,7 +413,7 @@ fn a_build_that_compiles_nothing_keeps_the_database() {
     let text = stderr(&o);
     assert!(text.contains("yy.c: the build deleted it"), "{text}");
     assert!(
-        text.contains("also had 1 files") && text.contains("b.c"),
+        text.contains("also had 1 file ") && text.contains("b.c"),
         "{text}"
     );
     assert_eq!(run(&["sh", "-c", "exit 7"]).status.code(), Some(7));
@@ -484,7 +484,7 @@ fn a_frontend_crash_costs_one_file() {
         };
         assert!(line("not analysed: ", "crash.c").contains("the frontend crashed (signal: 11"));
         let broken = line("partial: ", "broken.c");
-        assert!(broken.contains("nope") && broken.ends_with("(and 1 more errors)"));
+        assert!(broken.contains("nope") && broken.ends_with("(and 1 more error)"));
         if with_database {
             assert!(line("not analysed: ", "absent.c").contains("absent.c"));
         }
@@ -586,4 +586,124 @@ fn programs_come_from_link_commands() {
         .findings
         .iter()
         .all(|i| i.confidence < f.confidence));
+}
+
+#[test]
+fn one_file_compiled_twice_is_two_versions() {
+    let source = "static int g;
+#ifdef STRICT
+static int *get(int k) { (void)k; return &g; }
+#else
+static int *get(int k) { return k ? 0 : &g; }
+#endif
+int use(int k) { return *get(k); }
+";
+    let dir = project("twice", &[("a.c", source)]);
+    let write = |flags: [&str; 2]| {
+        let entry = |f: &str| serde_json::json!({"directory": dir, "file": "a.c", "arguments": ["cc", f, "-c", "a.c"]});
+        let db = serde_json::json!(flags.map(entry));
+        std::fs::write(dir.join("compile_commands.json"), db.to_string()).unwrap();
+    };
+    write(["-DSTRICT", "-DLOOSE"]);
+    let r = scan_json(&dir, None);
+    let holders: Vec<_> = r.findings.iter().map(|f| f.violator.as_str()).collect();
+    assert_eq!(
+        (r.functions, holders),
+        (3, vec!["use"]),
+        "{:#?}",
+        r.findings
+    );
+    // The same code twice is one version.
+    write(["-DLOOSE", "-DOTHER"]);
+    assert_eq!(scan_json(&dir, None).functions, 2);
+}
+
+#[test]
+fn files_that_are_not_c_are_counted() {
+    let dir = project(
+        "cpp",
+        &[
+            ("a.c", "int a(void) { return 0; }\n"),
+            ("b.cpp", "int b() { return 0; }\n"),
+            ("sub/c.cc", "int c() { return 0; }\n"),
+        ],
+    );
+    let check = |want: usize| {
+        let o = scan(&dir, None, &["--json"]);
+        let json: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(json["skipped"], want);
+        assert_eq!(json["failed"].as_array().unwrap().len(), want);
+        assert_eq!(json["units"].as_array().unwrap().len(), 1);
+        for (command, text) in [
+            ("scan", output(scan_command(&dir)).stdout),
+            ("report", report(&dir).stdout),
+        ] {
+            let text = String::from_utf8(text).unwrap();
+            let files = if want == 1 {
+                "1 C++ file"
+            } else {
+                "2 C++ files"
+            };
+            assert!(
+                text.contains(&format!("not analysed: {files}:")),
+                "{command}: {text}"
+            );
+            assert!(!text.contains("b.cpp"), "{command}: {text}");
+        }
+    };
+    check(2);
+    let entry =
+        |f: &str| serde_json::json!({"directory": dir, "file": f, "arguments": ["cc", "-c", f]});
+    let db = serde_json::json!(["a.c", "b.cpp", "b.cpp"].map(entry));
+    std::fs::write(dir.join("compile_commands.json"), db.to_string()).unwrap();
+    check(1);
+
+    std::fs::remove_file(dir.join("a.c")).unwrap();
+    std::fs::remove_file(dir.join("compile_commands.json")).unwrap();
+    let o = scan(&dir, None, &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("2 C++ files"), "{}", stderr(&o));
+}
+
+fn scan_command(dir: &Path) -> Command {
+    let mut c = Command::new(FRACTURE);
+    c.current_dir(dir).args(["scan", "."]);
+    c
+}
+
+fn report(dir: &Path) -> Output {
+    let mut c = Command::new(FRACTURE);
+    c.current_dir(dir).arg("report");
+    output(c)
+}
+
+#[test]
+fn a_failed_file_says_why() {
+    let dir = project("why", &[("ok.c", ""), ("away.c", ""), ("pch.c", "")]);
+    let entry = |d: &str, f: &str| {
+        let (d, f) = (dir.join(d), dir.join(f));
+        serde_json::json!({"directory": d, "file": f, "arguments": ["cc", "-c", f]})
+    };
+    let mut db = serde_json::json!([
+        entry("", "ok.c"),
+        entry("gone", "away.c"),
+        entry("", "pch.c"),
+        entry("", "absent.c"),
+    ]);
+    db[2]["arguments"] = serde_json::json!(["cc", "-include-pch", "none.pch", "-c", "pch.c"]);
+    std::fs::write(dir.join("compile_commands.json"), db.to_string()).unwrap();
+    let r = scan_json(&dir, None);
+    let reason = |name: &str| {
+        let f = r.failed.iter().find(|f| f.file.ends_with(name));
+        f.unwrap_or_else(|| panic!("{name}: {:?}", r.failed))
+            .reason
+            .as_str()
+    };
+    assert!(reason("away.c").contains("why/gone") && reason("away.c").contains("does not exist"));
+    assert!(reason("pch.c").contains("none.pch"), "{}", reason("pch.c"));
+    assert!(
+        reason("absent.c").contains("no such file"),
+        "{}",
+        reason("absent.c")
+    );
 }

@@ -350,9 +350,13 @@ impl Fields {
             holder,
             format!("`{caller}` uses `{name}`, which is NULL in a new object, without a check"),
             format!(
-                "`{}` can hand out an object in which `{name}` is NULL. {good} functions test it \
-                 before they use it. `{caller}` does not.",
-                short(maker)
+                "`{}` can hand out an object in which `{name}` is NULL. {} before use. \
+                 `{caller}` does not.",
+                short(maker),
+                match good {
+                    1 => "1 function tests it".into(),
+                    _ => format!("{good} functions test it"),
+                }
             ),
         );
         finding.cwe = Some(476);

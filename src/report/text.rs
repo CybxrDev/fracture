@@ -1,9 +1,10 @@
 //! Reports for people: plain text and Markdown.
 
 use super::source::Sources;
-use super::{Group, Report};
+use super::{count, skipped, Group, Report};
 use crate::contract::*;
 use crate::ir::Loc;
+use crate::scan::NOT_C;
 use std::io::{Result, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -72,7 +73,7 @@ impl<W: Write> Page<'_, '_, W> {
             let excerpt = self.sources.excerpt(&a.loc, 2);
             self.block(&excerpt)?;
         }
-        self.field("Not guaranteed by", &format!("`{}`", f.violator))?;
+        self.field("Not guaranteed by", &self.report.not_guaranteed_by(f))?;
         for g in self.report.guarantees(f) {
             self.field("What is known", &g.statement)?;
         }
@@ -94,7 +95,7 @@ impl<W: Write> Page<'_, '_, W> {
         };
         self.field("Verification", &verification)?;
         if !f.path.is_empty() {
-            self.field("Path", &format!("{} steps", f.path.len()))?;
+            self.field("Path", &count(f.path.len(), "step"))?;
             let mut lines = vec![];
             for (e, n) in f.path.iter().zip(1..) {
                 let place = self.place(&e.loc);
@@ -171,13 +172,17 @@ impl<W: Write> Page<'_, '_, W> {
         for u in r.units.iter().filter(|u| !u.diagnostics.is_empty()) {
             let more = match u.diagnostics.len() {
                 1 => String::new(),
-                n => format!(" (and {} more errors)", n - 1),
+                n => format!(" (and {})", count(n - 1, "more error")),
             };
             let first = &u.diagnostics[0];
             writeln!(self.out, "{bullet}partial: {}: {first}{more}", u.file)?;
         }
-        for f in &r.failed {
+        for f in r.failed.iter().filter(|f| f.reason != NOT_C) {
             writeln!(self.out, "{bullet}not analysed: {}: {}", f.file, f.reason)?;
+        }
+        if let n @ 1.. = skipped(r) {
+            let files = count(n, "C++ file");
+            writeln!(self.out, "{bullet}not analysed: {files}: {NOT_C}")?;
         }
         if !r.families.is_empty() && r.families.len() < Family::ALL.len() {
             let names: Vec<_> = r.families.iter().map(|f| f.name()).collect();
@@ -186,28 +191,29 @@ impl<W: Write> Page<'_, '_, W> {
         }
         let hidden = self.report.hidden;
         if hidden.by_filter > 0 {
-            let n = hidden.by_filter;
-            writeln!(self.out, "{bullet}Not selected: {n} other findings")?;
+            let n = count(hidden.by_filter, "other finding");
+            writeln!(self.out, "{bullet}Not selected: {n}")?;
         }
         if hidden.by_limit > 0 {
-            let (n, groups) = (hidden.by_limit, hidden.groups_by_limit);
+            let findings = count(hidden.by_limit, "finding");
+            let groups = count(hidden.groups_by_limit, "lower ranked group");
             writeln!(
                 self.out,
-                "{bullet}Not shown: {n} findings in {groups} lower ranked groups (`--limit 0` shows all)"
+                "{bullet}Not shown: {findings} in {groups} (`--limit 0` shows all)"
             )?;
         }
-        let count = |s| r.assumptions.iter().filter(|a| a.status == s).count();
+        let with = |s| r.assumptions.iter().filter(|a| a.status == s).count();
         writeln!(
             self.out,
-            "{bullet}{} findings in {} groups; {} functions in {} files; {} assumptions ({} satisfied, {} mismatched, {} unknown)",
-            self.report.findings().count(),
-            self.report.groups.len(),
-            r.functions,
-            r.units.len(),
-            r.assumptions.len(),
-            count(Status::Satisfied),
-            count(Status::Mismatched),
-            count(Status::Unknown),
+            "{bullet}{} in {}; {} in {}; {} ({} satisfied, {} mismatched, {} unknown)",
+            count(self.report.findings().count(), "finding"),
+            count(self.report.groups.len(), "group"),
+            count(r.functions, "function"),
+            count(r.units.len(), "file"),
+            count(r.assumptions.len(), "assumption"),
+            with(Status::Satisfied),
+            with(Status::Mismatched),
+            with(Status::Unknown),
         )
     }
 }

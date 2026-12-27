@@ -2,6 +2,8 @@
 
 use super::Report;
 use crate::contract::Finding;
+use crate::scan::{ScanResult, UnitReport};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 pub struct Focus {
@@ -61,6 +63,52 @@ impl Focus {
                 .enumerate()
                 .any(|(i, w)| w == wanted && i + w.len() > self.root)
     }
+}
+
+/// The first name that is nothing in the scan. A scan of an older version does
+/// not say what it saw: then none is.
+pub fn unknown_focus<'n>(result: &ScanResult, names: &'n [String]) -> Option<&'n str> {
+    let seen = |u: &UnitReport| !u.functions.is_empty();
+    if names.is_empty() || result.functions > 0 && !result.units.iter().any(seen) {
+        return None;
+    }
+    let mut funcs: HashSet<&str> = HashSet::new();
+    let mut files: HashSet<&str> = HashSet::new();
+    for u in &result.units {
+        files.insert(&u.file);
+        funcs.extend(u.functions.iter().map(|f| f.as_str()));
+    }
+    let evidence = (result.assumptions.iter().flat_map(|a| &a.evidence))
+        .chain(result.guarantees.iter().flat_map(|g| &g.evidence))
+        .chain(result.findings.iter().flat_map(|f| &f.path));
+    for e in evidence {
+        funcs.insert(&e.func);
+        files.insert(&e.loc.file);
+    }
+    for a in &result.assumptions {
+        funcs.insert(&a.holder);
+        files.insert(&a.loc.file);
+    }
+    funcs.extend(result.guarantees.iter().map(|g| g.provider.as_str()));
+    funcs.extend(result.findings.iter().map(|f| f.violator.as_str()));
+    // Headers of which only a function is known.
+    let headers: HashSet<String> = funcs
+        .iter()
+        .filter_map(|f| f.rsplit_once("::"))
+        .map(|(file, _)| file.rsplit_once('#').map_or(file, |(file, _)| file))
+        // An absolute one replaces the root.
+        .map(|file| Path::new(&result.root).join(file))
+        .filter_map(|file| file.to_str().map(String::from))
+        .collect();
+    files.extend(headers.iter().map(|f| f.as_str()));
+
+    let focus = Focus::new(names, &result.root);
+    let known = |(name, path): &&(String, PathBuf)| {
+        funcs.iter().any(|id| is_function(id, name))
+            || files.iter().any(|file| focus.is_in(file, name, path))
+    };
+    let unknown = focus.names.iter().position(|n| !known(&n))?;
+    Some(&names[unknown])
 }
 
 /// Ids of internal functions are `file::name`; both forms match.

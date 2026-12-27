@@ -11,6 +11,7 @@
 //! * [`summary`]: bottom-up per-function summaries.
 //! * [`pure`]: functions that only read, called twice.
 //! * [`models`]: library knowledge.
+//! * [`temps`]: temporaries in text for people.
 //! * [`expr`], [`ranges`], [`Fast`]: small helpers.
 
 pub mod callgraph;
@@ -27,6 +28,8 @@ pub mod pure;
 pub mod ranges;
 mod shortcut;
 pub mod summary;
+pub mod temps;
+mod versions;
 
 pub use callgraph::{CallGraph, CallSite, FnRef, Reach, Registration, Target, Via};
 pub use flow::{Analysis, Domain, Edge, Flow, Rel, Step, Test};
@@ -38,7 +41,7 @@ pub use ranges::Ranges;
 pub use summary::{summarize, Summaries};
 
 use crate::ir::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -77,6 +80,9 @@ pub struct UnitInfo {
 /// When two source files define the same external function (several programs
 /// in one project), each gets the id `file::name`, and calls resolve to the
 /// one in the same unit, or else to those in programs the caller is part of.
+/// A file can also be compiled to different code, such as a header under other
+/// macros. Then each version is a function of its own, `file#1::name`,
+/// `file#2::name`, and a caller has those of its units.
 pub struct Program {
     /// Common directory of all source files, with a trailing slash.
     pub root: String,
@@ -129,6 +135,15 @@ impl Program {
             .map(|(i, f)| (FnIdx(i as u32), f))
     }
 
+    /// Ids of all functions, by the first unit that has them.
+    pub fn functions_by_unit(&self) -> Vec<Vec<String>> {
+        let mut out = vec![vec![]; self.units.len()];
+        for (f, units) in self.functions.iter().zip(&self.units_of) {
+            out[units[0] as usize].push(f.id.clone());
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.functions.len()
     }
@@ -160,13 +175,15 @@ impl Program {
         if defs.len() == 1 {
             return as_refs(defs);
         }
-        if let [unit] = self.units_of[from.0 as usize][..] {
-            let own = defs
-                .iter()
-                .find(|d| self.units_of[d.0 as usize].contains(&unit));
-            if let Some(f) = own {
-                return vec![FnRef::Def(*f)];
-            }
+        let units = |f: FnIdx| &self.units_of[f.0 as usize];
+        let own = |unit: &u32| {
+            let mut defs = defs.iter();
+            defs.position(|d| units(*d).binary_search(unit).is_ok())
+        };
+        // A caller in several units may have another version in each.
+        let own: Option<BTreeSet<usize>> = units(from).iter().map(own).collect();
+        if let Some(own) = own {
+            return own.into_iter().map(|i| FnRef::Def(defs[i])).collect();
         }
         let programs = self.programs(from);
         let mut near: Vec<FnIdx> = defs.clone();
@@ -456,8 +473,9 @@ pub struct Linker {
     symbols: Vec<programs::Symbols>,
     recipes: Vec<Recipe>,
     units_of: Vec<Vec<u32>>,
-    /// Functions already present, by id and defining file.
-    seen: HashMap<(String, String), usize>,
+    /// Functions already present, by id and defining file: one for each
+    /// version of the code.
+    seen: HashMap<(String, String), Vec<usize>>,
     decls: BTreeMap<String, FnDecl>,
     globals: BTreeMap<String, Global>,
     records: HashMap<String, Record>,
@@ -480,12 +498,16 @@ impl Linker {
             diagnostics: unit.diagnostics,
         });
         for mut f in unit.functions {
+            shortcut::apply(&mut f);
             let key = (f.id.clone(), f.loc.file.clone());
-            match self.seen.get(&key) {
+            let versions = self.seen.entry(key).or_default();
+            match versions
+                .iter()
+                .find(|i| versions::same_code(&self.functions[**i], &f))
+            {
                 Some(i) => self.units_of[*i].push(idx),
                 None => {
-                    self.seen.insert(key, self.functions.len());
-                    shortcut::apply(&mut f);
+                    versions.push(self.functions.len());
                     self.functions.push(f);
                     self.units_of.push(vec![idx]);
                 }
@@ -542,15 +564,25 @@ impl Linker {
         let mut renamed = vec![];
         for (id, defs) in &by_id {
             if defs.len() > 1 {
-                for d in defs {
-                    let f = &mut self.functions[d.0 as usize];
-                    let file = f.loc.file.strip_prefix(&root).unwrap_or(&f.loc.file);
-                    f.id = format!("{file}::{}", expr::short(id));
-                    renamed.push((f.id.clone(), *d));
+                let file = |d: &FnIdx| {
+                    let file = &self.functions[d.0 as usize].loc.file;
+                    file.strip_prefix(&root).unwrap_or(file)
+                };
+                let version = |i: usize| {
+                    let same = |d: &&FnIdx| file(d) == file(&defs[i]);
+                    match defs.iter().filter(same).count() {
+                        1 => String::new(),
+                        _ => format!("#{}", defs[..=i].iter().filter(same).count()),
+                    }
+                };
+                for (i, d) in defs.iter().enumerate() {
+                    let id = format!("{}{}::{}", file(d), version(i), expr::short(id));
+                    renamed.push((id, *d));
                 }
             }
         }
         for (id, d) in renamed {
+            self.functions[d.0 as usize].id = id.clone();
             by_id.entry(id).or_insert_with(|| vec![d]);
         }
 
@@ -811,6 +843,46 @@ mod tests {
         assert_eq!(targets("a.c::main"), ["a.c::cleanup"]);
         assert_eq!(targets("b.c::main"), ["b.c::cleanup"]);
         assert_eq!(targets("fail"), ["a.c::cleanup", "b.c::cleanup"]);
+    }
+
+    #[test]
+    fn versions_of_one_function_stay_apart() {
+        let user = |file: &str, result: i64| {
+            let caller = file.replace("/p/", "").replace(".c", "_calls");
+            let get = func("/p/h.h::get", int_ty()).at("/p/h.h", 3);
+            let same = func("/p/h.h::same", int_ty()).at("/p/h.h", 9);
+            unit(file)
+                .with(get.body(vec![ret(int(result))]))
+                .with(same.body(vec![call(None, "/p/h.h::get", vec![]), ret(int(0))]))
+                .with(func(&caller, int_ty()).body(vec![
+                    call(Some(local("r")), "/p/h.h::get", vec![]),
+                    ret(local("r")),
+                ]))
+        };
+        let units = [user("/p/a.c", 1), user("/p/b.c", 2), user("/p/c.c", 1)];
+        let p = Program::new(units, Models::default());
+        let ids: Vec<_> = p.functions().map(|(_, f)| f.id.as_str()).collect();
+        let want = [
+            "h.h#1::get",
+            "h.h::same",
+            "a_calls",
+            "h.h#2::get",
+            "b_calls",
+            "c_calls",
+        ];
+        assert_eq!(ids, want);
+        let targets = |f: &str| {
+            let site = &p.calls().sites_in(p.find(f).unwrap())[0];
+            let names = site.targets.iter().map(|t| p.name(&t.func));
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(targets("a_calls"), "h.h#1::get");
+        assert_eq!(targets("b_calls"), "h.h#2::get");
+        assert_eq!(targets("c_calls"), "h.h#1::get");
+        // It stands for all three files.
+        assert_eq!(targets("h.h::same"), "h.h#1::get h.h#2::get");
+        let site = &p.calls().sites_in(p.find("h.h::same").unwrap())[0];
+        assert!(site.targets.iter().all(|t| t.confidence == 1.0));
     }
 
     #[test]
