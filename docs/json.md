@@ -1,6 +1,6 @@
 # JSON output
 
-`fracture scan --json` and `fracture report --json` print one object. `.fracture/scan.json` holds the same object without `groups` and `hidden`, and always with every finding. Fields may be added while `version` stays 1.
+`fracture scan --json` and `fracture report --json` print one object. `.fracture/scan.json` holds the same object without `groups` and `hidden`, and always with every finding of the families that ran. Fields may be added while `version` stays 1.
 
 ## The result
 
@@ -12,8 +12,8 @@
 | `units` | Analysed files: `file` and `diagnostics`, the compiler errors. With errors, results for the file are partial |
 | `failed` | Files not analysed at all: `file` and `reason` |
 | `functions` | Number of functions analysed |
-| `assumptions` | Every assumption, whether or not it holds. Filters do not change this list |
-| `guarantees` | Every guarantee. Filters do not change this list |
+| `assumptions` | Every assumption of the families that ran, whether or not it holds. Filters do not change this list, except that `scan --family` runs only the families it names |
+| `guarantees` | Every guarantee, in the same way |
 | `findings` | The selected findings, best first: verified ones, then by confidence |
 | `groups` | The same findings by cause, best group first. Every selected finding is in exactly one group |
 | `hidden` | How many findings were left out |

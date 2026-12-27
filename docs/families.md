@@ -1,6 +1,6 @@
-# Adding a family
+# Writing a family
 
-A family is one file in `src/families/`, plus its `mod` line and one line in `all()` in `src/families/mod.rs`. `nullness.rs` is the example to copy from.
+Which files a new family touches is in [architecture.md](architecture.md#adding-a-family). This page is about the analysis itself. It starts as one file in `src/families/`, with a directory of the same name once it grows. `nullness.rs` is the example to copy from.
 
 ## Steps
 
@@ -9,7 +9,7 @@ A family is one file in `src/families/`, plus its `mod` line and one line in `al
 3. Find assumptions. For path-sensitive facts, write an `Analysis` and a `Domain`, call `Flow::run`, then `Flow::replay` to see the state before each statement.
 4. Record both sides (ADR 0002). `store.assume` and `store.guarantee` return ids. Record satisfied assumptions too, and set them with `store.settle`.
 5. For a mismatch, build `Finding::new`, add each reason for doubt with `finding.factor(name, value)`, fill `path` and `cwe`, and call `store.report`.
-6. Add fixtures (below).
+6. Add [fixtures](#fixtures).
 
 ## Which tool answers which question
 
